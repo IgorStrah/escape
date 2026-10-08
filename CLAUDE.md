@@ -1,0 +1,14 @@
+# escape — коды для квестов (эскейп-румы)
+
+Монорепо прошивок и сервисов для квестов. Каждая подпапка — отдельный квест или общий компонент.
+
+## Структура
+- `questhub/` — хаб квестов на ESP-IDF (MQTT-брокер `broker.c`, устройства `devices.c`, веб-интерфейс `web.c` + `index.html`, настройки `settings.c`).
+- `chronomant/` — квест «Хрономант»: устройства CandleAndMask, ESP32_book, FastLightAndColor, LightAndCrystals, PeltierPlates, Scales, TestHub.
+- `silentHill/` — квест «Silent Hill»: DoorLock1, ExitTag, MazePlatform, MazePult, QuestPower, Room1-3 Light, Room2Rfid, SoundPlayer0/1.
+  Сеть Wi-Fi (Cisco Aironet, SSID `weasgley`) описана в `silentHill/NETWORK.md` — это актуальный источник по сети.
+- `ouija/`, `magic/`, `thinks/` — пока заготовки.
+
+## Правила
+- Прошивки ESP32, обновляемые по OTA, — с автооткатом (см. глобальный `~/.claude/CLAUDE.md`).
+- После изменения состояния стенда — синхронизировать код в репо и коммитить.
