@@ -695,14 +695,14 @@ static void publishAddress() {
 
 static void publishButtons() {
   mqtt.publish(TOPIC_BASE "buttons",
-    "Помехи:"     TOPIC_BASE "cmd:NOISE|"
-    "Динамик +:"  TOPIC_BASE "cmd:SPK+|"
-    "Динамик -:"  TOPIC_BASE "cmd:SPK-|"
-    "Микрофон +:" TOPIC_BASE "cmd:MIC+|"
-    "Микрофон -:" TOPIC_BASE "cmd:MIC-|"
-    "Порог +:"    TOPIC_BASE "cmd:THR+|"
-    "Порог -:"    TOPIC_BASE "cmd:THR-|"
-    "VOX вкл/выкл:" TOPIC_BASE "cmd:VOX", 0, true);
+    "Noise:" TOPIC_BASE "cmd:NOISE|"
+    "Spk+:"  TOPIC_BASE "cmd:SPK+|"
+    "Spk-:"  TOPIC_BASE "cmd:SPK-|"
+    "Mic+:"  TOPIC_BASE "cmd:MIC+|"
+    "Mic-:"  TOPIC_BASE "cmd:MIC-|"
+    "Thr+:"  TOPIC_BASE "cmd:THR+|"
+    "Thr-:"  TOPIC_BASE "cmd:THR-|"
+    "VOX:"   TOPIC_BASE "cmd:VOX", 0, true);
 }
 
 static void printHelp() {
