@@ -160,29 +160,140 @@ static inline float biquadRun(Biquad& f, float x) {
   return y;
 }
 
+// Полосовой (постоянный пик 0 дБ) — только коэффициенты, состояние не трогаем
+static void biquadSetBandpass(Biquad& f, float fc, float q) {
+  float w  = 2.0f * PI * fc / SAMPLE_RATE;
+  float c  = cosf(w);
+  float al = sinf(w) / (2.0f * q);
+  float a0 = 1.0f + al;
+  f.b0 = al / a0; f.b1 = 0; f.b2 = -al / a0;
+  f.a1 = -2 * c / a0;
+  f.a2 = (1 - al) / a0;
+}
+
 // ============================================================
-//  Жуткие помехи: шипение с замираниями, треск, завывание,
-//  свист "настройки на волну". Параметры случайные при каждом старте.
+//  Жуткие помехи: эфир (шипение, треск, гул, цифровые развалы) +
+//  1–3 человеческих крика, рвано прорывающихся сквозь эфир.
+//  Всё через перегруз. Параметры случайные при каждом старте.
 // ============================================================
+
+// Форманты гласных крика: А, Э, О, "а-э"
+static const float VOWELS[4][3] = {
+  { 1000, 1500, 2700 },
+  {  750, 1900, 2700 },
+  {  700, 1100, 2600 },
+  {  900, 1700, 2800 },
+};
+
+struct Scream {
+  bool     on;
+  uint32_t at, len;
+  float    f0, ph, vibPh, vibF, vibD, jit, shimmer, rough, drive, level;
+  bool     oddCycle;
+  int      vFrom, vTo;
+  Biquad   fm[3];
+  float    gate, gateTarget;
+  uint32_t gateNext;
+
+  void init(uint32_t start, uint32_t total) {
+    on    = true;
+    at    = start;
+    len   = (uint32_t)((0.5f + 1.2f * urand()) * SAMPLE_RATE);
+    if (at + len > total) len = total > at ? total - at : 0;
+    f0    = 350 + 450 * urand();
+    ph = vibPh = jit = 0;
+    vibF  = 5.5f + 4.0f * urand();
+    vibD  = 0.02f + 0.05f * urand();
+    shimmer  = 1;
+    rough    = 0.2f + 0.6f * urand();          // "хрип": неровные периоды
+    drive    = 3.0f + 5.0f * urand();
+    level    = 0.6f + 0.4f * urand();
+    oddCycle = false;
+    vFrom = xrand() % 4;
+    vTo   = xrand() % 4;
+    for (int i = 0; i < 3; i++) { biquadInit(fm[i], false, 1000); }
+    gate = 0; gateTarget = 1; gateNext = 0;
+  }
+
+  float next(uint32_t pos) {
+    if (!on || pos < at) return 0;
+    uint32_t t = pos - at;
+    if (t >= len) { on = false; return 0; }
+    float x = (float)t / len;
+    const float dt = 1.0f / SAMPLE_RATE;
+
+    // контур высоты: взлёт → держит → срывается вниз
+    float pm;
+    if (x < 0.2f)      pm = 0.8f + 0.35f * (x / 0.2f);
+    else if (x < 0.7f) pm = 1.15f - 0.1f * ((x - 0.2f) / 0.5f);
+    else               pm = 1.05f - 0.45f * ((x - 0.7f) / 0.3f);
+
+    vibPh += 2 * PI * vibF * dt;
+    if (vibPh > 2 * PI) vibPh -= 2 * PI;
+    jit += (frand() * 0.04f - jit) * 0.02f;
+    float f = f0 * pm * (1 + vibD * sinf(vibPh)) * (1 + jit);
+
+    // источник: пила с неровными периодами + придыхание
+    ph += f * dt;
+    if (ph >= 1) {
+      ph -= 1;
+      oddCycle = !oddCycle;
+      shimmer  = (oddCycle ? 1.0f - rough : 1.0f) * (0.7f + 0.3f * urand());
+    }
+    float src = (2 * ph - 1) * shimmer + frand() * 0.35f;
+
+    // форманты, плавно перетекают из одной гласной в другую
+    if ((t & 63) == 0) {
+      float lift = 1 + 0.15f * (pm - 1);        // выше крик — выше форманты
+      static const float Q[3] = { 4, 7, 9 };
+      for (int i = 0; i < 3; i++) {
+        float fc = (VOWELS[vFrom][i] + (VOWELS[vTo][i] - VOWELS[vFrom][i]) * x) * lift;
+        biquadSetBandpass(fm[i], fc, Q[i]);
+      }
+    }
+    float v = biquadRun(fm[0], src) + 0.8f * biquadRun(fm[1], src) + 0.5f * biquadRun(fm[2], src);
+
+    // огибающая
+    float env = 1;
+    uint32_t att = SAMPLE_RATE / 25, rel = SAMPLE_RATE / 5;
+    if (t < att)       env = (float)t / att;
+    if (t + rel > len) env *= (float)(len - t) / rel;
+
+    // прорыв сквозь эфир: рваные куски 25–180 мс
+    if (t >= gateNext) {
+      gateTarget = (urand() < 0.72f) ? 1.0f : 0.03f;
+      gateNext   = t + (uint32_t)((0.025f + 0.155f * urand()) * SAMPLE_RATE);
+    }
+    gate += (gateTarget - gate) * 0.01f;
+
+    return tanhf(v * drive) * env * gate * level;
+  }
+};
+
 struct Creepy {
   bool     active = false;
   uint32_t pos = 0, len = 0, fadeOut = 0;
 
-  // шипение
+  // эфир
   Biquad hissLp, hissHp;
   float  hissLevel, fadePh, fadeF;
-  // треск
   float  crackRate, crEnv, crAmp, crDecay;
-  // завывание: два расстроенных генератора с вибрато
-  bool     howlOn;
-  float    hPh1, hPh2, hFreq, hTarget, hDetune, vibPh, vibF, vibDepth, hAmp, hAmpTarget;
-  uint32_t hNextChange;
+  // гул
+  float  rumLp, rumPh, rumF, swellPh, swellF, rumLevel;
+  // цифровые развалы
+  bool     crushOn;
+  uint32_t crushNext;
+  int      crushHold, crushCnt;
+  float    crushVal, crushStep;
   // свист настройки
   bool     sweepOn;
   uint32_t sAt, sLen;
   float    sPh, sFreq, sMul;
-  // "радио" полоса на выходе
+  // крики
+  Scream   sc[3];
+  // выход
   Biquad outHp, outLp;
+  float  masterDrive;
 
   void start(uint32_t ms) {
     rngState ^= esp_random();
@@ -190,37 +301,43 @@ struct Creepy {
     fadeOut = min<uint32_t>(len / 2, 2 * SAMPLE_RATE);   // плавное затухание до 2 с
     pos     = 0;
 
-    biquadInit(hissLp, false, 1800 + 1500 * urand());
+    biquadInit(hissLp, false, 2000 + 1500 * urand());
     biquadInit(hissHp, true,  200 + 300 * urand());
-    hissLevel = 0.25f + 0.25f * urand();
+    hissLevel = 0.35f + 0.25f * urand();
     fadePh    = 0;
     fadeF     = 0.3f + 1.2f * urand();
-
-    crackRate = (8 + 30 * urand()) / SAMPLE_RATE;
+    crackRate = (15 + 35 * urand()) / SAMPLE_RATE;
     crEnv = 0; crAmp = 0; crDecay = 0.9f;
 
-    howlOn      = urand() < 0.8f;
-    hPh1 = hPh2 = 0;
-    hFreq       = 200 + 500 * urand();
-    hTarget     = hFreq;
-    hDetune     = 1.5f + 3.0f * urand();
-    vibPh       = 0;
-    vibF        = 4.5f + 3.0f * urand();
-    vibDepth    = 0.015f + 0.03f * urand();
-    hAmp        = 0;
-    hAmpTarget  = 0.5f + 0.5f * urand();
-    hNextChange = 0;
+    rumLp = 0; rumPh = 0;
+    rumF     = 55 + 50 * urand();
+    swellPh  = 0;
+    swellF   = 0.2f + 0.4f * urand();
+    rumLevel = 0.3f + 0.3f * urand();
 
-    sweepOn = urand() < 0.8f;
-    sLen    = (uint32_t)((0.8f + 1.4f * urand()) * SAMPLE_RATE);
-    sAt     = (uint32_t)((0.2f + 1.8f * urand()) * SAMPLE_RATE);
-    float f0 = 400 + 2000 * urand(), f1 = 400 + 2000 * urand();
+    crushOn = false; crushNext = 0; crushCnt = 0; crushVal = 0;
+    crushHold = 2; crushStep = 0.1f;
+
+    sweepOn = urand() < 0.4f;
+    sLen    = (uint32_t)((0.4f + 0.8f * urand()) * SAMPLE_RATE);
+    sAt     = (uint32_t)(urand() * (len > sLen ? len - sLen : 0));
+    float f0 = 500 + 2000 * urand(), f1 = 500 + 2000 * urand();
     sFreq   = f0;
     sMul    = powf(f1 / f0, 1.0f / sLen);
     sPh     = 0;
 
-    biquadInit(outHp, true,  300);
-    biquadInit(outLp, false, 3400);
+    // 1–3 крика: первый через 0.2–1.2 с, остальные где попало
+    int n = 1 + xrand() % 3;
+    for (int i = 0; i < 3; i++) sc[i].on = false;
+    for (int i = 0; i < n; i++) {
+      uint32_t at = (i == 0) ? (uint32_t)((0.2f + 1.0f * urand()) * SAMPLE_RATE)
+                             : (uint32_t)(urand() * len * 0.8f);
+      sc[i].init(at, len);
+    }
+
+    biquadInit(outHp, true,  250);
+    biquadInit(outLp, false, 3800);
+    masterDrive = 2.0f + 1.5f * urand();
     active = true;
   }
 
@@ -229,65 +346,76 @@ struct Creepy {
     if (!active) return 0;
     const float dt = 1.0f / SAMPLE_RATE;
 
-    // огибающая: вход 100 мс, выход — плавно (cos) за fadeOut
+    // огибающая: вход 60 мс, выход — плавно (cos) за fadeOut
     float env = 1.0f;
-    uint32_t fin = SAMPLE_RATE / 10;
+    uint32_t fin = SAMPLE_RATE * 6 / 100;
     if (pos < fin) env = (float)pos / fin;
     if (pos + fadeOut > len) {
       float x = (float)(len - pos) / fadeOut;          // 1 → 0
       env *= 0.5f - 0.5f * cosf(PI * x);
     }
 
-    // шипение с замираниями сигнала
+    // шипение с замираниями
     fadePh += 2 * PI * fadeF * dt;
     if (fadePh > 2 * PI) { fadePh -= 2 * PI; fadeF = 0.3f + 1.2f * urand(); }
-    float fade = 0.35f + 0.65f * (0.5f + 0.5f * sinf(fadePh));
+    float fade = 0.4f + 0.6f * (0.5f + 0.5f * sinf(fadePh));
     float hiss = biquadRun(hissHp, biquadRun(hissLp, frand())) * hissLevel * fade * 2.0f;
 
-    // треск: короткие щелчки и редкие "хрусты"
+    // треск: щелчки и "хрусты"
     if (urand() < crackRate) {
-      crEnv = 1.0f;
-      crAmp = 0.3f + 0.7f * urand();
-      crDecay = (urand() < 0.15f) ? 0.995f : 0.9f;
+      crEnv   = 1.0f;
+      crAmp   = 0.4f + 0.6f * urand();
+      crDecay = (urand() < 0.2f) ? 0.996f : 0.9f;
     }
     float crack = frand() * crEnv * crAmp;
     crEnv *= crDecay;
 
-    // завывание
-    float howl = 0;
-    if (howlOn) {
-      if (pos >= hNextChange) {
-        hTarget     = 180 + 720 * urand();
-        hAmpTarget  = (urand() < 0.25f) ? 0.0f : 0.4f + 0.6f * urand();
-        hNextChange = pos + (uint32_t)((0.4f + 0.9f * urand()) * SAMPLE_RATE);
-      }
-      hFreq += (hTarget - hFreq) * 0.0002f;
-      hAmp  += (hAmpTarget - hAmp) * 0.0003f;
-      vibPh += 2 * PI * vibF * dt;
-      if (vibPh > 2 * PI) vibPh -= 2 * PI;
-      float f = hFreq * (1.0f + vibDepth * sinf(vibPh));
-      hPh1 += 2 * PI * f * dt;
-      hPh2 += 2 * PI * (f + hDetune) * dt;
-      if (hPh1 > 2 * PI) hPh1 -= 2 * PI;
-      if (hPh2 > 2 * PI) hPh2 -= 2 * PI;
-      howl = tanhf(1.5f * (sinf(hPh1) + 0.7f * sinf(hPh2))) * hAmp * 0.45f;
-    }
+    // низкий перегруженный гул, накатывает волнами
+    rumLp += (frand() - rumLp) * 0.06f;
+    rumPh += rumF * dt;
+    if (rumPh >= 1) rumPh -= 1;
+    swellPh += 2 * PI * swellF * dt;
+    if (swellPh > 2 * PI) swellPh -= 2 * PI;
+    float rumble = tanhf(3.0f * (rumLp * 4.0f + 0.6f * (2 * rumPh - 1))) *
+                   rumLevel * (0.3f + 0.7f * (0.5f + 0.5f * sinf(swellPh)));
 
-    // свист настройки на волну
+    // свист настройки (грязный, почти квадрат)
     float sweep = 0;
     if (sweepOn && pos >= sAt && pos < sAt + sLen) {
       float x = (float)(pos - sAt) / sLen;
       sPh += 2 * PI * sFreq * dt;
       if (sPh > 2 * PI) sPh -= 2 * PI;
       sFreq *= sMul;
-      sweep = (sinf(sPh) + 0.2f * sinf(2 * sPh)) * sinf(PI * x) * 0.35f;
+      sweep = tanhf(3.0f * sinf(sPh)) * sinf(PI * x) * 0.3f;
     }
 
-    float s = hiss + crack * 0.7f + howl + sweep;
+    // крики
+    float scream = 0;
+    for (int i = 0; i < 3; i++) scream += sc[i].next(pos);
+
+    float s = hiss * 0.6f + crack * 0.9f + rumble + sweep + scream * 1.2f;
+
+    // цифровые развалы: куски с огрублением сэмплов
+    if (pos >= crushNext) {
+      crushOn   = urand() < 0.35f;
+      crushHold = 2 + xrand() % 6;
+      crushStep = 0.06f + 0.12f * urand();
+      crushNext = pos + (uint32_t)((0.04f + 0.3f * urand()) * SAMPLE_RATE);
+    }
+    if (crushOn) {
+      if (crushCnt-- <= 0) {
+        crushCnt = crushHold;
+        crushVal = roundf(s / crushStep) * crushStep;
+      }
+      s = crushVal;
+    }
+
+    // "радио" полоса и перегруз на выходе
     s = biquadRun(outLp, biquadRun(outHp, s));
+    s = tanhf(s * masterDrive);
 
     if (++pos >= len) active = false;
-    return s * env * 14000.0f;
+    return s * env * 30000.0f;
   }
 };
 
