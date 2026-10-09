@@ -191,6 +191,8 @@ struct Scream {
   bool     on;
   uint32_t at, len;
   float    f0, ph, vibPh, vibF, vibD, jit, shimmer, rough, drive, level;
+  float    sylPh, sylF, sylD, brk, brkTarget;   // надрыв "АаААа" и срывы голоса
+  uint32_t brkNext;
   bool     oddCycle;
   int      vFrom, vTo;
   Biquad   fm[3];
@@ -202,17 +204,21 @@ struct Scream {
     at    = start;
     len   = (uint32_t)((0.5f + 1.2f * urand()) * SAMPLE_RATE);
     if (at + len > total) len = total > at ? total - at : 0;
-    f0    = 350 + 450 * urand();
+    f0    = 600 + 500 * urand();
     ph = vibPh = jit = 0;
     vibF  = 5.5f + 4.0f * urand();
     vibD  = 0.02f + 0.05f * urand();
     shimmer  = 1;
-    rough    = 0.2f + 0.6f * urand();          // "хрип": неровные периоды
-    drive    = 3.0f + 5.0f * urand();
+    rough    = 0.3f + 0.6f * urand();          // "хрип": неровные периоды
+    drive    = 5.0f + 6.0f * urand();
+    sylPh = 0;
+    sylF  = 3.0f + 3.0f * urand();
+    sylD  = 0.08f + 0.1f * urand();
+    brk = 1; brkTarget = 1; brkNext = 0;
     level    = 0.6f + 0.4f * urand();
     oddCycle = false;
-    vFrom = xrand() % 4;
-    vTo   = xrand() % 4;
+    vFrom = (xrand() & 1) ? 0 : 3;              // "А" или "а-э"
+    vTo   = (xrand() & 1) ? 0 : 3;
     for (int i = 0; i < 3; i++) { biquadInit(fm[i], false, 1000); }
     gate = 0; gateTarget = 1; gateNext = 0;
   }
@@ -233,7 +239,18 @@ struct Scream {
     vibPh += 2 * PI * vibF * dt;
     if (vibPh > 2 * PI) vibPh -= 2 * PI;
     jit += (frand() * 0.04f - jit) * 0.02f;
-    float f = f0 * pm * (1 + vibD * sinf(vibPh)) * (1 + jit);
+
+    // надрыв: голос качается волнами + резкие срывы вверх
+    sylPh += 2 * PI * sylF * dt;
+    if (sylPh > 2 * PI) { sylPh -= 2 * PI; sylF = 3.0f + 3.0f * urand(); }
+    float syl = sinf(sylPh);
+    if (t >= brkNext) {
+      brkTarget = (urand() < 0.3f) ? 1.25f + 0.25f * urand() : 1.0f;
+      brkNext   = t + (uint32_t)((0.05f + 0.15f * urand()) * SAMPLE_RATE);
+    }
+    brk += (brkTarget - brk) * 0.004f;
+
+    float f = f0 * pm * brk * (1 + sylD * syl) * (1 + vibD * sinf(vibPh)) * (1 + jit);
 
     // источник: пила с неровными периодами + придыхание
     ph += f * dt;
@@ -246,7 +263,7 @@ struct Scream {
 
     // форманты, плавно перетекают из одной гласной в другую
     if ((t & 63) == 0) {
-      float lift = 1 + 0.15f * (pm - 1);        // выше крик — выше форманты
+      float lift = 1.1f + 0.3f * (pm * brk - 1); // выше крик — выше форманты
       static const float Q[3] = { 4, 7, 9 };
       for (int i = 0; i < 3; i++) {
         float fc = (VOWELS[vFrom][i] + (VOWELS[vTo][i] - VOWELS[vFrom][i]) * x) * lift;
@@ -268,7 +285,64 @@ struct Scream {
     }
     gate += (gateTarget - gate) * 0.01f;
 
-    return tanhf(v * drive) * env * gate * level;
+    float amp = 0.65f + 0.35f * syl;
+    return tanhf(v * drive) * env * gate * level * amp;
+  }
+};
+
+// Скрежет "пенопластом по стеклу": высокий, рывками, с дрожанием трения
+struct Screech {
+  bool     on;
+  uint32_t at, len, jumpAt;
+  float    f, fTarget, ph, chatPh, chatF, chat, drive, level;
+  Biquad   bp;
+
+  void init(uint32_t start, uint32_t total) {
+    on    = true;
+    at    = start;
+    len   = (uint32_t)((0.4f + 1.1f * urand()) * SAMPLE_RATE);
+    if (at + len > total) len = total > at ? total - at : 0;
+    f     = 2200 + 3300 * urand();
+    fTarget = f;
+    jumpAt = 0;
+    ph = chatPh = 0;
+    chatF = 15 + 40 * urand();
+    chat  = 1;
+    drive = 3.0f + 4.0f * urand();
+    level = 0.5f + 0.4f * urand();
+    biquadInit(bp, false, 1000);
+  }
+
+  float next(uint32_t pos) {
+    if (!on || pos < at) return 0;
+    uint32_t t = pos - at;
+    if (t >= len) { on = false; return 0; }
+    const float dt = 1.0f / SAMPLE_RATE;
+
+    // рывки высоты
+    if (t >= jumpAt) {
+      fTarget = 2200 + 3300 * urand();
+      jumpAt  = t + (uint32_t)((0.03f + 0.1f * urand()) * SAMPLE_RATE);
+    }
+    f += (fTarget - f) * 0.003f;
+    if ((t & 31) == 0) biquadSetBandpass(bp, f, 12);
+
+    // дрожание трения: залипает и срывается
+    chatPh += chatF * dt;
+    if (chatPh >= 1) { chatPh -= 1; chatF = 15 + 40 * urand(); }
+    float target = (chatPh < 0.6f) ? 1.0f : 0.15f;
+    chat += (target - chat) * 0.02f;
+
+    ph += f * dt;
+    if (ph >= 1) ph -= 1;
+    float src = (2 * ph - 1) * 0.6f + biquadRun(bp, frand()) * 3.0f;
+
+    float env = 1;
+    uint32_t att = SAMPLE_RATE / 50, rel = SAMPLE_RATE / 8;
+    if (t < att)       env = (float)t / att;
+    if (t + rel > len) env *= (float)(len - t) / rel;
+
+    return tanhf(src * drive) * chat * env * level;
   }
 };
 
@@ -291,8 +365,9 @@ struct Creepy {
   bool     sweepOn;
   uint32_t sAt, sLen;
   float    sPh, sFreq, sMul;
-  // крики
+  // крики и скрежет
   Scream   sc[3];
+  Screech  sq[2];
   // выход
   Biquad outHp, outLp;
   float  masterDrive;
@@ -303,8 +378,8 @@ struct Creepy {
     fadeOut = min<uint32_t>(len / 2, 2 * SAMPLE_RATE);   // плавное затухание до 2 с
     pos     = 0;
 
-    biquadInit(hissLp, false, 2000 + 1500 * urand());
-    biquadInit(hissHp, true,  200 + 300 * urand());
+    biquadInit(hissLp, false, 4000 + 2500 * urand());
+    biquadInit(hissHp, true,  500 + 500 * urand());
     hissLevel = 0.35f + 0.25f * urand();
     fadePh    = 0;
     fadeF     = 0.3f + 1.2f * urand();
@@ -315,7 +390,7 @@ struct Creepy {
     rumF     = 55 + 50 * urand();
     swellPh  = 0;
     swellF   = 0.2f + 0.4f * urand();
-    rumLevel = 0.3f + 0.3f * urand();
+    rumLevel = 0.1f + 0.15f * urand();
 
     crushOn = false; crushNext = 0; crushCnt = 0; crushVal = 0;
     crushHold = 2; crushStep = 0.1f;
@@ -328,17 +403,28 @@ struct Creepy {
     sMul    = powf(f1 / f0, 1.0f / sLen);
     sPh     = 0;
 
-    // 1–3 крика: первый через 0.2–1.2 с, остальные где попало
-    int n = 1 + xrand() % 3;
+    // что выпало: крик, скрежет или оба. Первое — через 0.2–1.2 с, остальное где попало
     for (int i = 0; i < 3; i++) sc[i].on = false;
-    for (int i = 0; i < n; i++) {
-      uint32_t at = (i == 0) ? (uint32_t)((0.2f + 1.0f * urand()) * SAMPLE_RATE)
-                             : (uint32_t)(urand() * len * 0.8f);
+    for (int i = 0; i < 2; i++) sq[i].on = false;
+    uint32_t r = xrand() % 3;                     // 0 = крики, 1 = скрежет, 2 = оба
+    int nSc = (r == 1) ? 0 : 1 + xrand() % 3;
+    int nSq = (r == 0) ? 0 : 1 + xrand() % 2;
+    bool first = true;
+    for (int i = 0; i < nSc; i++) {
+      uint32_t at = first ? (uint32_t)((0.2f + 1.0f * urand()) * SAMPLE_RATE)
+                          : (uint32_t)(urand() * len * 0.8f);
       sc[i].init(at, len);
+      first = false;
+    }
+    for (int i = 0; i < nSq; i++) {
+      uint32_t at = first ? (uint32_t)((0.2f + 1.0f * urand()) * SAMPLE_RATE)
+                          : (uint32_t)(urand() * len * 0.8f);
+      sq[i].init(at, len);
+      first = false;
     }
 
-    biquadInit(outHp, true,  250);
-    biquadInit(outLp, false, 3800);
+    biquadInit(outHp, true,  400);
+    biquadInit(outLp, false, 6500);
     masterDrive = 2.0f + 1.5f * urand();
     active = true;
   }
@@ -391,11 +477,12 @@ struct Creepy {
       sweep = tanhf(3.0f * sinf(sPh)) * sinf(PI * x) * 0.3f;
     }
 
-    // крики
+    // крики и скрежет
     float scream = 0;
     for (int i = 0; i < 3; i++) scream += sc[i].next(pos);
+    for (int i = 0; i < 2; i++) scream += sq[i].next(pos);
 
-    float s = hiss * 0.6f + crack * 0.9f + rumble + sweep + scream * 1.2f;
+    float s = hiss * 0.7f + crack * 0.9f + rumble + sweep + scream * 1.2f;
 
     // цифровые развалы: куски с огрублением сэмплов
     if (pos >= crushNext) {
