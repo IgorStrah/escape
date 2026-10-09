@@ -101,7 +101,7 @@ typedef struct {
   uint16_t noiseMs;       // длительность помех
 } Cfg;
 
-static const Cfg CFG_DEFAULTS = { 1, 5, 5, 1, -30.0f, 12.0f, 6.0f, 3, 700, 500, 5000, 5000 };
+static const Cfg CFG_DEFAULTS = { 1, 5, 5, 1, -18.0f, 12.0f, 6.0f, 8, 700, 500, 5000, 5000 };
 static Cfg cfg = CFG_DEFAULTS;
 static Preferences prefs;
 
