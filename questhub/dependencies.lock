@@ -1,0 +1,49 @@
+dependencies:
+  espressif/mdns:
+    component_hash: 
+      b5b30022c46302eab89c1d2e3b6fb5918a627563a7462f0ee284b22b9a934967
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.14.0
+  espressif/mosquitto:
+    component_hash: 
+      2d20d3d770e1eba2d760febdfda1a42fefe76d535e5805985c4cc3cefafe8450
+    dependencies:
+    - name: espressif/sock_utils
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^0.2
+    - name: idf
+      require: private
+      version: '>=5.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.0.20~9
+  espressif/sock_utils:
+    component_hash: 
+      b2e5cafc60dfefd05720ababb9fca0dfe2830fb9d71f97e5336de36a84c591c9
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 0.2.2
+  idf:
+    source:
+      type: idf
+    version: 5.5.2
+direct_dependencies:
+- espressif/mdns
+- espressif/mosquitto
+- idf
+manifest_hash: 3bb02df78876519d4268fe39d5b8b62da8d43b582e41a310ef5a16fa77f59771
+target: esp32s3
+version: 2.0.0
