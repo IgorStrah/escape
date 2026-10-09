@@ -81,6 +81,8 @@ static const char* T_TV    = "quest/main/room0/info";   // ТВ: "... exit=OPEN 
 #define ECHO_VOL          25       // эхо: 0=выкл, из 256
 #define ECHO_SAMPLES      ((SAMPLE_RATE * ECHO_DELAY_MS) / 1000)
 
+#define NOISE_VOLUME      0.9f     // помехи: доля от максимума, не зависит от Spk+/-
+
 #define WS_MAX_CLIENTS    4
 
 // ============ Настройки (NVS) ============
@@ -415,7 +417,7 @@ struct Creepy {
     s = tanhf(s * masterDrive);
 
     if (++pos >= len) active = false;
-    return s * env * 30000.0f;
+    return s * env * 32767.0f;
   }
 };
 
@@ -549,8 +551,8 @@ void playTask(void* arg) {
         echoPos = (echoPos + 1) % ECHO_SAMPLES;
         s = v;
       }
-      if (noiseOn) s += creepy.next();
       s *= vol;
+      if (noiseOn) s += creepy.next() * NOISE_VOLUME;   // помехи — всегда на своей громкости
       if (s >  32767) s =  32767;
       if (s < -32768) s = -32768;
       out[i] = (int16_t)s;
