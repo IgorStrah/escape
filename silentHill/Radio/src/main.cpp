@@ -981,8 +981,20 @@ static void handleCommand(String line) {
   if (mqtt.connected()) publishInfo();
 }
 
-static void scheduleNoise(const char* why) {
-  noiseAtMs = millis() + cfg.doorDelayMs;
+// Каждая дверь даёт помехи один раз; повторные сообщения той же двери
+// в течение DOOR_COOLDOWN_MS игнорируются (защита от "зависших" помех)
+#define DOOR_COOLDOWN_MS 60000UL
+enum { DOOR_TV = 0, DOOR_BOX, DOOR_EXIT, DOOR_COUNT };
+
+static void scheduleNoise(int door, const char* why) {
+  static uint32_t lastMs[DOOR_COUNT] = {0};
+  uint32_t now = millis();
+  if (lastMs[door] && now - lastMs[door] < DOOR_COOLDOWN_MS) {
+    Serial.printf("[DOOR] %s — повтор, игнорирую\n", why);
+    return;
+  }
+  lastMs[door] = now;
+  noiseAtMs = now + cfg.doorDelayMs;
   if (noiseAtMs == 0) noiseAtMs = 1;
   Serial.printf("[DOOR] %s → помехи через %u мс\n", why, cfg.doorDelayMs);
 }
@@ -991,17 +1003,19 @@ static void setupMqtt() {
   mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { handleCommand(String(p)); });
 
   mqtt.subscribe(T_DOOR1, [](const char* t, const char* p) {
-    if (strcasecmp(p, "OPEN") == 0) scheduleNoise("дверь 1 (ТВ)");
+    if (strcasecmp(p, "OPEN") == 0) scheduleNoise(DOOR_TV, "дверь 1 (ТВ)");
   });
+  // Бокс шлёт "RELAY3 open" один раз, а потом каждые 5 с "RELAY3 open, closing in Ns" —
+  // реагируем только на точное первое сообщение
   mqtt.subscribe(T_BOX, [](const char* t, const char* p) {
-    if (strncmp(p, "RELAY3 open", 11) == 0) scheduleNoise("RFID-бокс RELAY3");
+    if (strcmp(p, "RELAY3 open") == 0) scheduleNoise(DOOR_BOX, "RFID-бокс RELAY3");
   });
   // Выход: ТВ шлёт info с "exit=CLOSED"/"exit=OPEN" — ловим переход в OPEN
   mqtt.subscribe(T_TV, [](const char* t, const char* p) {
     static int8_t prev = -1;
     int8_t now = strstr(p, "exit=OPEN") ? 1 : (strstr(p, "exit=CLOSED") ? 0 : -1);
     if (now < 0) return;
-    if (prev == 0 && now == 1) scheduleNoise("выходная дверь");
+    if (prev == 0 && now == 1) scheduleNoise(DOOR_EXIT, "выходная дверь");
     prev = now;
   });
 
