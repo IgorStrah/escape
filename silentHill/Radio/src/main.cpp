@@ -926,6 +926,7 @@ static void printHelp() {
   Serial.println(F(
     "Команды (Serial или " TOPIC_BASE "cmd), всё сохраняется сразу:\n"
     "  NOISE          помехи сейчас\n"
+    "  REBOOT         перезагрузка\n"
     "  SPK+ / SPK-    громкость динамика (0..10)\n"
     "  MIC+ / MIC-    громкость прослушки (0..10, шаг 3 дБ)\n"
     "  THR+ / THR-    порог VOX ±3 дБ\n"
@@ -954,6 +955,7 @@ static void handleCommand(String line) {
   if      (cmd == "HELP" || cmd == "?")    { printHelp(); return; }
   else if (cmd == "M")                      { meterOn = !meterOn; return; }
   else if (cmd == "NOISE")                  { noiseRequest = true; return; }
+  else if (cmd == "REBOOT")                 { Serial.println(F("[CMD] reboot")); delay(200); ESP.restart(); }
   else if (cmd == "SPK+")                   { if (cfg.spkVol < 10) cfg.spkVol++; }
   else if (cmd == "SPK-")                   { if (cfg.spkVol > 0)  cfg.spkVol--; }
   else if (cmd == "MIC+")                   { if (cfg.micVol < 10) cfg.micVol++; }
