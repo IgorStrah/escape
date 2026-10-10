@@ -1075,6 +1075,78 @@ static void wifiCheck() {
 }
 
 // ============================================================
+//  Wi-Fi: переход на точку сильнее
+//  ESP сама не уходит со своей точки, пока связь не оборвётся. Если сигнал
+//  слабый (≤ ROAM_WEAK_DBM) и ROAM_STABLE_MS почти не меняется — рацию положили,
+//  она стоит на месте. Тогда сканируем эфир и переходим на другую точку,
+//  если та сильнее хотя бы на ROAM_BETTER_DB. Не чаще раза в ROAM_COOLDOWN_MS.
+// ============================================================
+#define ROAM_WEAK_DBM     -85
+#define ROAM_STABLE_MS    20000UL
+#define ROAM_STABLE_DB    6          // разброс rssi за окно: меньше — стоит на месте
+#define ROAM_BETTER_DB    8
+#define ROAM_COOLDOWN_MS  120000UL
+
+static void roamCheck() {
+  static int      rmin = 0, rmax = 0;
+  static uint32_t winStart = 0, lastSample = 0, lastScan = 0;
+  static bool     scanning = false;
+  uint32_t now = millis();
+
+  if (scanning) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return;
+    scanning = false;
+    winStart = 0;
+    if (n < 0) return;
+
+    int     cur = WiFi.RSSI();
+    uint8_t curB[6];
+    memcpy(curB, WiFi.BSSID(), 6);
+    int best = -1, bestR = -127;
+    for (int i = 0; i < n; i++) {
+      if (WiFi.SSID(i) != WIFI_SSID) continue;
+      if (memcmp(WiFi.BSSID(i), curB, 6) == 0) continue;
+      if (WiFi.RSSI(i) > bestR) { bestR = WiFi.RSSI(i); best = i; }
+    }
+    if (best >= 0 && bestR >= cur + ROAM_BETTER_DB) {
+      uint8_t b[6];
+      memcpy(b, WiFi.BSSID(best), 6);
+      int ch = WiFi.channel(best);
+      Serial.printf("[ROAM] перехожу: %s %d dBm → %s %d dBm (канал %d)\n",
+                    WiFi.BSSIDstr().c_str(), cur, WiFi.BSSIDstr(best).c_str(), bestR, ch);
+      WiFi.scanDelete();
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS, ch, b);   // если эта точка пропадёт — wifiCheck вернёт обычный поиск
+    } else {
+      Serial.printf("[ROAM] точки сильнее нет (сейчас %d dBm, другая %d dBm)\n", cur, bestR);
+      WiFi.scanDelete();
+    }
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) { winStart = 0; return; }
+  if (now - lastSample < 1000) return;
+  lastSample = now;
+
+  int r = WiFi.RSSI();
+  if (r == 0 || r > ROAM_WEAK_DBM) { winStart = 0; return; }
+  if (!winStart) { winStart = now; rmin = rmax = r; return; }
+  if (r < rmin) rmin = r;
+  if (r > rmax) rmax = r;
+  if (rmax - rmin > ROAM_STABLE_DB) { winStart = now; rmin = rmax = r; return; }   // носят — ждём
+  if (now - winStart < ROAM_STABLE_MS) return;
+  if (lastScan && now - lastScan < ROAM_COOLDOWN_MS) return;
+  if (now - lastAudioMs < 3000) return;    // идёт звук — скан его порвёт, подождём
+
+  lastScan = now;
+  Serial.printf("[ROAM] сигнал %d dBm (разброс %d dB за %lu с) — ищу точку сильнее\n",
+                r, rmax - rmin, (now - winStart) / 1000);
+  WiFi.scanNetworks(true, false, false, 120);   // фоном
+  scanning = true;
+}
+
+// ============================================================
 void setup() {
   {
     const esp_partition_t* run = esp_ota_get_running_partition();
@@ -1128,6 +1200,7 @@ void loop() {
   ota_confirm_or_rollback();
   mqtt.loop();
   wifiCheck();
+  roamCheck();
 
   uint32_t now = millis();
 
