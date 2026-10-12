@@ -121,6 +121,11 @@ IPAddress dns1    (192, 168, 8, 1);
 // ---- Пины (безопасные для C3 SuperMini, ещё не подтверждены на железе) ----
 #define LED_ROOM_PIN     2
 #define LED_CRYSTAL_PIN  3
+// Ветка "лёд #2..#4" вынесена на отдельный пин (провод от лёд #1 к лёд #2 сбоит).
+// Логически лента остаётся одной на 110 диодов: диоды BRANCH_FROM.. копируются сюда.
+#define LED_BRANCH_PIN   4
+#define BRANCH_FROM      77
+#define BRANCH_COUNT     33
 
 // ---- Лента "свет комнат" ----
 #define ROOM_LED_COUNT     110
@@ -199,6 +204,18 @@ uint8_t zoneHeat[ROOM_ZONE_COUNT][MAX_FLAME_ZONE_LEDS];
 // ОБЪЕКТЫ
 // ============================================================
 Adafruit_NeoPixel roomStrip(ROOM_LED_COUNT, LED_ROOM_PIN, NEO_GRB + NEO_KHZ800);
+Adafruit_NeoPixel branchStrip(BRANCH_COUNT, LED_BRANCH_PIN, NEO_GRB + NEO_KHZ800);
+
+// Скопировать диоды BRANCH_FROM.. (уже с яркостью) на ветку и отправить
+static void branchMirror() {
+  memcpy(branchStrip.getPixels(), roomStrip.getPixels() + BRANCH_FROM * 3, BRANCH_COUNT * 3);
+  branchStrip.show();
+}
+
+static void roomShow() {
+  roomStrip.show();
+  branchMirror();
+}
 Adafruit_NeoPixel crystalStrip(CRYSTAL_LED_COUNT, LED_CRYSTAL_PIN, NEO_GRB + NEO_KHZ800);
 
 WiFiClient   mqttNet;
@@ -465,12 +482,12 @@ void renderRoomZones() {
     if (roomZones[z].style == ZONE_MAGIC) renderZoneMagic(roomZones[z], darkness);
     else                                  renderZoneFlame(z, roomZones[z], darkness);
   }
-  roomStrip.show();
+  roomShow();
 }
 
 void renderRoomOff() {
   roomStrip.clear();
-  roomStrip.show();
+  roomShow();
 }
 
 void roomLoop() {
@@ -478,6 +495,7 @@ void roomLoop() {
     if (millis() - lastRoomRender >= DEMO_RENDER_MS) {
       lastRoomRender = millis();
       renderDemo(roomStrip, ROOM_LED_COUNT);
+      branchMirror();
     }
     return;
   }
@@ -660,7 +678,7 @@ void otaSetup() {
     otaInProgress = true;
     Serial.println("[OTA] начало заливки");
     roomStrip.clear();
-    roomStrip.show();
+    roomShow();
     crystalStrip.clear();
     crystalStrip.show();
   });
@@ -668,7 +686,7 @@ void otaSetup() {
   ArduinoOTA.onEnd([]() {
     Serial.println("[OTA] завершено, перезагрузка");
     for (uint16_t i = 0; i < ROOM_LED_COUNT; i++) roomStrip.setPixelColor(i, roomStrip.Color(0, 255, 0));
-    roomStrip.show();
+    roomShow();
     for (uint16_t i = 0; i < CRYSTAL_LED_COUNT; i++) crystalStrip.setPixelColor(i, crystalStrip.Color(0, 255, 0));
     crystalStrip.show();
   });
@@ -679,7 +697,7 @@ void otaSetup() {
     for (uint16_t i = 0; i < lit && i < ROOM_LED_COUNT; i++) {
       roomStrip.setPixelColor(i, roomStrip.Color(0, 0, 255));
     }
-    roomStrip.show();
+    roomShow();
   });
 
   ArduinoOTA.onError([](ota_error_t error) {
@@ -687,7 +705,7 @@ void otaSetup() {
     Serial.print("[OTA] ОШИБКА ");
     Serial.println(error);
     for (uint16_t i = 0; i < ROOM_LED_COUNT; i++) roomStrip.setPixelColor(i, roomStrip.Color(255, 0, 0));
-    roomStrip.show();
+    roomShow();
     for (uint16_t i = 0; i < CRYSTAL_LED_COUNT; i++) crystalStrip.setPixelColor(i, crystalStrip.Color(255, 0, 0));
     crystalStrip.show();
   });
@@ -862,9 +880,10 @@ void setup() {
   randomSeed(esp_random());
 
   roomStrip.begin();
+  branchStrip.begin();
   roomStrip.setBrightness(ROOM_BRIGHTNESS);
   roomStrip.clear();
-  roomStrip.show();
+  roomShow();
 
   crystalStrip.begin();
   crystalStrip.setBrightness(CRYSTAL_BRIGHTNESS);
@@ -891,6 +910,7 @@ void setup() {
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
     renderDemo(roomStrip, ROOM_LED_COUNT);
+      branchMirror();
     renderDemo(crystalStrip, CRYSTAL_LED_COUNT);
     delay(30);
   }
