@@ -24,6 +24,7 @@
 #include <ArduinoOTA.h>
 #include <PicoMQTT.h>
 #include "esp_ota_ops.h"
+#include "driver/gpio.h"
 
 // ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
 // Прошивка, пришедшая по OTA, считается рабочей только после Wi-Fi И MQTT к хабу.
@@ -102,11 +103,37 @@ static int pcaRead(uint8_t reg) {
 
 static void pcaAllOff() { pcaWrite(0xFD, 0x10); pcaWrite(0xFC, 0); pcaWrite(0xFB, 0); pcaWrite(0xFA, 0); }
 
-// Если плата перезагрузилась посреди обмена, PCA9685 может держать SDA в 0.
-// 9 тактов на SCL + STOP отпускают шину.
-static void i2cBusRecover() {
+// После перезагрузки без снятия питания пины шины могут остаться захваченными
+// (SCL прижат к 0). Поэтому: полностью отпустить пины → 9 тактов SCL + STOP →
+// Wire заново. Не ответил — программный сброс PCA9685 (SWRST) и пониженная частота.
+static int  lastI2cErr = 0;
+static char lineInfo[24] = "";
+
+// Есть ли внешняя подтяжка (10к на модуле) на каждой линии: с внутренней
+// подтяжкой к земле (~45к) линия с внешней подтяжкой всё равно читается как 1.
+static void i2cLineCheck() {
   Wire.end();
+  gpio_reset_pin((gpio_num_t)I2C_SDA);
+  gpio_reset_pin((gpio_num_t)I2C_SCL);
+  pinMode(I2C_SDA, INPUT_PULLDOWN);
+  pinMode(I2C_SCL, INPUT_PULLDOWN);
+  delay(5);
+  int sda = digitalRead(I2C_SDA), scl = digitalRead(I2C_SCL);
+  snprintf(lineInfo, sizeof(lineInfo), "SDA %s SCL %s", sda ? "ok" : "NOPULL", scl ? "ok" : "NOPULL");
+  Serial.printf("[I2C] линии: %s\n", lineInfo);
+}
+
+static void i2cReleasePins() {
+  Wire.end();
+  gpio_reset_pin((gpio_num_t)I2C_SDA);
+  gpio_reset_pin((gpio_num_t)I2C_SCL);
   pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, INPUT_PULLUP);
+  delay(2);
+}
+
+static void i2cBusRecover() {
+  i2cReleasePins();
   pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
   for (int i = 0; i < 9; i++) {
     digitalWrite(I2C_SCL, LOW);  delayMicroseconds(10);
@@ -115,12 +142,37 @@ static void i2cBusRecover() {
   pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);        // STOP: SDA 0→1 при SCL=1
   digitalWrite(I2C_SDA, LOW);  delayMicroseconds(10);
   digitalWrite(I2C_SDA, HIGH); delayMicroseconds(10);
+  gpio_reset_pin((gpio_num_t)I2C_SDA);
+  gpio_reset_pin((gpio_num_t)I2C_SCL);
+}
+
+static bool pcaProbe(uint32_t freq) {
+  Wire.begin(I2C_SDA, I2C_SCL, freq);
+  Wire.setTimeOut(50);
+  Wire.beginTransmission(PCA9685_ADDR);
+  lastI2cErr = Wire.endTransmission();
+  if (lastI2cErr == 0) return true;
+  // SWRST: general call 0x00, байт 0x06 — PCA9685 сбрасывается как после включения
+  Wire.beginTransmission(0x00);
+  Wire.write(0x06);
+  Wire.endTransmission();
+  delay(2);
+  Wire.beginTransmission(PCA9685_ADDR);
+  lastI2cErr = Wire.endTransmission();
+  return lastI2cErr == 0;
 }
 
 static bool pcaInit() {
-  i2cBusRecover();
-  Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
-  Wire.setTimeOut(50);
+  i2cLineCheck();
+  bool ok = false;
+  const uint32_t freqs[] = { I2C_FREQ, 50000, 10000 };
+  for (uint32_t f : freqs) {
+    i2cBusRecover();
+    if (pcaProbe(f)) { ok = true; Serial.printf("[PCA] ответил на %u Гц\n", f); break; }
+    Serial.printf("[PCA] нет ответа на %u Гц (err %d, SDA=%d SCL=%d)\n", f, lastI2cErr,
+                  digitalRead(I2C_SDA), digitalRead(I2C_SCL));
+  }
+  if (!ok) return false;
   int m1 = pcaRead(0x00);
   if (m1 < 0) return false;
   pcaAllOff();
@@ -245,7 +297,7 @@ static String warmList() {
 }
 
 static String infoLine() {
-  if (!pcaOk)   return "PCA9685 NOT FOUND (SDA4 SCL5)";
+  if (!pcaOk)   { char b[64]; snprintf(b, sizeof(b), "NO PCA9685 err %d | %s", lastI2cErr, lineInfo); return b; }
   if (lockOpen) return "OFF: lock open";
   if (!gameOn)  return "OFF: stopped";
   int boosting = 0;
