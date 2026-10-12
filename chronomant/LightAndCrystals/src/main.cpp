@@ -46,6 +46,14 @@
 #include <esp_system.h>
 #include <math.h>
 #include <string.h>
+#include "esp_ota_ops.h"
+
+// ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
+// Прошивка, пришедшая по OTA, считается рабочей только после Wi-Fi И MQTT к хабу.
+// Не вышло за ROLLBACK_TIMEOUT_MS — откат на предыдущую прошивку.
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
+static bool g_ota_pending = false;
 
 // ============================================================
 // КОНФИГУРАЦИЯ
@@ -115,7 +123,7 @@ IPAddress dns1    (192, 168, 8, 1);
 #define LED_CRYSTAL_PIN  3
 
 // ---- Лента "свет комнат" ----
-#define ROOM_LED_COUNT     99
+#define ROOM_LED_COUNT     110
 
 // ZONE_MAGIC — старый отдельный эффект (мягкая синяя пульсация), зона 1,
 // трогать не просили. ZONE_FLAME — общий "холодный огонь" (ниже), один
@@ -137,7 +145,7 @@ struct RoomZone {
 // Максимум диодов в одной ZONE_FLAME-зоне — под это выделен буфер "жара".
 #define MAX_FLAME_ZONE_LEDS 32
 
-// 6 зон, 10+31+25+11+11+11 = 99. Если физических полос станет больше —
+// 7 зон, 10+31+25+11+11+11+11 = 110. Если физических полос станет больше —
 // добавить сюда ещё строк (при MAX_FLAME_ZONE_LEDS >= их длины), остальной
 // код трогать не нужно.
 RoomZone roomZones[] = {
@@ -148,6 +156,7 @@ RoomZone roomZones[] = {
   { 66, 11, ZONE_FLAME, 70, 40,  60,  140,  25 },  // лёд #1 — спокойнее, белее
   { 77, 11, ZONE_FLAME, 65, 35,  50,  130,   0 },  // лёд #2 — нейтральный бело-синий
   { 88, 11, ZONE_FLAME, 75, 30,  50,  120, -20 },  // лёд #3 — спокойнее, холоднее/синее
+  { 99, 11, ZONE_FLAME, 68, 35,  55,  130,  10 },  // лёд #4 — между #1 и #2, чуть белее
 };
 #define ROOM_ZONE_COUNT (sizeof(roomZones) / sizeof(roomZones[0]))
 
@@ -828,7 +837,25 @@ void mqttPublishPeriodic() {
 // ============================================================
 // SETUP / LOOP
 // ============================================================
+static void ota_confirm_or_rollback() {
+  if (!g_ota_pending) return;
+  if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    g_ota_pending = false;
+    Serial.println("[OTA] сеть и хаб есть — прошивка ПОДТВЕРЖДЕНА");
+  } else if (millis() > ROLLBACK_TIMEOUT_MS) {
+    Serial.println("[OTA] нет сети/хаба 5 мин — ОТКАТ на предыдущую прошивку");
+    delay(200);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
 void setup() {
+  {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
+  }
   Serial.begin(115200);
   delay(2000);
 
@@ -889,6 +916,7 @@ void setup() {
 void loop() {
   ArduinoOTA.handle();
   if (otaInProgress) return;
+  ota_confirm_or_rollback();
 
   roomLoop();
   crystalsLoop();
