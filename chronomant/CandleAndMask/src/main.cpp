@@ -22,6 +22,14 @@
 #include <Adafruit_NeoPixel.h>
 #include <PubSubClient.h>
 #include <esp_system.h>
+#include "esp_ota_ops.h"
+
+// ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
+// Прошивка, пришедшая по OTA, считается рабочей только после Wi-Fi И MQTT к хабу.
+// Не вышло за ROLLBACK_TIMEOUT_MS — откат на предыдущую прошивку.
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
+static bool g_ota_pending = false;
 
 // ============================================================
 // КОНФИГУРАЦИЯ
@@ -159,8 +167,10 @@ uint8_t maskToLedPair[MASK_COUNT] = {
 // ============================================================
 // ТАБЛИЦА: СВЕЧА -> КАНАЛ MUX2
 // ============================================================
+// Датчики свечей стоят в обратном порядке: слот 1 = последний канал.
+// Нумерация слотов совпадает с пластинами Пельтье (1..8).
 uint8_t candleToChannel[MUX2_CANDLE_COUNT] = {
-  3, 4, 5, 6, 7, 8, 9, 10
+  10, 9, 8, 7, 6, 5, 4, 3
 };
 
 // ==================== ЦВЕТА ====================
@@ -1011,8 +1021,26 @@ void dumpAll() {
   Serial.println();
 }
 
+static void ota_confirm_or_rollback() {
+  if (!g_ota_pending) return;
+  if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    g_ota_pending = false;
+    Serial.println("[OTA] сеть и хаб есть — прошивка ПОДТВЕРЖДЕНА");
+  } else if (millis() > ROLLBACK_TIMEOUT_MS) {
+    Serial.println("[OTA] нет сети/хаба 5 мин — ОТКАТ на предыдущую прошивку");
+    delay(200);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
 // ==================== SETUP ====================
 void setup() {
+  {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
+  }
   Serial.begin(115200);
   delay(2000);
 
@@ -1107,6 +1135,7 @@ void setup() {
 void loop() {
   ArduinoOTA.handle();
   if (otaInProgress) return;   // во время заливки не мешаем
+  ota_confirm_or_rollback();
 
   unsigned long cycleStart = micros();
 
