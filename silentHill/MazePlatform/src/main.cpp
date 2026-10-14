@@ -123,7 +123,9 @@ static const bool INVERT_PITCH = true;
 // ============ Интервалы ============
 static const uint32_t MQTT_UPDATE_INTERVAL = 1000;
 static const uint32_t WIFI_CHECK_INTERVAL  = 10000;
-static const uint32_t FINPIN_DEBOUNCE_MS   = 300;   // ИК-датчик ловит вспышки света — нужна стабильность
+static uint32_t       finPinDebounceMs     = 80;    // шарик пересекает луч за 30-60 мс; меняется командой FINMS <мс>
+static const uint32_t FINPIN_ARM_MS        = 300;   // столько лунка должна быть пустой, чтобы взвести финиш
+static const uint8_t  MOTION_THR           = 25;    // отклонение пульта от центра (128), чтобы засчитать сторону
 
 // ============ Объекты ============
 PicoMQTT::Client mqtt(HUB_IP, HUB_MQTT_PORT);
@@ -191,6 +193,18 @@ unsigned long finPinEnableAfter = 0;
 // видел "пусто" (HIGH): иначе после перезагрузки шарик в лунке = мгновенный финиш.
 bool          finPinArmed       = false;
 unsigned long finPinHighSince   = 0;
+unsigned long finLastPulseMs    = 0;    // длительность последнего перекрытия луча — для подбора порога
+// Финиш от датчика засчитывается только если пульт хоть раз отклоняли во все 4 стороны
+// (с момента включения / ON / прошлого финиша). Ручной FINISH — без этого условия.
+volatile uint8_t motionMask     = 0;    // бит0 X+, бит1 X-, бит2 Y+, бит3 Y-
+static uint32_t finBlocked      = 0;    // сколько раз датчик сработал без движения
+static bool     finEvaluated    = false;// текущее перекрытие луча уже проверено
+
+static uint8_t motionCount() {
+  uint8_t m = motionMask, n = 0;
+  for (int i = 0; i < 4; i++) if (m & (1 << i)) n++;
+  return n;
+}
 
 // ============ Вспомогательные функции ============
 
@@ -270,7 +284,7 @@ void checkFinPin() {
   // Взвод: датчик стабильно видит "пусто"
   if (state == HIGH) {
     if (finPinLastState == LOW || finPinHighSince == 0) finPinHighSince = now;
-    if (!finPinArmed && now - finPinHighSince >= FINPIN_DEBOUNCE_MS) {
+    if (!finPinArmed && now - finPinHighSince >= FINPIN_ARM_MS) {
       finPinArmed = true;
       Serial.println("[FINPIN] взведён (лунка пустая)");
     }
@@ -279,12 +293,24 @@ void checkFinPin() {
 
   if (state == LOW && finPinLastState == HIGH) {
     finPinTriggerTime = now;
+    finEvaluated      = false;
+  }
+  if (state == HIGH && finPinLastState == LOW) {
+    finLastPulseMs = now - finPinTriggerTime;
+    Serial.printf("[FINPIN] луч перекрыт %lu мс\n", finLastPulseMs);
   }
 
-  if (state == LOW && finPinLastState == LOW) {
-    if ((now - finPinTriggerTime) >= FINPIN_DEBOUNCE_MS) {
+  if (state == LOW && finPinLastState == LOW && !finEvaluated) {
+    if ((now - finPinTriggerTime) >= finPinDebounceMs) {
+      finEvaluated = true;                     // одно перекрытие — одна проверка
       if (mazeActive && !mazeFinished) {
-        handleFinish();
+        if (motionCount() == 4) {
+          handleFinish();
+          motionMask = 0;
+        } else {
+          finBlocked++;
+          Serial.printf("[FINPIN] сработал, но пульт не двигали во все стороны (%u/4) — НЕ финиш\n", motionCount());
+        }
       }
     }
   }
@@ -349,6 +375,12 @@ void servoTask(void* pvParameters) {
     lx = (int16_t)rawX;
     ly = (int16_t)rawY;
     portEXIT_CRITICAL(&rawMux);
+
+    // Отметки движения пульта для проверки финиша
+    if (lx > 128 + MOTION_THR) motionMask |= 1;
+    if (lx < 128 - MOTION_THR) motionMask |= 2;
+    if (ly > 128 + MOTION_THR) motionMask |= 4;
+    if (ly < 128 - MOTION_THR) motionMask |= 8;
 
     // Ограничиваем входной сигнал — за пределами INPUT_MIN/INPUT_MAX серво вырывает
     lx = constrain(lx, (int16_t)INPUT_MIN, (int16_t)INPUT_MAX);
@@ -478,7 +510,12 @@ void onMqttCommand(const char* topic, const char* payload) {
       mqtt.publish(TOPIC_STATE, "ON");
       mqtt.publish(TOPIC_INFO, "Maze activated");
       finPinArmed = false; finPinHighSince = 0;     // финиш — только после "пусто"
+      motionMask  = 0;                              // и после движений пульта
       Serial.println("✅ Maze ACTIVATED");
+
+    } else if (strncasecmp(payload, "FINMS ", 6) == 0) {
+      finPinDebounceMs = constrain(atoi(payload + 6), 10, 2000);
+      Serial.printf("[FINPIN] порог %lu мс\n", (unsigned long)finPinDebounceMs);
 
     } else if (strcasecmp(payload, "FINISH") == 0) {
       // Ручное открытие стола оператором (раньше это делала кнопка ON)
@@ -780,12 +817,14 @@ void loop() {
     // RSSI: пульт = замер пульта (по нему работает анти-чит), плат = замер платформы,
     // фильтр = медиана замеров платформы за ~2 с
     char info[160];
+    // коротко и латиницей: хаб хранит 63 байта, русский текст обрезался посреди буквы
     snprintf(info, sizeof(info),
-             "%s | BLE:%s | RSSI пульт:%d плат:%d фильтр:%d | AC:%s",
-             mazeActive ? "ACTIVE" : "INACTIVE",
-             bleClientConnected ? "ON" : "OFF",
-             lastRssi, platRssi, platRssiFilt,
-             rssiAntiCheatEnabled ? "ON" : "OFF");
+             "%s BLE:%s P%d/%d AC:%s|fin %lums/%lu mv%u/4 x%u",
+             mazeActive ? "ACT" : "OFF",
+             bleClientConnected ? "on" : "off",
+             lastRssi, platRssiFilt,
+             rssiAntiCheatEnabled ? "on" : "off",
+             finLastPulseMs, (unsigned long)finPinDebounceMs, motionCount(), finBlocked);
     mqtt.publish(TOPIC_INFO, info);
     Serial.printf("[RSSI] пульт:%d плат:%d фильтр:%d\n", lastRssi, platRssi, platRssiFilt);
   }
