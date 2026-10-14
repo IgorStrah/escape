@@ -123,7 +123,7 @@ static const bool INVERT_PITCH = true;
 // ============ Интервалы ============
 static const uint32_t MQTT_UPDATE_INTERVAL = 1000;
 static const uint32_t WIFI_CHECK_INTERVAL  = 10000;
-static const uint32_t FINPIN_DEBOUNCE_MS   = 10;
+static const uint32_t FINPIN_DEBOUNCE_MS   = 300;   // ИК-датчик ловит вспышки света — нужна стабильность
 
 // ============ Объекты ============
 PicoMQTT::Client mqtt(HUB_IP, HUB_MQTT_PORT);
@@ -141,6 +141,21 @@ volatile bool    rssiAntiCheatEnabled = true;
 volatile int8_t  lastRssi             = -100;
 volatile uint8_t rawX                 = 128;
 volatile uint8_t rawY                 = 128;
+
+// ── Замер уровня сигнала пульта на самой платформе (диагностика) ──
+// Пока ТОЛЬКО для вывода в хаб рядом с замером пульта; анти-чит работает по-старому (lastRssi).
+// Платформа раз в PLAT_RSSI_INTERVAL_MS читает RSSI своего BLE-соединения (HCI Read RSSI)
+// и считает медиану по последним PLAT_RSSI_N замерам (= окно ~2 с).
+static const uint32_t PLAT_RSSI_INTERVAL_MS = 200;
+static const uint8_t  PLAT_RSSI_N           = 10;
+volatile uint16_t bleConnHandle = 0xFFFF;   // 0xFFFF — нет соединения
+volatile bool     platRssiReset = false;    // сбросить окно (подключение/отключение пульта)
+int8_t  platRssi      = -100;               // последний замер платформы
+int8_t  platRssiFilt  = -100;               // медиана окна
+int8_t  platRssiBuf[PLAT_RSSI_N];
+uint8_t platRssiCount = 0;
+uint8_t platRssiIdx   = 0;
+unsigned long lastPlatRssi = 0;
 
 // ── FIX: флаг центрирования ─────────────────────────────────
 // Вместо прямого Servo.write() снаружи servoTask —
@@ -172,6 +187,10 @@ unsigned long lastWifiCheck    = 0;
 bool          finPinLastState   = HIGH;
 unsigned long finPinTriggerTime = 0;
 unsigned long finPinEnableAfter = 0;
+// Финиш засчитывается только после того, как датчик хотя бы FINPIN_DEBOUNCE_MS
+// видел "пусто" (HIGH): иначе после перезагрузки шарик в лунке = мгновенный финиш.
+bool          finPinArmed       = false;
+unsigned long finPinHighSince   = 0;
 
 // ============ Вспомогательные функции ============
 
@@ -197,6 +216,42 @@ void centerServos() {
 }
 // ────────────────────────────────────────────────────────────
 
+// ============ RSSI на платформе ============
+// Вызывается из loop() (ядро 1), не из BLE-колбэков: HCI-запрос синхронный.
+void updatePlatformRssi() {
+  if (platRssiReset) {
+    platRssiReset = false;
+    platRssiCount = 0;
+    platRssiIdx   = 0;
+    platRssi      = -100;
+    platRssiFilt  = -100;
+  }
+  unsigned long now = millis();
+  if (now - lastPlatRssi < PLAT_RSSI_INTERVAL_MS) return;
+  lastPlatRssi = now;
+
+  uint16_t h = bleConnHandle;
+  if (!bleClientConnected || h == 0xFFFF) return;
+
+  int8_t r = 0;
+  if (ble_gap_conn_rssi(h, &r) != 0 || r >= 0 || r <= -127) return;   // нет данных
+  platRssi = r;
+  platRssiBuf[platRssiIdx] = r;
+  platRssiIdx = (platRssiIdx + 1) % PLAT_RSSI_N;
+  if (platRssiCount < PLAT_RSSI_N) platRssiCount++;
+
+  // медиана окна (одиночные выбросы её не сдвигают)
+  int8_t tmp[PLAT_RSSI_N];
+  for (uint8_t i = 0; i < platRssiCount; i++) tmp[i] = platRssiBuf[i];
+  for (uint8_t i = 1; i < platRssiCount; i++) {
+    int8_t v = tmp[i]; int8_t j = i - 1;
+    while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; j--; }
+    tmp[j + 1] = v;
+  }
+  platRssiFilt = (platRssiCount % 2) ? tmp[platRssiCount / 2]
+                                     : (int8_t)((tmp[platRssiCount / 2 - 1] + tmp[platRssiCount / 2]) / 2);
+}
+
 // ============ FINPIN ============
 void handleFinish() {
   if (mazeFinished) return;
@@ -211,6 +266,16 @@ void checkFinPin() {
 
   bool state = digitalRead(FINPIN);
   unsigned long now = millis();
+
+  // Взвод: датчик стабильно видит "пусто"
+  if (state == HIGH) {
+    if (finPinLastState == LOW || finPinHighSince == 0) finPinHighSince = now;
+    if (!finPinArmed && now - finPinHighSince >= FINPIN_DEBOUNCE_MS) {
+      finPinArmed = true;
+      Serial.println("[FINPIN] взведён (лунка пустая)");
+    }
+  }
+  if (!finPinArmed) { finPinLastState = state; return; }
 
   if (state == LOW && finPinLastState == HIGH) {
     finPinTriggerTime = now;
@@ -335,12 +400,16 @@ void servoTask(void* pvParameters) {
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
     bleClientConnected = true;
+    bleConnHandle      = connInfo.getConnHandle();
+    platRssiReset      = true;
     Serial.println("\n✅ Controller connected via BLE!");
     mqtt.publish(TOPIC_INFO, "Controller connected");
   }
 
   void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
     bleClientConnected = false;
+    bleConnHandle      = 0xFFFF;
+    platRssiReset      = true;
     lastRssi = -100;
     Serial.printf("\n❌ Controller disconnected (reason: %d)\n", reason);
     centerServos();
@@ -408,8 +477,14 @@ void onMqttCommand(const char* topic, const char* payload) {
       mazeFinished = false;
       mqtt.publish(TOPIC_STATE, "ON");
       mqtt.publish(TOPIC_INFO, "Maze activated");
-      mqtt.publish(TOPIC_FINISH, "FINISHED");
-      Serial.println("✅ Maze ACTIVATED → FINISH sent");
+      finPinArmed = false; finPinHighSince = 0;     // финиш — только после "пусто"
+      Serial.println("✅ Maze ACTIVATED");
+
+    } else if (strcasecmp(payload, "FINISH") == 0) {
+      // Ручное открытие стола оператором (раньше это делала кнопка ON)
+      mazeFinished = false;
+      handleFinish();
+      Serial.println("✅ Manual FINISH sent");
 
     } else if (strcasecmp(payload, "RESET") == 0) {
       // Полная перезагрузка — чистит BLE стек, WiFi, всё состояние
@@ -545,9 +620,9 @@ void setup() {
 
   char buttons_config[256];
   snprintf(buttons_config, sizeof(buttons_config),
-           "ON:%s:ON|OFF:%s:OFF|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW",
-           topic_cmd, topic_cmd, topic_cmd, topic_mode);
-  buttonsPublished = mqtt.publish(topic_buttons, buttons_config, true);
+           "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW",
+           topic_cmd, topic_cmd, topic_cmd, topic_cmd, topic_mode);
+  buttonsPublished = mqtt.publish(topic_buttons, buttons_config, 0, true);   // 0 = QoS, true = retain
   Serial.printf("[MQTT] Buttons: %s\n", buttonsPublished ? "✅" : "❌");
 
   // OTA
@@ -671,8 +746,8 @@ void loop() {
     snprintf(tb, sizeof(tb), "quest/maze/room0/buttons");
     snprintf(tc, sizeof(tc), "quest/maze/room0/cmd");
     snprintf(tm, sizeof(tm), "quest/maze/room0/mode");
-    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tm);
-    buttonsPublished = mqtt.publish(tb, bc, true);
+    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tc, tm);
+    buttonsPublished = mqtt.publish(tb, bc, 0, true);
     Serial.printf("[MQTT] Buttons retry: %s\n", buttonsPublished ? "✅" : "❌");
   }
 
@@ -685,12 +760,13 @@ void loop() {
     snprintf(tb, sizeof(tb), "quest/maze/room0/buttons");
     snprintf(tc, sizeof(tc), "quest/maze/room0/cmd");
     snprintf(tm, sizeof(tm), "quest/maze/room0/mode");
-    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tm);
-    mqtt.publish(tb, bc, true);
+    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tc, tm);
+    mqtt.publish(tb, bc, 0, true);
     Serial.println("[MQTT] Buttons re-published (periodic)");
   }
 
   checkFinPin();
+  updatePlatformRssi();
 
   // MQTT статус раз в секунду
   if (now - lastMqttUpdate >= MQTT_UPDATE_INTERVAL) {
@@ -701,14 +777,17 @@ void loop() {
     // rssi — доп. признак "жив и в сети" для хаба
     mqtt.publish("quest/maze/room0/rssi", String(WiFi.RSSI()).c_str());
 
-    char info[128];
+    // RSSI: пульт = замер пульта (по нему работает анти-чит), плат = замер платформы,
+    // фильтр = медиана замеров платформы за ~2 с
+    char info[160];
     snprintf(info, sizeof(info),
-             "%s | BLE:%s | RSSI пульта:%d dBm | AC:%s",
+             "%s | BLE:%s | RSSI пульт:%d плат:%d фильтр:%d | AC:%s",
              mazeActive ? "ACTIVE" : "INACTIVE",
              bleClientConnected ? "ON" : "OFF",
-             lastRssi,
+             lastRssi, platRssi, platRssiFilt,
              rssiAntiCheatEnabled ? "ON" : "OFF");
     mqtt.publish(TOPIC_INFO, info);
+    Serial.printf("[RSSI] пульт:%d плат:%d фильтр:%d\n", lastRssi, platRssi, platRssiFilt);
   }
 
   vTaskDelay(1);

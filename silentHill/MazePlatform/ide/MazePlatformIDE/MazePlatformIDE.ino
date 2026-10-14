@@ -123,7 +123,7 @@ static const bool INVERT_PITCH = true;
 // ============ Интервалы ============
 static const uint32_t MQTT_UPDATE_INTERVAL = 1000;
 static const uint32_t WIFI_CHECK_INTERVAL  = 10000;
-static const uint32_t FINPIN_DEBOUNCE_MS   = 10;
+static const uint32_t FINPIN_DEBOUNCE_MS   = 300;   // ИК-датчик ловит вспышки света — нужна стабильность
 
 // ============ Объекты ============
 PicoMQTT::Client mqtt(HUB_IP, HUB_MQTT_PORT);
@@ -187,6 +187,10 @@ unsigned long lastWifiCheck    = 0;
 bool          finPinLastState   = HIGH;
 unsigned long finPinTriggerTime = 0;
 unsigned long finPinEnableAfter = 0;
+// Финиш засчитывается только после того, как датчик хотя бы FINPIN_DEBOUNCE_MS
+// видел "пусто" (HIGH): иначе после перезагрузки шарик в лунке = мгновенный финиш.
+bool          finPinArmed       = false;
+unsigned long finPinHighSince   = 0;
 
 // ============ Вспомогательные функции ============
 
@@ -262,6 +266,16 @@ void checkFinPin() {
 
   bool state = digitalRead(FINPIN);
   unsigned long now = millis();
+
+  // Взвод: датчик стабильно видит "пусто"
+  if (state == HIGH) {
+    if (finPinLastState == LOW || finPinHighSince == 0) finPinHighSince = now;
+    if (!finPinArmed && now - finPinHighSince >= FINPIN_DEBOUNCE_MS) {
+      finPinArmed = true;
+      Serial.println("[FINPIN] взведён (лунка пустая)");
+    }
+  }
+  if (!finPinArmed) { finPinLastState = state; return; }
 
   if (state == LOW && finPinLastState == HIGH) {
     finPinTriggerTime = now;
@@ -463,8 +477,14 @@ void onMqttCommand(const char* topic, const char* payload) {
       mazeFinished = false;
       mqtt.publish(TOPIC_STATE, "ON");
       mqtt.publish(TOPIC_INFO, "Maze activated");
-      mqtt.publish(TOPIC_FINISH, "FINISHED");
-      Serial.println("✅ Maze ACTIVATED → FINISH sent");
+      finPinArmed = false; finPinHighSince = 0;     // финиш — только после "пусто"
+      Serial.println("✅ Maze ACTIVATED");
+
+    } else if (strcasecmp(payload, "FINISH") == 0) {
+      // Ручное открытие стола оператором (раньше это делала кнопка ON)
+      mazeFinished = false;
+      handleFinish();
+      Serial.println("✅ Manual FINISH sent");
 
     } else if (strcasecmp(payload, "RESET") == 0) {
       // Полная перезагрузка — чистит BLE стек, WiFi, всё состояние
@@ -600,9 +620,9 @@ void setup() {
 
   char buttons_config[256];
   snprintf(buttons_config, sizeof(buttons_config),
-           "ON:%s:ON|OFF:%s:OFF|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW",
-           topic_cmd, topic_cmd, topic_cmd, topic_mode);
-  buttonsPublished = mqtt.publish(topic_buttons, buttons_config, true);
+           "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW",
+           topic_cmd, topic_cmd, topic_cmd, topic_cmd, topic_mode);
+  buttonsPublished = mqtt.publish(topic_buttons, buttons_config, 0, true);   // 0 = QoS, true = retain
   Serial.printf("[MQTT] Buttons: %s\n", buttonsPublished ? "✅" : "❌");
 
   // OTA
@@ -726,8 +746,8 @@ void loop() {
     snprintf(tb, sizeof(tb), "quest/maze/room0/buttons");
     snprintf(tc, sizeof(tc), "quest/maze/room0/cmd");
     snprintf(tm, sizeof(tm), "quest/maze/room0/mode");
-    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tm);
-    buttonsPublished = mqtt.publish(tb, bc, true);
+    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tc, tm);
+    buttonsPublished = mqtt.publish(tb, bc, 0, true);
     Serial.printf("[MQTT] Buttons retry: %s\n", buttonsPublished ? "✅" : "❌");
   }
 
@@ -740,8 +760,8 @@ void loop() {
     snprintf(tb, sizeof(tb), "quest/maze/room0/buttons");
     snprintf(tc, sizeof(tc), "quest/maze/room0/cmd");
     snprintf(tm, sizeof(tm), "quest/maze/room0/mode");
-    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tm);
-    mqtt.publish(tb, bc, true);
+    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tc, tm);
+    mqtt.publish(tb, bc, 0, true);
     Serial.println("[MQTT] Buttons re-published (periodic)");
   }
 
