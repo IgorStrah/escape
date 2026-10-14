@@ -123,7 +123,7 @@ static const bool INVERT_PITCH = true;
 // ============ Интервалы ============
 static const uint32_t MQTT_UPDATE_INTERVAL = 1000;
 static const uint32_t WIFI_CHECK_INTERVAL  = 10000;
-static uint32_t       finPinDebounceMs     = 80;    // шарик пересекает луч за 30-60 мс; меняется командой FINMS <мс>
+static uint32_t       finPinDebounceMs     = 30;    // шарик пересекает луч за 30-60 мс; меняется командой FINMS <мс>
 static const uint32_t FINPIN_ARM_MS        = 300;   // столько лунка должна быть пустой, чтобы взвести финиш
 static const uint8_t  MOTION_THR           = 25;    // отклонение пульта от центра (128), чтобы засчитать сторону
 
