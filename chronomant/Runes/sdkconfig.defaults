@@ -32,3 +32,5 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_COMPILER_CXX_RTTI=y
 # Распознавание людей (HOG) идёт на ядре 1 по секунде и дольше — не считать это зависанием
 CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
+# ESP-DL pedestrian_detect: модель в прошивке (rodata)
+CONFIG_PEDESTRIAN_DETECT_MODEL_IN_FLASH_RODATA=y
