@@ -156,17 +156,6 @@ static bool camera_start(void)
     return false;
 }
 
-// RGB565 после jpg2rgb565 (младший байт первым) → яркость
-static void rgb565_to_gray(const uint8_t *rgb, uint8_t *gray, int n)
-{
-    const uint16_t *px = (const uint16_t *)rgb;
-    for (int i = 0; i < n; i++) {
-        uint16_t c = px[i];
-        int r = (c >> 11) << 3, g = ((c >> 5) & 0x3F) << 2, b = (c & 0x1F) << 3;
-        gray[i] = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
-    }
-}
-
 static void set_gaze(gaze_state_t g, const char *why)
 {
     if (s_gaze == g) return;
@@ -178,8 +167,7 @@ static void set_gaze(gaze_state_t g, const char *why)
 static void gaze_task(void *arg)
 {
     uint8_t *rgb  = heap_caps_aligned_alloc(16, AN_W * AN_H * 2, MALLOC_CAP_SPIRAM);
-    uint8_t *gray = heap_caps_malloc(AN_W * AN_H,     MALLOC_CAP_SPIRAM);
-    if (!rgb || !gray) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
+    if (!rgb) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
     vision_init();
 
     int64_t good_since = 0, face_seen = 0, lock_start = 0, break_start = 0;
@@ -240,14 +228,12 @@ static void gaze_task(void *arg)
         // глаза — по желанию
         int open = 2;
         if (s_use_eyes && has) {
-            rgb565_to_gray(rgb, gray, AN_W * AN_H);
-            int size = (int)(d * 0.7f);
-            if (size < 16) size = 16;
-            s_eye_size = size;
+            int ew = (int)(d * 0.65f), eh = ew * 3 / 5;          // прямоугольник 5:3, как 40x24 у модели
+            s_eye_size = ew;
             open = 0;
             for (int i = 0; i < 2; i++) {
                 float p = 0;
-                s_eye_open[i] = vision_eye_open(gray, AN_W, AN_H, f.eye_x[i], f.eye_y[i], size, &p);
+                s_eye_open[i] = vision_eye_open(rgb, AN_W, AN_H, f.eye_x[i], f.eye_y[i], ew, eh, &p);
                 s_eye_p[i] = p;
                 open += s_eye_open[i];
             }
@@ -390,13 +376,13 @@ static esp_err_t h_index(httpd_req_t *req)
         "'<b style=color:#aaa>ждём взгляд</b>'+(d.why?' — '+(W[d.why]||d.why):'');"
         "s.innerHTML=st+' &nbsp; <small>'+d.fps.toFixed(1)+' к/с (кадр '+d.tDec+' + лицо '+d.tFace+(d.useEyes?' + глаза '+d.tEyes:'')+' мс)</small>';"
         "var L=d.lim;m.innerHTML=k('поворот',d.yaw,L.yaw)+k('наклон',d.roll,L.roll)+k('кивок',d.pitch,d.gaze=='LOCK'?L.pitch:999)+"
-        "k('сдвиг',d.move,L.move)+k('вперёд/назад',d.dist,L.dist)+(d.useEyes?' моргания '+d.blinks:'');"
+        "k('сдвиг',d.move,L.move)+k('вперёд/назад',d.dist,L.dist)+(d.useEyes?' глаза '+Math.round(d.eyes[0][3]*100)+'% / '+Math.round(d.eyes[1][3]*100)+'%, моргания '+d.blinks:'');"
         "o.textContent=(d.lockMs/1000).toFixed(1);r.textContent=(d.bestMs/1000).toFixed(1);"
         "c.width=d.w;c.height=d.h;var g=c.getContext('2d');g.clearRect(0,0,d.w,d.h);g.lineWidth=1;"
         "g.strokeStyle='#666';g.setLineDash([4,4]);var zx=d.w*L.zone/100;g.strokeRect(d.w/2-zx,0,2*zx,d.h);g.setLineDash([]);"
         "if(d.face){g.strokeStyle=d.gaze=='LOCK'?'#4f4':'#4af';g.lineWidth=2;g.strokeRect(d.box[0],d.box[1],d.box[2],d.box[3]);"
         "g.fillStyle='#ff0';[d.eyes[0],d.eyes[1],d.nose].forEach(e=>g.fillRect(e[0]-2,e[1]-2,4,4));"
-        "if(d.useEyes){var z=d.eyeSize;d.eyes.forEach(e=>{g.strokeStyle=e[2]?'#0f0':'#f00';g.strokeRect(e[0]-z/2,e[1]-z/2,z,z)})}}"
+        "if(d.useEyes){var z=d.eyeSize;d.eyes.forEach(e=>{g.strokeStyle=e[2]?'#0f0':'#f00';g.strokeRect(e[0]-z/2,e[1]-z*0.3,z,z*0.6)})}}"
         "}).catch(()=>{}).finally(()=>setTimeout(t,150))}t()</script>";
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, page, sizeof(page) - 1);

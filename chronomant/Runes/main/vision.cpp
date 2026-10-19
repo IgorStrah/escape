@@ -1,9 +1,8 @@
 // «Посмотри времени в глаза»: лицо + открыты ли глаза.
 //   - лицо и 5 точек (глаза, нос, уголки рта): нейросеть Espressif ESP-DL human_face_detect
 //     (msr+mnp, ~35 мс на S3). Глаза = две верхние точки из пяти — не зависим от порядка точек;
-//   - открыт ли глаз: нейросеть TinyDrowsy (github.com/Erictayo123/tinydrowsy-esp32, MIT,
-//     ESP-DL, вход 64x64 серый, ~99% на MRL/CEW) по квадрату вокруг каждого глаза.
-//     Квадрат вырезается и сжимается OpenCV.
+//   - открыт ли глаз: нейросеть OCEC (github.com/PINTO0309/OCEC, MIT) — сделана под мелкие глаза
+//     издалека: вход 24x40 RGB, 0..1. ONNX сконвертирован в ESP-DL int16 (tools/ocec_quant.py).
 #include <vector>
 #include <cmath>
 #include <cstring>
@@ -21,8 +20,8 @@ using namespace cv;
 
 #include "dl_model_base.hpp"
 
-extern const uint8_t eye_model_start[] asm("_binary_tinydrowsy_int8_espdl_start");
-extern const uint8_t eye_model_end[]   asm("_binary_tinydrowsy_int8_espdl_end");
+extern const uint8_t eye_model_start[] asm("_binary_ocec_p_s16_espdl_start");
+extern const uint8_t eye_model_end[]   asm("_binary_ocec_p_s16_espdl_end");
 
 static HumanFaceDetect *s_face   = nullptr;
 static dl::Model       *s_eye    = nullptr;
@@ -61,8 +60,9 @@ extern "C" void vision_init(void)
                           dl::MEMORY_MANAGER_GREEDY, nullptr, true);
     s_eye_in  = s_eye->get_inputs().begin()->second;
     s_eye_out = s_eye->get_outputs().begin()->second;
-    ESP_LOGI("vision", "модель глаза: %u байт, вход %dx%d, exp %d", (unsigned)n,
-             (int)s_eye_in->shape[1], (int)s_eye_in->shape[2], (int)s_eye_in->exponent);
+    ESP_LOGI("vision", "модель глаза: %u байт, вход %dx%dx%d, exp %d, выход exp %d", (unsigned)n,
+             (int)s_eye_in->shape[1], (int)s_eye_in->shape[2], (int)s_eye_in->shape[3],
+             (int)s_eye_in->exponent, (int)s_eye_out->exponent);
 }
 
 extern "C" int vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *out)
@@ -102,28 +102,45 @@ extern "C" int vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *o
     return 1;
 }
 
-extern "C" int vision_eye_open(const uint8_t *gray, int w, int h, int cx, int cy, int size, float *p_open)
+#define EYE_H 24
+#define EYE_W 40
+extern "C" int vision_eye_open(const uint8_t *rgb565, int w, int h, int cx, int cy, int ew, int eh, float *p_open)
 {
     if (!s_eye) return 0;
-    Rect roi(cx - size / 2, cy - size / 2, size, size);
-    roi &= Rect(0, 0, w, h);
-    if (roi.width < 12 || roi.height < 12) return 0;
-    Mat frame(h, w, CV_8UC1, (void *)gray);
-    Mat eye;
-    resize(frame(roi), eye, Size(64, 64), 0, 0, INTER_AREA);
+    int x0 = cx - ew / 2, y0 = cy - eh / 2;
+    if (x0 < 0 || y0 < 0 || x0 + ew > w || y0 + eh > h || ew < 8 || eh < 5) return 0;
 
-    // как при обучении: (x/255 - 0.5) / 0.5 → [-1, 1] → int8 по экспоненте входа
-    int8_t *in = (int8_t *)s_eye_in->data;
+    // прямоугольник глаза → 24x40 RGB (усреднение по ячейкам), вход NHWC 0..1
+    const uint16_t *px = (const uint16_t *)rgb565;
     const float k = DL_RESCALE(s_eye_in->exponent);
-    for (int i = 0; i < 64 * 64; i++) {
-        float v = eye.data[i] / 127.5f - 1.0f;
-        in[i] = dl::quantize<int8_t>(v, k);
+    const bool i16 = s_eye_in->dtype == dl::DATA_TYPE_INT16;
+    int16_t *in16 = (int16_t *)s_eye_in->data;
+    int8_t  *in8  = (int8_t *)s_eye_in->data;
+    int o = 0;
+    for (int oy = 0; oy < EYE_H; oy++) {
+        int sy0 = y0 + oy * eh / EYE_H, sy1 = y0 + (oy + 1) * eh / EYE_H;
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int ox = 0; ox < EYE_W; ox++) {
+            int sx0 = x0 + ox * ew / EYE_W, sx1 = x0 + (ox + 1) * ew / EYE_W;
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            int r = 0, g = 0, b = 0, n = 0;
+            for (int y = sy0; y < sy1; y++)
+                for (int x = sx0; x < sx1; x++) {
+                    uint16_t c = px[y * w + x];
+                    r += (c >> 11) << 3; g += ((c >> 5) & 0x3F) << 2; b += (c & 0x1F) << 3;
+                    n++;
+                }
+            float rgb[3] = { r / (255.0f * n), g / (255.0f * n), b / (255.0f * n) };
+            for (int ch = 0; ch < 3; ch++, o++) {
+                if (i16) in16[o] = dl::quantize<int16_t>(rgb[ch], k);
+                else     in8[o]  = dl::quantize<int8_t>(rgb[ch], k);
+            }
+        }
     }
     s_eye->run();
-    const int8_t *out = (const int8_t *)s_eye_out->data;
-    float closed = dl::dequantize(out[0], DL_SCALE(s_eye_out->exponent));
-    float open   = dl::dequantize(out[1], DL_SCALE(s_eye_out->exponent));
-    float p = 1.0f / (1.0f + expf(closed - open));       // softmax по двум классам
-    if (p_open) *p_open = p;
+    float p = s_eye_out->dtype == dl::DATA_TYPE_INT16
+            ? dl::dequantize(((const int16_t *)s_eye_out->data)[0], DL_SCALE(s_eye_out->exponent))
+            : dl::dequantize(((const int8_t *)s_eye_out->data)[0], DL_SCALE(s_eye_out->exponent));
+    if (p_open) *p_open = p;     // модель сама отдаёт вероятность "открыт" (сигмоида внутри)
     return p >= 0.5f;
 }

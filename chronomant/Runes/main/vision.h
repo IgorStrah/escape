@@ -20,8 +20,8 @@ void vision_init(void);
 int  vision_decode(const uint8_t *jpg, size_t len, uint8_t *out, int w, int h);
 // Самое крупное лицо в кадре (RGB565, младший байт первым — после jpg2rgb565). 1 — найдено.
 int  vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *out);
-// Открыт ли глаз около (cx, cy): нейросеть по квадрату size×size. 1 — открыт, p_open — вероятность.
-int  vision_eye_open(const uint8_t *gray, int w, int h, int cx, int cy, int size, float *p_open);
+// Открыт ли глаз около (cx, cy): нейросеть OCEC по прямоугольнику ew×eh (RGB565LE кадр). 1 — открыт, p_open — вероятность.
+int  vision_eye_open(const uint8_t *rgb565, int w, int h, int cx, int cy, int ew, int eh, float *p_open);
 
 #ifdef __cplusplus
 }
