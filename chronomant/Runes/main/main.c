@@ -8,11 +8,17 @@
 //
 // Раскладку пинов камеры не угадываем: пробуем по очереди известные
 // (ESP32-S3-EYE / Freenove, XIAO ESP32S3 Sense) и берём ту, где камера ответила.
-// MQTT: quest/chronomage/runes/{state,info,rssi}.
+// MQTT: quest/chronomage/runes/{state,info,rssi,frozen,people}, cmd: NEED+ / NEED- / NEED n / STILL x.x
+//
+// Шаг 2 — распознавание (OpenCV, ядро 1):
+//   движение — разница кадров 160x120, % кадра; люди — HOG по кадру 320x240 раз в PEOPLE_MS.
+//   "Замерли" (frozen) = движение < still_pct дольше STILL_HOLD_MS И людей в кадре >= need.
 #include <string.h>
+#include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -25,6 +31,10 @@
 #include "mqtt_client.h"
 #include "mdns.h"
 #include "esp_camera.h"
+#include "img_converters.h"
+#include "esp_heap_caps.h"
+#include "nvs.h"
+#include "vision.h"
 
 static const char *TAG = "runes";
 
@@ -58,6 +68,29 @@ static const cam_pins_t CAM_LAYOUTS[] = {
     // Seeed XIAO ESP32S3 Sense
     { "XIAO-S3-Sense",   -1, -1, 10, 40, 39, 48, 11, 12, 14, 16, 18, 17, 15, 38, 47, 13 },
 };
+
+// ============================================================
+//  Распознавание
+// ============================================================
+#define AN_W            320          // кадр для людей (VGA / 2)
+#define AN_H            240
+#define MO_W            160          // кадр для движения
+#define MO_H            120
+#define PIXEL_THR       25           // насколько должен измениться пиксель, чтобы считать его "движущимся"
+#define PEOPLE_MS       500          // пауза между подсчётами людей
+#define STILL_HOLD_MS   1000         // сколько держать неподвижность, чтобы засчитать "замерли"
+#define MAX_RECTS       12
+
+static volatile int   s_need       = 5;      // сколько людей должно быть в кадре (хаб)
+static volatile float s_still_pct  = 0.5f;   // порог движения, % кадра
+static volatile float s_motion     = 0;      // сглаженное движение, %
+static volatile int   s_people     = 0;
+static volatile bool  s_still      = false;
+static volatile bool  s_frozen     = false;
+static volatile int   s_hog_ms     = 0;
+static volatile int   s_an_ms      = 0;
+static vision_rect_t  s_rects[MAX_RECTS];
+static volatile int   s_nrects     = 0;
 
 static const char *s_layout = "none";
 static char        s_sensor[16] = "none";
@@ -101,6 +134,107 @@ static bool camera_start(void)
     }
     ESP_LOGE(TAG, "камера не ответила ни на одной раскладке");
     return false;
+}
+
+// jpg2rgb565 из esp32-camera держит ОДИН статический рабочий буфер —
+// две задачи одновременно портят друг другу кадр. Распаковка — по очереди.
+static SemaphoreHandle_t s_jpeg_lock;
+
+static bool jpeg_decode(const camera_fb_t *fb, uint8_t *out, esp_jpeg_image_scale_t scale)
+{
+    xSemaphoreTake(s_jpeg_lock, portMAX_DELAY);
+    bool ok = jpg2rgb565(fb->buf, fb->len, out, scale);
+    xSemaphoreGive(s_jpeg_lock);
+    return ok;
+}
+
+// RGB565 (младший байт первым) → яркость
+static void rgb565_to_gray(const uint8_t *rgb, uint8_t *gray, int n)
+{
+    const uint16_t *px = (const uint16_t *)rgb;
+    for (int i = 0; i < n; i++) {
+        uint16_t c = px[i];
+        int r = (c >> 11) << 3, g = ((c >> 5) & 0x3F) << 2, b = (c & 0x1F) << 3;
+        gray[i] = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
+    }
+}
+
+static void need_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("runes", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i32(h, "need", s_need);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void need_load(void)
+{
+    nvs_handle_t h;
+    int32_t v;
+    if (nvs_open("runes", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_i32(h, "need", &v) == ESP_OK && v >= 1 && v <= 12) s_need = v;
+        nvs_close(h);
+    }
+}
+
+// Движение: постоянно, кадр сразу декодируется в 160x120 (JPEG /4) — быстро.
+static void motion_task(void *arg)
+{
+    uint8_t *rgb   = heap_caps_malloc(MO_W * MO_H * 2, MALLOC_CAP_SPIRAM);
+    uint8_t *small = heap_caps_malloc(MO_W * MO_H,     MALLOC_CAP_SPIRAM);
+    if (!rgb || !small) { ESP_LOGE(TAG, "нет памяти под движение"); vTaskDelete(NULL); }
+    int64_t still_since = 0;
+    for (;;) {
+        int64_t t0 = esp_timer_get_time();
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        bool ok = fb->format == PIXFORMAT_JPEG && fb->width == MO_W * 4 &&
+                  jpeg_decode(fb, rgb, JPG_SCALE_4X);
+        esp_camera_fb_return(fb);
+        if (!ok) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+        rgb565_to_gray(rgb, small, MO_W * MO_H);
+
+        float m = vision_motion(small, MO_W, MO_H, PIXEL_THR);
+        s_motion = s_motion * 0.6f + m * 0.4f;
+
+        int64_t now = esp_timer_get_time();
+        if (s_motion < s_still_pct) { if (!still_since) still_since = now; }
+        else                        still_since = 0;
+        s_still  = still_since && (now - still_since) / 1000 >= STILL_HOLD_MS;
+        s_frozen = s_still && s_people >= s_need;
+        s_an_ms  = (int)((esp_timer_get_time() - t0) / 1000);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+}
+
+// Люди: HOG по 320x240, долго — отдельная задача с низким приоритетом,
+// движение её вытесняет и не ждёт.
+static void people_task(void *arg)
+{
+    uint8_t *rgb  = heap_caps_malloc(AN_W * AN_H * 2, MALLOC_CAP_SPIRAM);
+    uint8_t *gray = heap_caps_malloc(AN_W * AN_H,     MALLOC_CAP_SPIRAM);
+    if (!rgb || !gray) { ESP_LOGE(TAG, "нет памяти под людей"); vTaskDelete(NULL); }
+    vision_init();
+    for (;;) {
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+        bool ok = fb->format == PIXFORMAT_JPEG && fb->width == AN_W * 2 &&
+                  jpeg_decode(fb, rgb, JPG_SCALE_2X);
+        esp_camera_fb_return(fb);
+        if (!ok) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+        rgb565_to_gray(rgb, gray, AN_W * AN_H);
+
+        vision_rect_t r[MAX_RECTS];
+        int64_t h0 = esp_timer_get_time();
+        int n = vision_people(gray, AN_W, AN_H, r, MAX_RECTS);
+        s_hog_ms = (int)((esp_timer_get_time() - h0) / 1000);
+        memcpy(s_rects, r, sizeof(r));
+        s_nrects = n < MAX_RECTS ? n : MAX_RECTS;
+        s_people = n;
+        vTaskDelay(pdMS_TO_TICKS(PEOPLE_MS));
+    }
 }
 
 // ============================================================
@@ -147,14 +281,39 @@ static esp_err_t h_capture(httpd_req_t *req)
     return r;
 }
 
+static esp_err_t h_status(httpd_req_t *req)
+{
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+        "{\"people\":%d,\"need\":%d,\"motion\":%.2f,\"stillPct\":%.2f,\"still\":%s,\"frozen\":%s,"
+        "\"hogMs\":%d,\"anMs\":%d,\"fps\":%.1f,\"w\":%d,\"h\":%d,\"rects\":[",
+        s_people, s_need, s_motion, s_still_pct, s_still ? "true" : "false", s_frozen ? "true" : "false",
+        s_hog_ms, s_an_ms, s_fps, AN_W, AN_H);
+    for (int i = 0; i < s_nrects && n < (int)sizeof(buf) - 40; i++)
+        n += snprintf(buf + n, sizeof(buf) - n, "%s[%d,%d,%d,%d]", i ? "," : "",
+                      s_rects[i].x, s_rects[i].y, s_rects[i].w, s_rects[i].h);
+    snprintf(buf + n, sizeof(buf) - n, "]}");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_sendstr(req, buf);
+}
+
 static esp_err_t h_index(httpd_req_t *req)
 {
     static const char page[] =
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
         "<title>Руны — камера</title><body style='margin:0;background:#111;color:#ddd;font-family:sans-serif'>"
-        "<div style='padding:8px'>Замирание рун — камера</div>"
-        "<img id=v style='width:100%;max-width:960px;display:block'>"
-        "<script>v.src='//'+location.hostname+':81/stream'</script>";
+        "<div id=s style='padding:8px;font-size:18px'>Замирание рун</div>"
+        "<div style='position:relative;max-width:960px'>"
+        "<img id=v style='width:100%;display:block'>"
+        "<canvas id=c style='position:absolute;left:0;top:0;width:100%;height:100%'></canvas></div>"
+        "<script>v.src='//'+location.hostname+':81/stream';"
+        "function t(){fetch('/api/status').then(r=>r.json()).then(d=>{"
+        "s.innerHTML='Люди: <b>'+d.people+'</b> / нужно '+d.need+' &nbsp; Движение: <b>'+d.motion.toFixed(2)+'%</b> (порог '+d.stillPct+'%) &nbsp; '+"
+        "(d.frozen?'<b style=color:#4f4>ЗАМЕРЛИ</b>':d.still?'<b style=color:#fc4>тихо, но людей мало</b>':'<b style=color:#f44>ДВИЖЕНИЕ</b>')+"
+        "' &nbsp; <small>HOG '+d.hogMs+' мс, анализ '+d.anMs+' мс</small>';"
+        "c.width=d.w;c.height=d.h;var g=c.getContext('2d');g.clearRect(0,0,d.w,d.h);g.strokeStyle='#0f0';g.lineWidth=2;"
+        "d.rects.forEach(r=>g.strokeRect(r[0],r[1],r[2],r[3]))}).catch(()=>{}).finally(()=>setTimeout(t,500))}t()</script>";
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, page, sizeof(page) - 1);
 }
@@ -209,9 +368,10 @@ static void web_start(void)
         httpd_uri_t u[] = {
             { .uri = "/",        .method = HTTP_GET,  .handler = h_index },
             { .uri = "/capture", .method = HTTP_GET,  .handler = h_capture },
+            { .uri = "/api/status", .method = HTTP_GET, .handler = h_status },
             { .uri = "/ota",     .method = HTTP_POST, .handler = h_ota },
         };
-        for (size_t i = 0; i < 3; i++) httpd_register_uri_handler(srv, &u[i]);
+        for (size_t i = 0; i < sizeof(u) / sizeof(u[0]); i++) httpd_register_uri_handler(srv, &u[i]);
     }
     // :81 — поток (отдельный сервер, чтобы видео не блокировало страницу и OTA)
     httpd_config_t s = HTTPD_DEFAULT_CONFIG();
@@ -277,9 +437,26 @@ static void wifi_start(void)
 
 static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    esp_mqtt_event_handle_t ev = data;
     if (id == MQTT_EVENT_CONNECTED) {
         ESP_LOGI(TAG, "MQTT подключён");
         xEventGroupSetBits(s_ev, MQTT_UP);
+        esp_mqtt_client_subscribe(s_mqtt, TOPIC_BASE "cmd", 0);
+        esp_mqtt_client_publish(s_mqtt, TOPIC_BASE "buttons",
+            "Need+:" TOPIC_BASE "cmd:NEED+|Need-:" TOPIC_BASE "cmd:NEED-|"
+            "Still+:" TOPIC_BASE "cmd:STILL+|Still-:" TOPIC_BASE "cmd:STILL-", 0, 0, 1);
+    } else if (id == MQTT_EVENT_DATA) {
+        char cmd[32];
+        int n = ev->data_len < (int)sizeof(cmd) - 1 ? ev->data_len : (int)sizeof(cmd) - 1;
+        memcpy(cmd, ev->data, n);
+        cmd[n] = 0;
+        if      (!strcmp(cmd, "NEED+") && s_need < 12) { s_need++; need_save(); }
+        else if (!strcmp(cmd, "NEED-") && s_need > 1)  { s_need--; need_save(); }
+        else if (!strncmp(cmd, "NEED ", 5)) { int v = atoi(cmd + 5); if (v >= 1 && v <= 12) { s_need = v; need_save(); } }
+        else if (!strcmp(cmd, "STILL+")) s_still_pct = s_still_pct * 1.5f;
+        else if (!strcmp(cmd, "STILL-")) s_still_pct = s_still_pct / 1.5f;
+        else if (!strncmp(cmd, "STILL ", 6)) s_still_pct = atof(cmd + 6);
+        ESP_LOGI(TAG, "cmd %s → need %d, порог движения %.2f%%", cmd, s_need, s_still_pct);
     } else if (id == MQTT_EVENT_DISCONNECTED) {
         xEventGroupClearBits(s_ev, MQTT_UP);
     }
@@ -323,7 +500,13 @@ void app_main(void)
     ESP_LOGI(TAG, "PSRAM %u КБ", (unsigned)(esp_psram_get_size() / 1024));
 
     s_ev = xEventGroupCreate();
+    need_load();
     bool cam = camera_start();
+    s_jpeg_lock = xSemaphoreCreateMutex();
+    if (cam) {
+        xTaskCreatePinnedToCore(motion_task, "motion", 16 * 1024, NULL, 4, NULL, 1);
+        xTaskCreatePinnedToCore(people_task, "people", 32 * 1024, NULL, 2, NULL, 1);
+    }
 
     wifi_start();
     if (mdns_init() == ESP_OK) {
@@ -349,17 +532,21 @@ void app_main(void)
         }
 
         char info[64];
-        if (cam) snprintf(info, sizeof(info), "cam %s %s %.1ffps | http://%s/", s_sensor,
-                          esp_psram_get_size() ? "VGA" : "QVGA", s_fps, s_ip);
+        if (cam) snprintf(info, sizeof(info), "ppl %d/%d mot %.1f%% %s | http://%s/", s_people, s_need, s_motion,
+                          s_frozen ? "FROZEN" : s_still ? "still" : "MOVE", s_ip);
         else     snprintf(info, sizeof(info), "CAMERA NOT FOUND | http://%s/", s_ip);
-        pub("state", cam ? "ON" : "OFF", 0);
+        pub("state", s_frozen ? "ON" : "OFF", 0);
         pub("info", info, 0);
+        char v[8];
+        snprintf(v, sizeof(v), "%d", s_people);
+        pub("people", v, 0);
+        pub("frozen", s_frozen ? "1" : "0", 1);
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             char r[8];
             snprintf(r, sizeof(r), "%d", ap.rssi);
             pub("rssi", r, 0);
         }
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

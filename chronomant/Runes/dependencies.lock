@@ -36,6 +36,22 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.14.0
+  espressif/opencv:
+    component_hash: 
+      9a5e4f3453048ab05419bbef0e5ab67cc98be5e0d51d8a194f41c167c63921d5
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    version: 4.10.0~3
   idf:
     source:
       type: idf
@@ -43,7 +59,8 @@ dependencies:
 direct_dependencies:
 - espressif/esp32-camera
 - espressif/mdns
+- espressif/opencv
 - idf
-manifest_hash: f308abc721385534144e6982785ec1c4bc61fa562598f1c2d98a671116570085
+manifest_hash: 3308904973223928ff10ad9c404cb4352a5b783e1059753921eac7ebe1f0cd28
 target: esp32s3
 version: 2.0.0

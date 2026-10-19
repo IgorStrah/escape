@@ -2,3 +2,4 @@ dependencies:
   idf: ">=5.3"
   espressif/esp32-camera: "*"
   espressif/mdns: "*"
+  espressif/opencv: "4.10.0~3"
