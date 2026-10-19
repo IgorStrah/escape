@@ -15,6 +15,7 @@
 // MQTT: quest/chronomage/runes/{state,info,rssi,gaze}; cmd: BLINK n (кадров), LOCK мс
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -71,32 +72,46 @@ static const cam_pins_t CAM_LAYOUTS[] = {
 };
 
 // ============================================================
-//  Взгляд
+//  Взгляд: «замри напротив и смотри»
+//  Захват: лицо в центральной зоне, голова прямо, держится s_lock_ms.
+//  Срыв: отвернулся / наклонил голову / сдвинулся или откачнулся / ушёл / (если включены глаза) моргнул.
+//  Все пороги — в долях межглазья, поэтому не зависят от расстояния до камеры.
 // ============================================================
-#define AN_W            640          // кадр анализа = кадр камеры (VGA): глаз крупнее — детектор стабильнее
-#define AN_H            480
+#define AN_W            320          // QVGA: на 30–40 см лицо крупное, а кадр в 4 раза дешевле VGA
+#define AN_H            240
 #define FACE_LOST_MS    300          // лица нет дольше — "ушёл"
 #define BREAK_MS        1500         // после срыва столько ждём, прежде чем ловить снова
 
 typedef enum { G_IDLE, G_LOCK, G_BREAK } gaze_state_t;
 static const char *GAZE_NAME[] = { "idle", "LOCK", "break" };
 
+// настройки (меняются командами из хаба)
+static volatile int   s_lock_ms      = 500;   // столько стоять ровно, чтобы взгляд "поймался"
+static volatile int   s_yaw_max      = 18;    // поворот головы: смещение носа от середины глаз, % межглазья
+static volatile int   s_roll_max     = 12;    // наклон головы к плечу, градусы
+static volatile int   s_pitch_max    = 20;    // кивок вверх/вниз от позы захвата, % межглазья
+static volatile int   s_move_max     = 50;    // сдвиг лица от места захвата, % межглазья
+static volatile int   s_dist_max     = 20;    // приблизился/отдалился от захвата, % размера
+static volatile int   s_zone         = 25;    // центр лица не дальше этого от центра кадра, % ширины
+static volatile int   s_min_eye_d    = 30;    // межглазье меньше — стоит слишком далеко, пикселей
+static volatile int   s_bad_frames   = 2;     // столько кадров подряд "не так" = срыв (защита от дрожи детектора)
+static volatile int   s_use_eyes     = 0;     // 1 — ещё и следить за морганием
 static volatile int   s_blink_frames = 1;     // столько кадров подряд без глаз = моргнул
-static volatile int   s_lock_ms      = 500;   // столько смотреть, чтобы взгляд "поймался"
+
 static volatile gaze_state_t s_gaze  = G_IDLE;
 static volatile int   s_blinks       = 0;
 static volatile int   s_lock_total_ms = 0;    // сколько держится текущий взгляд
+static volatile int   s_best_ms      = 0;     // рекорд
 static volatile float s_an_fps       = 0;
-static char           s_reason[16]   = "";
+static char           s_reason[16]   = "";    // почему сорвался
+static char           s_why[16]      = "";    // почему сейчас "не так" (для подсказки)
 static vision_face_t  s_face;
 static volatile int   s_has_face     = 0;
+static volatile int   s_yaw = 0, s_roll = 0, s_pitch = 0, s_move = 0, s_dist = 0;  // текущие значения, в тех же единицах
 static volatile int   s_eye_open[2]  = {0, 0};
-static volatile float s_eye_p[2]     = {0, 0};   // вероятность "открыт" от нейросети
+static volatile float s_eye_p[2]     = {0, 0};
 static volatile int   s_eye_size     = 0;
-static volatile int   s_open_ms      = 0;     // сколько глаза открыты без моргания (обнуляется морганием)
-static volatile int   s_last_blink_s = -1;    // сколько секунд назад было последнее моргание
-static int64_t        s_last_blink_t = 0;
-static volatile int   s_t_dec = 0, s_t_face = 0, s_t_eyes = 0;   // мс на этапы — для настройки скорости
+static volatile int   s_t_dec = 0, s_t_face = 0, s_t_eyes = 0;   // мс на этапы
 
 static const char *s_layout = "none";
 static char        s_sensor[16] = "none";
@@ -113,7 +128,7 @@ static esp_err_t camera_try(const cam_pins_t *p)
         .xclk_freq_hz = 20000000,
         .ledc_timer = LEDC_TIMER_0, .ledc_channel = LEDC_CHANNEL_0,
         .pixel_format = PIXFORMAT_JPEG,       // видео — прямо с камеры, без пережатия
-        .frame_size = FRAMESIZE_VGA,
+        .frame_size = FRAMESIZE_QVGA,
         .jpeg_quality = 10,
         .fb_count = 2,
         .fb_location = esp_psram_get_size() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM,
@@ -167,82 +182,110 @@ static void gaze_task(void *arg)
     if (!rgb || !gray) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
     vision_init();
 
-    int64_t open_since = 0, face_seen = 0, lock_start = 0, break_start = 0;
-    int     closed_frames = 0, frames = 0;
+    int64_t good_since = 0, face_seen = 0, lock_start = 0, break_start = 0;
+    int     bad = 0, closed_frames = 0, frames = 0;
+    float   base_x = 0, base_y = 0, base_d = 0, base_pitch = 0;   // поза в момент захвата
     int64_t fps_t0 = esp_timer_get_time();
 
     for (;;) {
         camera_fb_t *fb = esp_camera_fb_get();
-        if (!fb) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+        if (!fb) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
         int64_t t0 = esp_timer_get_time();
         bool ok = fb->format == PIXFORMAT_JPEG &&
                   vision_decode(fb->buf, fb->len, rgb, AN_W, AN_H);
         esp_camera_fb_return(fb);
-        if (!ok) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+        if (!ok) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
-        int64_t now = esp_timer_get_time();
         int64_t t1 = esp_timer_get_time();
         vision_face_t f;
         int has = vision_face(rgb, AN_W, AN_H, &f);
         int64_t t2 = esp_timer_get_time();
-        int open = 0;
+        int64_t now = t2;
+
+        // поза головы
+        const char *why = NULL;     // NULL — всё ровно
+        float mx = 0, my = 0, d = 0, pitch = 0;
         if (has) {
+            face_seen = now;
+            s_face = f;
+            float ex = f.eye_x[1] - f.eye_x[0], ey = f.eye_y[1] - f.eye_y[0];
+            d  = sqrtf(ex * ex + ey * ey);
+            mx = (f.eye_x[0] + f.eye_x[1]) * 0.5f;
+            my = (f.eye_y[0] + f.eye_y[1]) * 0.5f;
+            if (d < 4) d = 4;
+            float yaw  = (f.nose_x - mx) / d * 100;
+            float roll = atan2f(ey, ex) * 57.3f;
+            pitch      = (f.nose_y - my) / d * 100;
+            s_yaw = (int)yaw; s_roll = (int)roll; s_pitch = (int)pitch;
+            if (s_gaze == G_LOCK) {
+                float dx = mx - base_x, dy = my - base_y;
+                s_move  = (int)(sqrtf(dx * dx + dy * dy) / base_d * 100);
+                s_dist  = (int)((d / base_d - 1) * 100);
+                s_pitch = (int)(pitch - base_pitch);
+            } else {
+                s_move = s_dist = 0;
+            }
+
+            if      (d < s_min_eye_d)                                       why = "too far";
+            else if (fabsf(mx - AN_W / 2) > AN_W * s_zone / 100)            why = "not centered";
+            else if (fabsf(yaw) > s_yaw_max)                                why = "turned";
+            else if (fabsf(roll) > s_roll_max)                              why = "tilted";
+            else if (s_gaze == G_LOCK && abs(s_pitch) > s_pitch_max)        why = "nodded";
+            else if (s_gaze == G_LOCK && s_move > s_move_max)               why = "moved";
+            else if (s_gaze == G_LOCK && abs(s_dist) > s_dist_max)          why = "leaned";
+        } else {
+            why = "no face";
+        }
+
+        // глаза — по желанию
+        int open = 2;
+        if (s_use_eyes && has) {
             rgb565_to_gray(rgb, gray, AN_W * AN_H);
-            int dx = f.eye_x[1] - f.eye_x[0];
-            int size = dx > 0 ? dx * 7 / 10 : f.w / 3;       // квадрат вокруг глаза ~0.7 межглазья
+            int size = (int)(d * 0.7f);
             if (size < 16) size = 16;
             s_eye_size = size;
+            open = 0;
             for (int i = 0; i < 2; i++) {
                 float p = 0;
                 s_eye_open[i] = vision_eye_open(gray, AN_W, AN_H, f.eye_x[i], f.eye_y[i], size, &p);
                 s_eye_p[i] = p;
                 open += s_eye_open[i];
             }
-            s_face = f;
-            face_seen = now;
-        } else {
-            s_eye_open[0] = s_eye_open[1] = 0;
+            closed_frames = open == 0 ? closed_frames + 1 : 0;
+            if (closed_frames == s_blink_frames) s_blinks++;
+            if (!why && closed_frames >= s_blink_frames) why = "blink";
         }
         int64_t t3 = esp_timer_get_time();
         s_t_dec = (int)((t1 - t0) / 1000); s_t_face = (int)((t2 - t1) / 1000); s_t_eyes = (int)((t3 - t2) / 1000);
         s_has_face = has;
-        closed_frames = (has && open == 0) ? closed_frames + 1 : 0;
+        snprintf(s_why, sizeof(s_why), "%s", why ? why : "");
 
-        // моргание считаем всегда, когда лицо в кадре: глаза были открыты → пропали
-        static int64_t eyes_open_since = 0;
-        static bool    blink_counted   = false;
-        if (has && open > 0) {
-            if (!eyes_open_since) eyes_open_since = now;
-            blink_counted = false;
-        }
-        if (closed_frames >= s_blink_frames && eyes_open_since && !blink_counted) {
-            s_blinks++;
-            blink_counted   = true;
-            eyes_open_since = 0;
-            s_last_blink_t  = now;
-            ESP_LOGI(TAG, "моргание #%d", s_blinks);
-        }
-        if (!has) eyes_open_since = 0;
-        s_open_ms = eyes_open_since ? (int)((now - eyes_open_since) / 1000) : 0;
-        s_last_blink_s = s_last_blink_t ? (int)((now - s_last_blink_t) / 1000000) : -1;
+        bad = why ? bad + 1 : 0;
         bool face_lost = !face_seen || (now - face_seen) / 1000 > FACE_LOST_MS;
 
         switch (s_gaze) {
         case G_IDLE:
-            if (has && open > 0) {
-                if (!open_since) open_since = now;
-                if ((now - open_since) / 1000 >= s_lock_ms) { lock_start = now; set_gaze(G_LOCK, "eyes open"); }
+            if (!why) {
+                if (!good_since) good_since = now;
+                if ((now - good_since) / 1000 >= s_lock_ms) {
+                    base_x = mx; base_y = my; base_d = d; base_pitch = pitch;
+                    lock_start = now;
+                    s_lock_total_ms = 0;
+                    set_gaze(G_LOCK, "locked");
+                }
             } else {
-                open_since = 0;
+                good_since = 0;
             }
             break;
         case G_LOCK:
             s_lock_total_ms = (int)((now - lock_start) / 1000);
-            if (face_lost)                            { set_gaze(G_BREAK, "face lost"); break_start = now; }
-            else if (closed_frames >= s_blink_frames) { set_gaze(G_BREAK, "blink");     break_start = now; }
+            if (s_lock_total_ms > s_best_ms) s_best_ms = s_lock_total_ms;
+            if (face_lost)                                  { set_gaze(G_BREAK, "left");  break_start = now; }
+            else if (has && why && bad >= s_bad_frames)     { set_gaze(G_BREAK, why);     break_start = now; }
+            else if (has && why && !strcmp(why, "blink"))   { set_gaze(G_BREAK, why);     break_start = now; }
             break;
         case G_BREAK:
-            open_since = 0;
+            good_since = 0;
             if ((now - break_start) / 1000 >= BREAK_MS) set_gaze(G_IDLE, "ready");
             break;
         }
@@ -303,16 +346,22 @@ static esp_err_t h_capture(httpd_req_t *req)
 
 static esp_err_t h_status(httpd_req_t *req)
 {
-    char buf[400];
+    char buf[600];
     vision_face_t f = s_face;
     snprintf(buf, sizeof(buf),
-        "{\"gaze\":\"%s\",\"reason\":\"%s\",\"face\":%d,\"box\":[%d,%d,%d,%d],"
-        "\"eyes\":[[%d,%d,%d,%.2f],[%d,%d,%d,%.2f]],\"eyeSize\":%d,\"blinks\":%d,\"lockMs\":%d,"
-        "\"fps\":%.1f,\"blinkFrames\":%d,\"lockNeedMs\":%d,\"w\":%d,\"h\":%d,\"openMs\":%d,\"lastBlinkS\":%d,\"tDec\":%d,\"tFace\":%d,\"tEyes\":%d}",
-        GAZE_NAME[s_gaze], s_reason, s_has_face, f.x, f.y, f.w, f.h,
-        f.eye_x[0], f.eye_y[0], s_eye_open[0], s_eye_p[0], f.eye_x[1], f.eye_y[1], s_eye_open[1], s_eye_p[1], s_eye_size,
-        s_blinks, s_gaze == G_LOCK ? s_lock_total_ms : 0, s_an_fps, s_blink_frames, s_lock_ms, AN_W, AN_H,
-        s_open_ms, s_last_blink_s, s_t_dec, s_t_face, s_t_eyes);
+        "{\"gaze\":\"%s\",\"reason\":\"%s\",\"why\":\"%s\",\"face\":%d,\"box\":[%d,%d,%d,%d],"
+        "\"eyes\":[[%d,%d,%d,%.2f],[%d,%d,%d,%.2f]],\"nose\":[%d,%d],\"eyeSize\":%d,\"useEyes\":%d,\"blinks\":%d,"
+        "\"lockMs\":%d,\"bestMs\":%d,\"fps\":%.1f,\"w\":%d,\"h\":%d,"
+        "\"yaw\":%d,\"roll\":%d,\"pitch\":%d,\"move\":%d,\"dist\":%d,"
+        "\"lim\":{\"yaw\":%d,\"roll\":%d,\"pitch\":%d,\"move\":%d,\"dist\":%d,\"zone\":%d,\"minEye\":%d},"
+        "\"tDec\":%d,\"tFace\":%d,\"tEyes\":%d}",
+        GAZE_NAME[s_gaze], s_reason, s_why, s_has_face, f.x, f.y, f.w, f.h,
+        f.eye_x[0], f.eye_y[0], s_eye_open[0], s_eye_p[0], f.eye_x[1], f.eye_y[1], s_eye_open[1], s_eye_p[1],
+        f.nose_x, f.nose_y, s_eye_size, s_use_eyes, s_blinks,
+        s_gaze == G_LOCK ? s_lock_total_ms : 0, s_best_ms, s_an_fps, AN_W, AN_H,
+        s_yaw, s_roll, s_pitch, s_move, s_dist,
+        s_yaw_max, s_roll_max, s_pitch_max, s_move_max, s_dist_max, s_zone, s_min_eye_d,
+        s_t_dec, s_t_face, s_t_eyes);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     return httpd_resp_sendstr(req, buf);
@@ -324,23 +373,30 @@ static esp_err_t h_index(httpd_req_t *req)
         "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
         "<title>Руны — взгляд</title><body style='margin:0;background:#111;color:#ddd;font-family:sans-serif'>"
         "<div style='display:flex;gap:24px;padding:8px 8px 0;font-size:16px'>"
-        "<div>без моргания, с<div id=o style='font-size:56px;font-weight:bold;color:#4f4'>0.0</div></div>"
-        "<div>морганий<div id=b style='font-size:56px;font-weight:bold;color:#fc4'>0</div></div>"
-        "<div>последнее<div id=l style='font-size:56px;font-weight:bold;color:#aaa'>—</div></div></div>"
+        "<div>держит взгляд, с<div id=o style='font-size:56px;font-weight:bold;color:#4f4'>0.0</div></div>"
+        "<div>рекорд, с<div id=r style='font-size:56px;font-weight:bold;color:#fc4'>0.0</div></div></div>"
         "<div id=s style='padding:8px;font-size:18px'>Посмотри времени в глаза</div>"
+        "<div id=m style='padding:0 8px 8px;font-family:monospace'></div>"
         "<div style='position:relative;max-width:960px'>"
         "<img id=v style='width:100%;display:block'>"
         "<canvas id=c style='position:absolute;left:0;top:0;width:100%;height:100%'></canvas></div>"
         "<script>v.src='//'+location.hostname+':81/stream';"
+        "var W={'no face':'нет лица','too far':'подойди ближе','not centered':'встань по центру','turned':'голова повёрнута',"
+        "'tilted':'голова наклонена','nodded':'кивнул','moved':'сдвинулся','leaned':'качнулся вперёд/назад','blink':'моргнул','left':'ушёл','locked':''};"
+        "function k(n,v,l){return '<span style=color:'+(Math.abs(v)>l?'#f44':'#4f4')+'>'+n+' '+v+'/'+l+'</span> '}"
         "function t(){fetch('/api/status').then(r=>r.json()).then(d=>{"
-        "var st=d.gaze=='LOCK'?'<b style=color:#4f4>ВЗГЛЯД ПОЙМАН '+(d.lockMs/1000).toFixed(1)+' с</b>':"
-        "d.gaze=='break'?'<b style=color:#f44>СОРВАЛСЯ ('+d.reason+')</b>':'<b style=color:#aaa>ждём взгляд</b>';"
-        "s.innerHTML=st+' &nbsp; лицо: '+(d.face?'да':'нет')+' &nbsp; глаза открыты на: '+Math.round(d.eyes[0][3]*100)+'% / '+Math.round(d.eyes[1][3]*100)+'%'+"
-        "' &nbsp; <small>'+d.fps.toFixed(1)+' к/с (кадр '+d.tDec+' + лицо '+d.tFace+' + глаза '+d.tEyes+' мс)</small>';"
-        "o.textContent=(d.openMs/1000).toFixed(1);b.textContent=d.blinks;l.textContent=d.lastBlinkS<0?'—':d.lastBlinkS+' с назад';"
-        "c.width=d.w;c.height=d.h;var g=c.getContext('2d');g.clearRect(0,0,d.w,d.h);g.lineWidth=2;"
-        "if(d.face){g.strokeStyle='#4af';g.strokeRect(d.box[0],d.box[1],d.box[2],d.box[3]);var z=d.eyeSize;"
-        "d.eyes.forEach(e=>{g.strokeStyle=e[2]?'#0f0':'#f00';g.strokeRect(e[0]-z/2,e[1]-z/2,z,z)})}"
+        "var st=d.gaze=='LOCK'?'<b style=color:#4f4>ВЗГЛЯД ПОЙМАН</b>':"
+        "d.gaze=='break'?'<b style=color:#f44>СОРВАЛСЯ: '+(W[d.reason]||d.reason)+'</b>':"
+        "'<b style=color:#aaa>ждём взгляд</b>'+(d.why?' — '+(W[d.why]||d.why):'');"
+        "s.innerHTML=st+' &nbsp; <small>'+d.fps.toFixed(1)+' к/с (кадр '+d.tDec+' + лицо '+d.tFace+(d.useEyes?' + глаза '+d.tEyes:'')+' мс)</small>';"
+        "var L=d.lim;m.innerHTML=k('поворот',d.yaw,L.yaw)+k('наклон',d.roll,L.roll)+k('кивок',d.pitch,d.gaze=='LOCK'?L.pitch:999)+"
+        "k('сдвиг',d.move,L.move)+k('вперёд/назад',d.dist,L.dist)+(d.useEyes?' моргания '+d.blinks:'');"
+        "o.textContent=(d.lockMs/1000).toFixed(1);r.textContent=(d.bestMs/1000).toFixed(1);"
+        "c.width=d.w;c.height=d.h;var g=c.getContext('2d');g.clearRect(0,0,d.w,d.h);g.lineWidth=1;"
+        "g.strokeStyle='#666';g.setLineDash([4,4]);var zx=d.w*L.zone/100;g.strokeRect(d.w/2-zx,0,2*zx,d.h);g.setLineDash([]);"
+        "if(d.face){g.strokeStyle=d.gaze=='LOCK'?'#4f4':'#4af';g.lineWidth=2;g.strokeRect(d.box[0],d.box[1],d.box[2],d.box[3]);"
+        "g.fillStyle='#ff0';[d.eyes[0],d.eyes[1],d.nose].forEach(e=>g.fillRect(e[0]-2,e[1]-2,4,4));"
+        "if(d.useEyes){var z=d.eyeSize;d.eyes.forEach(e=>{g.strokeStyle=e[2]?'#0f0':'#f00';g.strokeRect(e[0]-z/2,e[1]-z/2,z,z)})}}"
         "}).catch(()=>{}).finally(()=>setTimeout(t,150))}t()</script>";
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, page, sizeof(page) - 1);
@@ -471,15 +527,26 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         xEventGroupSetBits(s_ev, MQTT_UP);
         esp_mqtt_client_subscribe(s_mqtt, TOPIC_BASE "cmd", 0);
         esp_mqtt_client_publish(s_mqtt, TOPIC_BASE "buttons",
-            "Blink1:" TOPIC_BASE "cmd:BLINK 1|Blink2:" TOPIC_BASE "cmd:BLINK 2|Blink3:" TOPIC_BASE "cmd:BLINK 3", 0, 0, 1);
+            "EyesOn:" TOPIC_BASE "cmd:EYES 1|EyesOff:" TOPIC_BASE "cmd:EYES 0|ResetBest:" TOPIC_BASE "cmd:BEST 0", 0, 0, 1);
     } else if (id == MQTT_EVENT_DATA) {
         char cmd[32];
         int n = ev->data_len < (int)sizeof(cmd) - 1 ? ev->data_len : (int)sizeof(cmd) - 1;
         memcpy(cmd, ev->data, n);
         cmd[n] = 0;
-        if      (!strncmp(cmd, "BLINK ", 6)) { int v = atoi(cmd + 6); if (v >= 1 && v <= 10) s_blink_frames = v; }
-        else if (!strncmp(cmd, "LOCK ", 5))  { int v = atoi(cmd + 5); if (v >= 0 && v <= 5000) s_lock_ms = v; }
-        ESP_LOGI(TAG, "cmd %s → моргание %d кадр., захват %d мс", cmd, s_blink_frames, s_lock_ms);
+        // "ИМЯ число": BLINK кадры, LOCK мс, YAW/PITCH/MOVE/DIST/ZONE %, ROLL градусы, MINEYE px, BAD кадры, EYES 0/1, BEST 0
+        static const struct { const char *k; volatile int *v; int lo, hi; } P[] = {
+            {"BLINK", &s_blink_frames, 1, 10}, {"LOCK", &s_lock_ms, 0, 5000}, {"YAW", &s_yaw_max, 1, 100},
+            {"ROLL", &s_roll_max, 1, 45}, {"PITCH", &s_pitch_max, 1, 100}, {"MOVE", &s_move_max, 1, 300},
+            {"DIST", &s_dist_max, 1, 100}, {"ZONE", &s_zone, 5, 50}, {"MINEYE", &s_min_eye_d, 4, 200},
+            {"BAD", &s_bad_frames, 1, 20}, {"EYES", &s_use_eyes, 0, 1}, {"BEST", &s_best_ms, 0, 0},
+        };
+        char *sp = strchr(cmd, ' ');
+        if (sp) {
+            *sp = 0;
+            int v = atoi(sp + 1);
+            for (size_t i = 0; i < sizeof(P) / sizeof(P[0]); i++)
+                if (!strcmp(cmd, P[i].k) && v >= P[i].lo && v <= P[i].hi) { *P[i].v = v; ESP_LOGI(TAG, "cmd %s = %d", cmd, v); }
+        }
     } else if (id == MQTT_EVENT_DISCONNECTED) {
         xEventGroupClearBits(s_ev, MQTT_UP);
     }
@@ -552,8 +619,8 @@ void app_main(void)
         }
 
         char info[64];
-        if (cam) snprintf(info, sizeof(info), "%s face:%d eyes:%d%d blinks %d | %.0ffps ram %uk | %s",
-                          GAZE_NAME[s_gaze], s_has_face, s_eye_open[0], s_eye_open[1], s_blinks, s_an_fps,
+        if (cam) snprintf(info, sizeof(info), "%s %.1fs best %.0fs | %.0ffps ram %uk | %s",
+                          GAZE_NAME[s_gaze], s_gaze == G_LOCK ? s_lock_total_ms / 1000.0 : 0.0, s_best_ms / 1000.0, s_an_fps,
                           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), s_ip);
         else     snprintf(info, sizeof(info), "CAMERA NOT FOUND | http://%s/", s_ip);
         pub("state", s_gaze == G_LOCK ? "ON" : "OFF", 0);

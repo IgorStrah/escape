@@ -12,6 +12,7 @@ typedef struct {
     int16_t x, y, w, h;          // рамка лица
     float   score;
     int16_t eye_x[2], eye_y[2];  // центры глаз: [0] — левый на кадре, [1] — правый
+    int16_t nose_x, nose_y;      // кончик носа — по нему видно поворот головы
 } vision_face_t;
 
 void vision_init(void);

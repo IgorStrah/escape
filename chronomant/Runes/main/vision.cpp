@@ -98,6 +98,7 @@ extern "C" int vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *o
     if (best->keypoint[2 * e0] > best->keypoint[2 * e1]) std::swap(e0, e1);
     out->eye_x[0] = best->keypoint[2 * e0]; out->eye_y[0] = best->keypoint[2 * e0 + 1];
     out->eye_x[1] = best->keypoint[2 * e1]; out->eye_y[1] = best->keypoint[2 * e1 + 1];
+    out->nose_x = best->keypoint[2 * idx[2]]; out->nose_y = best->keypoint[2 * idx[2] + 1];   // третья сверху
     return 1;
 }
 
