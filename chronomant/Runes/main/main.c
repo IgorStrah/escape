@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
+#include "freertos/idf_additions.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -524,7 +525,9 @@ void app_main(void)
 
     s_ev = xEventGroupCreate();
     bool cam = camera_start();
-    if (cam) xTaskCreatePinnedToCore(gaze_task, "gaze", 32 * 1024, NULL, 3, NULL, 1);
+    // стек 32 КБ во внутренней RAM не помещается вместе с камерой и Wi-Fi — кладём в PSRAM
+    if (cam) xTaskCreatePinnedToCoreWithCaps(gaze_task, "gaze", 32 * 1024, NULL, 3, NULL, 1,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     wifi_start();
     if (mdns_init() == ESP_OK) {
@@ -550,8 +553,9 @@ void app_main(void)
         }
 
         char info[64];
-        if (cam) snprintf(info, sizeof(info), "%s face:%d eyes:%d%d blinks %d | %.0ffps | %s",
-                          GAZE_NAME[s_gaze], s_has_face, s_eye_open[0], s_eye_open[1], s_blinks, s_an_fps, s_ip);
+        if (cam) snprintf(info, sizeof(info), "%s face:%d eyes:%d%d blinks %d | %.0ffps ram %uk | %s",
+                          GAZE_NAME[s_gaze], s_has_face, s_eye_open[0], s_eye_open[1], s_blinks, s_an_fps,
+                          (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), s_ip);
         else     snprintf(info, sizeof(info), "CAMERA NOT FOUND | http://%s/", s_ip);
         pub("state", s_gaze == G_LOCK ? "ON" : "OFF", 0);
         pub("info", info, 0);
