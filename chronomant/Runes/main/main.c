@@ -91,6 +91,7 @@ static char           s_reason[16]   = "";
 static vision_face_t  s_face;
 static volatile int   s_has_face     = 0;
 static volatile int   s_eye_open[2]  = {0, 0};
+static volatile float s_eye_p[2]     = {0, 0};   // вероятность "открыт" от нейросети
 static volatile int   s_eye_size     = 0;
 static volatile int   s_open_ms      = 0;     // сколько глаза открыты без моргания (обнуляется морганием)
 static volatile int   s_last_blink_s = -1;    // сколько секунд назад было последнее моргание
@@ -192,7 +193,9 @@ static void gaze_task(void *arg)
             if (size < 16) size = 16;
             s_eye_size = size;
             for (int i = 0; i < 2; i++) {
-                s_eye_open[i] = vision_eye_open(gray, AN_W, AN_H, f.eye_x[i], f.eye_y[i], size, NULL);
+                float p = 0;
+                s_eye_open[i] = vision_eye_open(gray, AN_W, AN_H, f.eye_x[i], f.eye_y[i], size, &p);
+                s_eye_p[i] = p;
                 open += s_eye_open[i];
             }
             s_face = f;
@@ -304,10 +307,10 @@ static esp_err_t h_status(httpd_req_t *req)
     vision_face_t f = s_face;
     snprintf(buf, sizeof(buf),
         "{\"gaze\":\"%s\",\"reason\":\"%s\",\"face\":%d,\"box\":[%d,%d,%d,%d],"
-        "\"eyes\":[[%d,%d,%d],[%d,%d,%d]],\"eyeSize\":%d,\"blinks\":%d,\"lockMs\":%d,"
+        "\"eyes\":[[%d,%d,%d,%.2f],[%d,%d,%d,%.2f]],\"eyeSize\":%d,\"blinks\":%d,\"lockMs\":%d,"
         "\"fps\":%.1f,\"blinkFrames\":%d,\"lockNeedMs\":%d,\"w\":%d,\"h\":%d,\"openMs\":%d,\"lastBlinkS\":%d,\"tDec\":%d,\"tFace\":%d,\"tEyes\":%d}",
         GAZE_NAME[s_gaze], s_reason, s_has_face, f.x, f.y, f.w, f.h,
-        f.eye_x[0], f.eye_y[0], s_eye_open[0], f.eye_x[1], f.eye_y[1], s_eye_open[1], s_eye_size,
+        f.eye_x[0], f.eye_y[0], s_eye_open[0], s_eye_p[0], f.eye_x[1], f.eye_y[1], s_eye_open[1], s_eye_p[1], s_eye_size,
         s_blinks, s_gaze == G_LOCK ? s_lock_total_ms : 0, s_an_fps, s_blink_frames, s_lock_ms, AN_W, AN_H,
         s_open_ms, s_last_blink_s, s_t_dec, s_t_face, s_t_eyes);
     httpd_resp_set_type(req, "application/json");
@@ -332,8 +335,8 @@ static esp_err_t h_index(httpd_req_t *req)
         "function t(){fetch('/api/status').then(r=>r.json()).then(d=>{"
         "var st=d.gaze=='LOCK'?'<b style=color:#4f4>ВЗГЛЯД ПОЙМАН '+(d.lockMs/1000).toFixed(1)+' с</b>':"
         "d.gaze=='break'?'<b style=color:#f44>СОРВАЛСЯ ('+d.reason+')</b>':'<b style=color:#aaa>ждём взгляд</b>';"
-        "s.innerHTML=st+' &nbsp; лицо: '+(d.face?'да':'нет')+' &nbsp; глаза: '+(d.eyes[0][2]?'открыт':'—')+' / '+(d.eyes[1][2]?'открыт':'—')+"
-        "' &nbsp; <small>'+d.fps.toFixed(1)+' к/с анализа</small>';"
+        "s.innerHTML=st+' &nbsp; лицо: '+(d.face?'да':'нет')+' &nbsp; глаза открыты на: '+Math.round(d.eyes[0][3]*100)+'% / '+Math.round(d.eyes[1][3]*100)+'%'+"
+        "' &nbsp; <small>'+d.fps.toFixed(1)+' к/с (кадр '+d.tDec+' + лицо '+d.tFace+' + глаза '+d.tEyes+' мс)</small>';"
         "o.textContent=(d.openMs/1000).toFixed(1);b.textContent=d.blinks;l.textContent=d.lastBlinkS<0?'—':d.lastBlinkS+' с назад';"
         "c.width=d.w;c.height=d.h;var g=c.getContext('2d');g.clearRect(0,0,d.w,d.h);g.lineWidth=2;"
         "if(d.face){g.strokeStyle='#4af';g.strokeRect(d.box[0],d.box[1],d.box[2],d.box[3]);var z=d.eyeSize;"

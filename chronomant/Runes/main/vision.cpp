@@ -1,9 +1,12 @@
 // «Посмотри времени в глаза»: лицо + открыты ли глаза.
 //   - лицо и 5 точек (глаза, нос, уголки рта): нейросеть Espressif ESP-DL human_face_detect
 //     (msr+mnp, ~35 мс на S3). Глаза = две верхние точки из пяти — не зависим от порядка точек;
-//   - открыт ли глаз: OpenCV, каскад Хаара haarcascade_eye в небольшой области вокруг глаза.
-//     Каскад находит только ОТКРЫТЫЙ глаз — пропал глаз = моргнул.
+//   - открыт ли глаз: нейросеть TinyDrowsy (github.com/Erictayo123/tinydrowsy-esp32, MIT,
+//     ESP-DL, вход 64x64 серый, ~99% на MRL/CEW) по квадрату вокруг каждого глаза.
+//     Квадрат вырезается и сжимается OpenCV.
 #include <vector>
+#include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -11,15 +14,19 @@
 #include "human_face_detect.hpp"
 #include "esp_jpeg_dec.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "vision.h"
 
 using namespace cv;
 
-extern const char eye_xml_start[] asm("_binary_haarcascade_eye_xml_start");
+#include "dl_model_base.hpp"
 
-static HumanFaceDetect   *s_face = nullptr;
-static CascadeClassifier  s_eye;
-static bool               s_eye_ok = false;
+extern const uint8_t eye_model_start[] asm("_binary_tinydrowsy_int8_espdl_start");
+extern const uint8_t eye_model_end[]   asm("_binary_tinydrowsy_int8_espdl_end");
+
+static HumanFaceDetect *s_face   = nullptr;
+static dl::Model       *s_eye    = nullptr;
+static dl::TensorBase  *s_eye_in = nullptr, *s_eye_out = nullptr;
 
 // Быстрая распаковка JPEG (esp_new_jpeg, оптимизирована под S3) прямо в out (RGB565, младший байт первым).
 // out — выровнен на 16 байт, размер w*h*2.
@@ -45,9 +52,17 @@ extern "C" int vision_decode(const uint8_t *jpg, size_t len, uint8_t *out, int w
 extern "C" void vision_init(void)
 {
     s_face = new HumanFaceDetect();
-    FileStorage fs(std::string(eye_xml_start), FileStorage::READ | FileStorage::MEMORY);
-    s_eye_ok = s_eye.read(fs.getFirstTopLevelNode());
-    ESP_LOGI("vision", "каскад глаза %s", s_eye_ok ? "загружен" : "НЕ загружен");
+    // модели ESP-DL нужен адрес, выровненный на 16 — встроенный файл этого не гарантирует, копируем
+    size_t n = eye_model_end - eye_model_start;
+    uint8_t *buf = (uint8_t *)heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM);
+    if (!buf) { ESP_LOGE("vision", "нет памяти под модель глаза"); return; }
+    memcpy(buf, eye_model_start, n);
+    s_eye = new dl::Model((const char *)buf, fbs::MODEL_LOCATION_IN_FLASH_RODATA, 64 * 1024,
+                          dl::MEMORY_MANAGER_GREEDY, nullptr, true);
+    s_eye_in  = s_eye->get_inputs().begin()->second;
+    s_eye_out = s_eye->get_outputs().begin()->second;
+    ESP_LOGI("vision", "модель глаза: %u байт, вход %dx%d, exp %d", (unsigned)n,
+             (int)s_eye_in->shape[1], (int)s_eye_in->shape[2], (int)s_eye_in->exponent);
 }
 
 extern "C" int vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *out)
@@ -86,22 +101,28 @@ extern "C" int vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *o
     return 1;
 }
 
-extern "C" int vision_eye_open(const uint8_t *gray, int w, int h, int cx, int cy, int size, vision_rect_t *found)
+extern "C" int vision_eye_open(const uint8_t *gray, int w, int h, int cx, int cy, int size, float *p_open)
 {
-    if (!s_eye_ok) return 0;
+    if (!s_eye) return 0;
     Rect roi(cx - size / 2, cy - size / 2, size, size);
     roi &= Rect(0, 0, w, h);
     if (roi.width < 12 || roi.height < 12) return 0;
     Mat frame(h, w, CV_8UC1, (void *)gray);
-    Mat patch = frame(roi), eq;
-    equalizeHist(patch, eq);                    // ровнее к свету
-    std::vector<Rect> eyes;
-    int min_side = std::max(8, size / 4);
-    s_eye.detectMultiScale(eq, eyes, 1.1, 2, 0, Size(min_side, min_side), Size(size, size));
-    if (eyes.empty()) return 0;
-    if (found) {
-        found->x = roi.x + eyes[0].x; found->y = roi.y + eyes[0].y;
-        found->w = eyes[0].width;     found->h = eyes[0].height;
+    Mat eye;
+    resize(frame(roi), eye, Size(64, 64), 0, 0, INTER_AREA);
+
+    // как при обучении: (x/255 - 0.5) / 0.5 → [-1, 1] → int8 по экспоненте входа
+    int8_t *in = (int8_t *)s_eye_in->data;
+    const float k = DL_RESCALE(s_eye_in->exponent);
+    for (int i = 0; i < 64 * 64; i++) {
+        float v = eye.data[i] / 127.5f - 1.0f;
+        in[i] = dl::quantize<int8_t>(v, k);
     }
-    return 1;
+    s_eye->run();
+    const int8_t *out = (const int8_t *)s_eye_out->data;
+    float closed = dl::dequantize(out[0], DL_SCALE(s_eye_out->exponent));
+    float open   = dl::dequantize(out[1], DL_SCALE(s_eye_out->exponent));
+    float p = 1.0f / (1.0f + expf(closed - open));       // softmax по двум классам
+    if (p_open) *p_open = p;
+    return p >= 0.5f;
 }
