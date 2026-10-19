@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,8 +15,10 @@ typedef struct {
 } vision_face_t;
 
 void vision_init(void);
-// Самое крупное лицо в кадре (RGB565, старший байт первым — как отдаёт камера). 1 — найдено.
-int  vision_face(const uint8_t *rgb565be, int w, int h, vision_face_t *out);
+// Быстрая распаковка JPEG в RGB565 (младший байт первым). out выровнен на 16, w*h*2 байт. 1 — успех.
+int  vision_decode(const uint8_t *jpg, size_t len, uint8_t *out, int w, int h);
+// Самое крупное лицо в кадре (RGB565, младший байт первым — после jpg2rgb565). 1 — найдено.
+int  vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *out);
 // Открыт ли глаз около (cx, cy): ищет открытый глаз в квадрате size×size. 1 — открыт.
 int  vision_eye_open(const uint8_t *gray, int w, int h, int cx, int cy, int size, vision_rect_t *found);
 

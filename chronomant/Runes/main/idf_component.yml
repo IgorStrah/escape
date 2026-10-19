@@ -4,3 +4,4 @@ dependencies:
   espressif/mdns: "*"
   espressif/opencv: "4.10.0~3"
   espressif/human_face_detect: "0.5.1"
+  espressif/esp_new_jpeg: "*"

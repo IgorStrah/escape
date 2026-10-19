@@ -70,7 +70,7 @@ dependencies:
       e1e7e6991193c41ed6c9fc386702aa7821433319e7aa9c3147cd3236310cd69c
     dependencies: []
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32
@@ -130,10 +130,11 @@ dependencies:
     version: 5.5.2
 direct_dependencies:
 - espressif/esp32-camera
+- espressif/esp_new_jpeg
 - espressif/human_face_detect
 - espressif/mdns
 - espressif/opencv
 - idf
-manifest_hash: 2b93b23afc03dab8ba125651277a2a9c63a1492cef8f56758826129b0b07c71d
+manifest_hash: 47b73710f0e89376436131468f3e5d17b55741058acadd66b4a3afd26e34248a
 target: esp32s3
 version: 2.0.0

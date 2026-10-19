@@ -1,5 +1,5 @@
 // ЗАМИРАНИЕ РУН — хрономаг (chronomage/runes): «Посмотри времени в глаза».
-// ESP32-S3 N16R8 + OV2640 (похоже на Freenove ESP32-S3 WROOM CAM).
+// ESP32-S3 N16R8 + OV2640 (похоже на Freenove ESP32-S3 WROOM CAM), JPEG 640x480.
 //
 //   http://<ip>/          — страница: видео, рамка лица, глаза, статус
 //   http://<ip>:81/stream — MJPEG-поток
@@ -73,8 +73,8 @@ static const cam_pins_t CAM_LAYOUTS[] = {
 // ============================================================
 //  Взгляд
 // ============================================================
-#define AN_W            320          // кадр анализа = кадр камеры (QVGA, RGB565)
-#define AN_H            240
+#define AN_W            640          // кадр анализа = кадр камеры (VGA): глаз крупнее — детектор стабильнее
+#define AN_H            480
 #define FACE_LOST_MS    300          // лица нет дольше — "ушёл"
 #define BREAK_MS        1500         // после срыва столько ждём, прежде чем ловить снова
 
@@ -95,6 +95,7 @@ static volatile int   s_eye_size     = 0;
 static volatile int   s_open_ms      = 0;     // сколько глаза открыты без моргания (обнуляется морганием)
 static volatile int   s_last_blink_s = -1;    // сколько секунд назад было последнее моргание
 static int64_t        s_last_blink_t = 0;
+static volatile int   s_t_dec = 0, s_t_face = 0, s_t_eyes = 0;   // мс на этапы — для настройки скорости
 
 static const char *s_layout = "none";
 static char        s_sensor[16] = "none";
@@ -108,11 +109,11 @@ static esp_err_t camera_try(const cam_pins_t *p)
         .pin_d7 = p->d7, .pin_d6 = p->d6, .pin_d5 = p->d5, .pin_d4 = p->d4,
         .pin_d3 = p->d3, .pin_d2 = p->d2, .pin_d1 = p->d1, .pin_d0 = p->d0,
         .pin_vsync = p->vsync, .pin_href = p->href, .pin_pclk = p->pclk,
-        .xclk_freq_hz = 10000000,             // RGB565 на 20 МГц переполняет приём (EV-VSYNC-OVF)
+        .xclk_freq_hz = 20000000,
         .ledc_timer = LEDC_TIMER_0, .ledc_channel = LEDC_CHANNEL_0,
-        .pixel_format = PIXFORMAT_RGB565,     // анализ без распаковки JPEG — быстрее
-        .frame_size = FRAMESIZE_QVGA,
-        .jpeg_quality = 12,
+        .pixel_format = PIXFORMAT_JPEG,       // видео — прямо с камеры, без пережатия
+        .frame_size = FRAMESIZE_VGA,
+        .jpeg_quality = 10,
         .fb_count = 2,
         .fb_location = esp_psram_get_size() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM,
         .grab_mode = CAMERA_GRAB_LATEST,
@@ -139,11 +140,12 @@ static bool camera_start(void)
     return false;
 }
 
-// RGB565 от камеры (старший байт первым) → яркость
-static void rgb565be_to_gray(const uint8_t *rgb, uint8_t *gray, int n)
+// RGB565 после jpg2rgb565 (младший байт первым) → яркость
+static void rgb565_to_gray(const uint8_t *rgb, uint8_t *gray, int n)
 {
+    const uint16_t *px = (const uint16_t *)rgb;
     for (int i = 0; i < n; i++) {
-        uint16_t c = (rgb[2 * i] << 8) | rgb[2 * i + 1];
+        uint16_t c = px[i];
         int r = (c >> 11) << 3, g = ((c >> 5) & 0x3F) << 2, b = (c & 0x1F) << 3;
         gray[i] = (uint8_t)((r * 77 + g * 150 + b * 29) >> 8);
     }
@@ -159,7 +161,7 @@ static void set_gaze(gaze_state_t g, const char *why)
 
 static void gaze_task(void *arg)
 {
-    uint8_t *rgb  = heap_caps_malloc(AN_W * AN_H * 2, MALLOC_CAP_SPIRAM);
+    uint8_t *rgb  = heap_caps_aligned_alloc(16, AN_W * AN_H * 2, MALLOC_CAP_SPIRAM);
     uint8_t *gray = heap_caps_malloc(AN_W * AN_H,     MALLOC_CAP_SPIRAM);
     if (!rgb || !gray) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
     vision_init();
@@ -171,17 +173,20 @@ static void gaze_task(void *arg)
     for (;;) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-        bool ok = fb->format == PIXFORMAT_RGB565 && fb->width == AN_W && fb->height == AN_H;
-        if (ok) memcpy(rgb, fb->buf, AN_W * AN_H * 2);       // кадр сразу отдаём камере
+        int64_t t0 = esp_timer_get_time();
+        bool ok = fb->format == PIXFORMAT_JPEG &&
+                  vision_decode(fb->buf, fb->len, rgb, AN_W, AN_H);
         esp_camera_fb_return(fb);
         if (!ok) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
 
         int64_t now = esp_timer_get_time();
+        int64_t t1 = esp_timer_get_time();
         vision_face_t f;
         int has = vision_face(rgb, AN_W, AN_H, &f);
+        int64_t t2 = esp_timer_get_time();
         int open = 0;
         if (has) {
-            rgb565be_to_gray(rgb, gray, AN_W * AN_H);
+            rgb565_to_gray(rgb, gray, AN_W * AN_H);
             int dx = f.eye_x[1] - f.eye_x[0];
             int size = dx > 0 ? dx * 7 / 10 : f.w / 3;       // квадрат вокруг глаза ~0.7 межглазья
             if (size < 16) size = 16;
@@ -195,6 +200,8 @@ static void gaze_task(void *arg)
         } else {
             s_eye_open[0] = s_eye_open[1] = 0;
         }
+        int64_t t3 = esp_timer_get_time();
+        s_t_dec = (int)((t1 - t0) / 1000); s_t_face = (int)((t2 - t1) / 1000); s_t_eyes = (int)((t3 - t2) / 1000);
         s_has_face = has;
         closed_frames = (has && open == 0) ? closed_frames + 1 : 0;
 
@@ -265,18 +272,12 @@ static esp_err_t h_stream(httpd_req_t *req)
     for (;;) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-        uint8_t *jpg = NULL;
-        size_t   len = 0;
-        bool ok = frame2jpg(fb, 60, &jpg, &len);              // камера отдаёт RGB565 — жмём сами
-        esp_camera_fb_return(fb);
-        if (!ok) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
-        size_t hl = snprintf(part, sizeof(part), STREAM_PART, (unsigned)len);
+        size_t hl = snprintf(part, sizeof(part), STREAM_PART, (unsigned)fb->len);
         esp_err_t r = httpd_resp_send_chunk(req, STREAM_BOUND, strlen(STREAM_BOUND));
         if (r == ESP_OK) r = httpd_resp_send_chunk(req, part, hl);
-        if (r == ESP_OK) r = httpd_resp_send_chunk(req, (const char *)jpg, len);
-        free(jpg);
+        if (r == ESP_OK) r = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+        esp_camera_fb_return(fb);
         if (r != ESP_OK) break;
-        vTaskDelay(pdMS_TO_TICKS(60));                        // ~10 к/с хватит, анализу нужнее
         if (++frames == 30) {
             int64_t t = esp_timer_get_time();
             s_fps = 30.0f * 1e6f / (float)(t - t0);
@@ -291,14 +292,9 @@ static esp_err_t h_capture(httpd_req_t *req)
 {
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no frame");
-    uint8_t *jpg = NULL;
-    size_t   len = 0;
-    bool ok = frame2jpg(fb, 80, &jpg, &len);
-    esp_camera_fb_return(fb);
-    if (!ok) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "jpeg");
     httpd_resp_set_type(req, "image/jpeg");
-    esp_err_t r = httpd_resp_send(req, (const char *)jpg, len);
-    free(jpg);
+    esp_err_t r = httpd_resp_send(req, (const char *)fb->buf, fb->len);
+    esp_camera_fb_return(fb);
     return r;
 }
 
@@ -309,11 +305,11 @@ static esp_err_t h_status(httpd_req_t *req)
     snprintf(buf, sizeof(buf),
         "{\"gaze\":\"%s\",\"reason\":\"%s\",\"face\":%d,\"box\":[%d,%d,%d,%d],"
         "\"eyes\":[[%d,%d,%d],[%d,%d,%d]],\"eyeSize\":%d,\"blinks\":%d,\"lockMs\":%d,"
-        "\"fps\":%.1f,\"blinkFrames\":%d,\"lockNeedMs\":%d,\"w\":%d,\"h\":%d,\"openMs\":%d,\"lastBlinkS\":%d}",
+        "\"fps\":%.1f,\"blinkFrames\":%d,\"lockNeedMs\":%d,\"w\":%d,\"h\":%d,\"openMs\":%d,\"lastBlinkS\":%d,\"tDec\":%d,\"tFace\":%d,\"tEyes\":%d}",
         GAZE_NAME[s_gaze], s_reason, s_has_face, f.x, f.y, f.w, f.h,
         f.eye_x[0], f.eye_y[0], s_eye_open[0], f.eye_x[1], f.eye_y[1], s_eye_open[1], s_eye_size,
         s_blinks, s_gaze == G_LOCK ? s_lock_total_ms : 0, s_an_fps, s_blink_frames, s_lock_ms, AN_W, AN_H,
-        s_open_ms, s_last_blink_s);
+        s_open_ms, s_last_blink_s, s_t_dec, s_t_face, s_t_eyes);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     return httpd_resp_sendstr(req, buf);
