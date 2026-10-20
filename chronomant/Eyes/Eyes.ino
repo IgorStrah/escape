@@ -8,7 +8,8 @@
 //   F лицо найдено        — STARE:  обычный глаз перестал искать, взгляд в центре — уставился;
 //                                   зрачок во весь глаз и сужается до точки по ходу захвата ("S F <0..100>")
 //   L захват держится 5 с — SPIRAL: спираль (doom-spiral), взгляд в центре, не моргает, крутится
-//   D финиш               — DEMON:  глаз демона (огонь), рыщет взглядом. Навсегда, до команды R
+//   D финиш               — DEMON:  глаз демона (огонь, щелевой зрачок), рыщет взглядом.
+//                                   «Навсегда» держат Руны (шлют D, пока финиш не сбросят) — тут не запоминаем.
 // Пороги (5 с и т.п.) считают Руны; глаза только показывают присланный этап.
 // Смена набора — за закрытыми веками (~2,3 с на загрузку).
 //
@@ -69,7 +70,6 @@ static const char *loaded = "hazel";    // какой набор сейчас в
 static char state = 'N';                // последнее состояние от Рун
 static int  progress = 0;               // прогресс захвата 0..100 — зрачок сужается
 static float pupilNow = 1;              // зрачок в STARE (плавно догоняет цель)
-static bool finished = false;           // был финиш — демон навсегда
 static uint32_t lastLine = 0;
 
 // Плавно прикрыть/открыть веки: from→to за ms, с отрисовкой
@@ -139,15 +139,12 @@ static void command(const char *s) {
   if (s[0] == 'S' && s[1] == ' ' && s[2] && strchr("NMFLD", s[2])) {
     state = s[2];
     progress = s[3] == ' ' ? constrain(atoi(s + 4), 0, 100) : 0;
-    if (state == 'D') finished = true;
   } else if (s[0] == 'B') {
     Serial.println("в загрузчик ROM");
     Serial.flush();
     REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
     esp_restart();
-  } else if (s[0] == 'R') {
-    if (finished) Serial.println("финиш сброшен");
-    finished = false;
+  } else if (s[0] == 'R') {              // сброс финиша: следом Руны уже шлют не D
     state = 'N';
   }
 }
@@ -192,7 +189,7 @@ void loop() {
   readLine(Serial0, lb, ln);
   if (millis() - lastLine > LINK_LOST_MS) state = 'N';
 
-  setMode(finished ? DEMON : state == 'L' ? SPIRAL : state == 'F' ? STARE : state == 'M' ? SEARCH : SLEEP);
+  setMode(state == 'D' ? DEMON : state == 'L' ? SPIRAL : state == 'F' ? STARE : state == 'M' ? SEARCH : SLEEP);
   if (mode == STARE) {
     pupilNow += (1.0f - progress / 100.0f - pupilNow) * 0.15f;   // плавно, строки приходят 10 раз в секунду
     eyes.setPupil(pupilNow);

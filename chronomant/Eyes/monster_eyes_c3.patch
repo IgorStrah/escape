@@ -1,3 +1,64 @@
+diff --git a/src/Adafruit_Monster_Eyes.cpp b/src/Adafruit_Monster_Eyes.cpp
+index cb2ecea..919d38a 100644
+--- a/src/Adafruit_Monster_Eyes.cpp
++++ b/src/Adafruit_Monster_Eyes.cpp
+@@ -480,6 +480,22 @@ bool Adafruit_Monster_Eyes::calcMap(void) {
+   }
+ 
+   if (_settings.slitPupilRadius > 0) {
++    // Chronomant: the 127 slit shapes depend only on i, so compute them once,
++    // and find the narrowest shape containing a point by bisection (the shapes
++    // nest: each wider one contains the narrower). The original per-pixel scan
++    // of all 127 shapes took ~21 s on the FPU-less ESP32-C3.
++    float xcs[127], rx2s[127];
++    for (int i = 0; i < 127; i++) {
++      const float ratio = (float)i / 128.0f; // 0 open .. just under 1 slit
++      // A point between the top of the iris and the top of the slit pupil,
++      // and another between the right of the iris and the centre; find the
++      // circle through both.
++      const float y1 = iRad - (iRad - (float)_settings.slitPupilRadius) * ratio;
++      const float x2 = iRad * (1.0f - ratio);
++      xcs[i] = (x2 * x2 - y1 * y1) / (2.0f * x2);
++      const float rx = x2 - xcs[i];
++      rx2s[i] = rx * rx;
++    }
+     for (int y = 0; y < _mapRadius; y++) {
+       const float dy = (float)y + 0.5f, dy2 = dy * dy;
+       for (int x = 0; x < _mapRadius; x++) {
+@@ -488,22 +504,19 @@ bool Adafruit_Monster_Eyes::calcMap(void) {
+         if (d2 > irisRadius2)
+           continue;
+         const float xp = (float)x + 0.5f;
+-        for (int i = 126; i >= 0; i--) {
+-          const float ratio = (float)i / 128.0f; // 0 open .. just under 1 slit
+-          // A point between the top of the iris and the top of the slit pupil,
+-          // and another between the right of the iris and the centre; find the
+-          // circle through both.
+-          const float y1 =
+-              iRad - (iRad - (float)_settings.slitPupilRadius) * ratio;
+-          const float x2 = iRad * (1.0f - ratio);
+-          const float xc = (x2 * x2 - y1 * y1) / (2.0f * x2);
+-          const float rx = x2 - xc;
+-          const float px = xp - xc;
+-          if ((px * px + dy2) <= (rx * rx)) {
+-            _polarDist[y * _mapRadius + x] = (int8_t)(-1 - i);
+-            break;
++        int lo = 0, hi = 126, found = -1; // largest i whose shape holds the point
++        while (lo <= hi) {
++          const int i = (lo + hi) / 2;
++          const float px = xp - xcs[i];
++          if ((px * px + dy2) <= rx2s[i]) {
++            found = i;
++            lo = i + 1;
++          } else {
++            hi = i - 1;
+           }
+         }
++        if (found >= 0)
++          _polarDist[y * _mapRadius + x] = (int8_t)(-1 - found);
+       }
+     }
+   }
 diff --git a/src/Eyes_Assets.cpp b/src/Eyes_Assets.cpp
 index 68aab35..0a82228 100644
 --- a/src/Eyes_Assets.cpp

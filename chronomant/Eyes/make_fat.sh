@@ -28,8 +28,10 @@ rm -rf $STAGE && mkdir -p $STAGE
 for d in $SETS; do cp -r .deps/eyes/$d $STAGE/; done
 python3 prep_tex.py .deps/eyes/hazel/iris.bmp   $STAGE/hazel/iris.bmp   368 80
 python3 prep_tex.py .deps/eyes/hazel/sclera.bmp $STAGE/hazel/sclera.bmp 400 30
-# демон — круглый зрачок: щелевой меняет геометрию, и смена набора пересчитывает таблицы ~21 с вместо ~2,3 с
-sed -i '/slitPupilRadius/d' $STAGE/demon/config.eye
+# демон: радужка 80 (было 110 из 125 — глазу некуда двигаться), щель пропорционально (100 → 73).
+# Щелевой зрачок пересчитывает таблицы при смене набора: в патче ускорено с ~21 с.
+sed -i 's/"irisRadius"      : 110,/"irisRadius"      : 80,/; s/"slitPupilRadius" : 100,/"slitPupilRadius" : 73,/' $STAGE/demon/config.eye
+grep -q '"irisRadius"      : 80' $STAGE/demon/config.eye
 # hazel: радужка 60 px, как в M4_Eyes (без этого библиотека берёт 110 из 120 — радужка на весь глаз)
 sed -i 's/"eyeRadius"     : 125,/"eyeRadius"     : 125,\n  "irisRadius"    : 60,/' $STAGE/hazel/config.eye
 grep -q irisRadius $STAGE/hazel/config.eye
