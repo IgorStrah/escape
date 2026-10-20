@@ -28,6 +28,8 @@ rm -rf $STAGE && mkdir -p $STAGE
 for d in $SETS; do cp -r .deps/eyes/$d $STAGE/; done
 python3 prep_tex.py .deps/eyes/hazel/iris.bmp   $STAGE/hazel/iris.bmp   368 80
 python3 prep_tex.py .deps/eyes/hazel/sclera.bmp $STAGE/hazel/sclera.bmp 400 30
+# демон — круглый зрачок: щелевой меняет геометрию, и смена набора пересчитывает таблицы ~21 с вместо ~2,3 с
+sed -i '/slitPupilRadius/d' $STAGE/demon/config.eye
 
 IMG=.build/fat.img
 rm -f $IMG

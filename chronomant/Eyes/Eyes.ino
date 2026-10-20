@@ -1,9 +1,20 @@
-// ГЛАЗА ХРОНОМАНТА — два круглых GC9A01 240x240 на ESP32-C3.
-// Шаг 2: демо — чёрный экран / обычный глаз / спираль по кругу раз в 20 с. Без сети.
+// ГЛАЗА ХРОНОМАНТА — два круглых GC9A01 240x240 на ESP32-C3. Декорация при «Замирании рун».
 // Графика — библиотека Adafruit Monster Eyes (MIT) с нашей правкой под C3 (monster_eyes_c3.patch),
-// сборка и заливка — ./build.sh. OTA нет: это декорация, игра от неё не зависит.
+// сборка и заливка — ./build.sh, графика — ./make_fat.sh. OTA нет: игра от глаз не зависит.
 //
-// Подключение (оба экрана на одной шине SPI, разные CS):
+// Что показывают (по состоянию, которое шлют Руны):
+//   N ничего        — SLEEP:  веки закрыты = чёрный экран
+//   M движение      — SEARCH: обычный глаз (hazel) открыт, часто водит взглядом — ищет
+//   F лицо          — SPIRAL: спираль (doom-spiral), взгляд в центре, не моргает, крутится
+//   D финиш         — DEMON:  глаз демона (огонь), рыщет взглядом. Навсегда, до команды R или перезагрузки
+// Смена набора — за закрытыми веками (~2,3 с на загрузку).
+//
+// Связь с Рунами — провод, UART0 C3, 115200 8N1:
+//   Руны → глаза: "S N|M|F|D\n" ~10 раз в секунду; "R\n" — сброс финиша. Нет строк 3 с — считаем N.
+//   глаза → Руны: "E <режим> <к/с> <свободно байт>\n" раз в секунду — «живы».
+//   Те же команды принимаются по USB (Serial) — для проверки без Рун.
+//
+// Подключение экранов (оба на одной шине SPI, разные CS):
 //   экран      C3
 //   VCC   ->   3V3
 //   GND   ->   GND
@@ -13,7 +24,12 @@
 //   RES   ->   GPIO3   (общий)
 //   CS    ->   GPIO7   левый глаз / GPIO10 правый глаз
 //   BLK   ->   3V3 или не подключать (подсветка всегда горит)
-// GPIO2/8/9 — ножки загрузки C3, их не трогаем.
+// Провод к Рунам (S3):
+//   C3 GPIO20 (RX) <- S3 GPIO21 (TX)      C3 EN    <- S3 GPIO1 (сброс глаз, открытый сток)
+//   C3 GPIO21 (TX) -> S3 GPIO14 (RX)      C3 GPIO9 <- S3 GPIO42 (вход в загрузчик, открытый сток;
+//                                         не GPIO2 — на Freenove там светодиод, тянул бы BOOT к земле)
+//   GND — общий
+// GPIO2/8/9 — ножки загрузки C3, под экраны их не берём.
 #include <Adafruit_Monster_Eyes.h>
 
 #define TFT_SCK   4
@@ -25,22 +41,21 @@
 #define TFT_W     240
 #define TFT_H     240
 #define SPI_HZ    40000000      // 80 МГц — быстрее, но не все экраны держат
-#define SWITCH_MS 20000         // смена режима
+#define LINK_RX   20            // UART0 C3 — через эти же ножки C3 и прошивается
+#define LINK_TX   21
+#define LINK_LOST_MS 3000       // от Рун нет строк — считаем «ничего»
 
 Eyes_ESPLCD display(EYES_ESPLCD_GC9A01A, TFT_W, TFT_H, TFT_SCK, TFT_MOSI,
                     TFT_CS_L, TFT_DC, TFT_RST, TFT_CS_R);
 Adafruit_Monster_Eyes eyes(&display);
 
-// Режимы демо (по кругу раз в SWITCH_MS):
-//   SLEEP  — веки закрыты = чёрный экран
-//   EYE    — обычный глаз (hazel): сам смотрит по сторонам и моргает
-//   SPIRAL — спираль (doom-spiral): взгляд в центре и замер, не моргает, радужка крутится
-// Наборы — папки на FAT-разделе (make_fat.sh), в каждой свой config.eye. demon тоже залит, но не в круге:
-// у него щелевой зрачок, смена геометрии пересчитывает таблицы ~21 с.
-enum Mode { SLEEP, EYE, SPIRAL, NMODES };
-static const char *MODE_NAME[] = { "sleep", "eye", "spiral" };
-static Mode mode = EYE;
-static const char *loaded = "hazel";
+enum Mode { SLEEP, SEARCH, SPIRAL, DEMON };
+static const char *MODE_NAME[] = { "sleep", "search", "spiral", "demon" };
+static Mode mode = SLEEP;
+static const char *loaded = "hazel";    // какой набор сейчас в памяти
+static char state = 'N';                // последнее состояние от Рун
+static bool finished = false;           // был финиш — демон навсегда
+static uint32_t lastLine = 0;
 
 // Плавно прикрыть/открыть веки: from→to за ms, с отрисовкой
 static void lids(float from, float to, uint32_t ms) {
@@ -67,33 +82,50 @@ static void useSet(const char *set) {
 }
 
 static void setMode(Mode m) {
+  if (m == mode) return;
   if (mode != SLEEP) lids(0, 1, 300);    // закрыть глаза (если открыты)
   mode = m;
   Serial.printf("режим %s\n", MODE_NAME[m]);
   if (m == SLEEP) { eyes.setBlink(1); return; }   // так и держим закрытыми
-  useSet(m == SPIRAL ? "doom-spiral" : "hazel");
+  useSet(m == SPIRAL ? "doom-spiral" : m == DEMON ? "demon" : "hazel");
   if (m == SPIRAL) {
     eyes.setAutoGaze(false);             // уставился в центр
     eyes.setGaze(0, 0);
     eyes.setAutoBlink(false);
   } else {
-    eyes.setAutoGaze(true);
+    eyes.setAutoGaze(true);              // ищет / рыщет: взгляд перескакивает часто
+    eyes.setGazeMax(m == DEMON ? 600000 : 1000000);
     eyes.setAutoBlink(true);
   }
   lids(1, 0, 300);
   eyes.releaseBlink();
 }
 
+// Строка от Рун (или с USB): "S N|M|F|D", "R"
+static void command(const char *s) {
+  lastLine = millis();
+  if (s[0] == 'S' && s[1] == ' ' && s[2] && strchr("NMFD", s[2])) state = s[2];
+  else if (s[0] == 'R') { finished = false; Serial.println("финиш сброшен"); }
+}
+
+static void readLine(Stream &in, char *buf, size_t &n) {
+  while (in.available()) {
+    char c = in.read();
+    if (c == '\n' || c == '\r') {
+      if (n) { buf[n] = 0; command(buf); n = 0; }
+    } else if (n < 15) {
+      buf[n++] = c;
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  Serial0.begin(115200, SERIAL_8N1, LINK_RX, LINK_TX);
   delay(1500);                   // USB CDC: дать монитору подключиться
-  Serial.println("\n=== Глаза Хрономанта: замер ===");
+  Serial.println("\n=== Глаза Хрономанта ===");
   eyes.setVerbose(Serial);       // размер глаза, таблицы, свободная память
   eyes.setSelfTest(true);        // при старте левый экран красный, правый синий — проверка проводов
-  // без config.eye на флеше библиотека берёт радиус глаза 5 — глаз почти не двигается
-  eyes.setEyeRadius(125);
-  eyes.setIrisRadius(60);
-  eyes.setProfile(true);         // время кадра и передачи — в строку EYES
   eyes.keepStorageMounted(true); // для смены наборов на ходу
   eyes.setConfigFile("hazel/config.eye");
   display.setSPISpeed(SPI_HZ);
@@ -103,20 +135,27 @@ void setup() {
     Serial.println(eyes.errorString());
     while (1) delay(1000);
   }
+  eyes.setBlink(1);              // старт — спим
 }
 
 void loop() {
   eyes.animate();
-  static uint32_t lastSwitch = millis();
-  if (millis() - lastSwitch >= SWITCH_MS) {
-    setMode((Mode)((mode + 1) % NMODES));
-    lastSwitch = millis();
-  }
+
+  static char ub[16], lb[16];
+  static size_t un = 0, ln = 0;
+  readLine(Serial, ub, un);
+  readLine(Serial0, lb, ln);
+  if (millis() - lastLine > LINK_LOST_MS) state = 'N';
+
+  if (state == 'D') finished = true;
+  setMode(finished ? DEMON : state == 'F' ? SPIRAL : state == 'M' ? SEARCH : SLEEP);
+
   static uint32_t last = 0;
   if (millis() - last >= 1000) {
     last = millis();
-    Serial.printf("EYES %.1f fps | кадр %.1f мс, передача %.1f мс | свободно %u байт\n",
-                  eyes.frameRate(), eyes.renderMillis(), eyes.transferMillis(),
-                  (unsigned)ESP.getFreeHeap());
+    char e[48];
+    snprintf(e, sizeof(e), "E %s %.1f %u\n", MODE_NAME[mode], eyes.frameRate(), (unsigned)ESP.getFreeHeap());
+    Serial0.print(e);
+    Serial.print(e);
   }
 }
