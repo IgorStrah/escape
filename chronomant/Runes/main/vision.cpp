@@ -11,7 +11,6 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/objdetect.hpp>
 #include "human_face_detect.hpp"
-#include "esp_jpeg_dec.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "vision.h"
@@ -27,25 +26,29 @@ static HumanFaceDetect *s_face   = nullptr;
 static dl::Model       *s_eye    = nullptr;
 static dl::TensorBase  *s_eye_in = nullptr, *s_eye_out = nullptr;
 
-// Быстрая распаковка JPEG (esp_new_jpeg, оптимизирована под S3) прямо в out (RGB565, младший байт первым).
-// out — выровнен на 16 байт, размер w*h*2.
-extern "C" int vision_decode(const uint8_t *jpg, size_t len, uint8_t *out, int w, int h)
+static inline uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+// YUV (полный диапазон, как у OV2640) → RGB, целочисленно
+static inline void yuv_rgb(int y, int u, int v, int *r, int *g, int *b)
 {
-    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
-    cfg.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
-    jpeg_dec_handle_t dec = NULL;
-    if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) return 0;
-    jpeg_dec_io_t io = {};
-    io.inbuf     = (uint8_t *)jpg;
-    io.inbuf_len = len;
-    jpeg_dec_header_info_t info = {};
-    int ok = jpeg_dec_parse_header(dec, &io, &info) == JPEG_ERR_OK && info.width == w && info.height == h;
-    if (ok) {
-        io.outbuf = out;
-        ok = jpeg_dec_process(dec, &io) == JPEG_ERR_OK;
+    u -= 128; v -= 128;
+    *r = clamp8(y + ((359 * v) >> 8));
+    *g = clamp8(y - ((88 * u + 183 * v) >> 8));
+    *b = clamp8(y + ((454 * u) >> 8));
+}
+
+// Полный кадр YUV422 → вдвое меньший RGB565LE: на каждый блок 2×2 — пара Y из верхней строки и её U/V.
+extern "C" void vision_yuv_half(const uint8_t *yuv, int w, int h, uint8_t *rgb565)
+{
+    uint16_t *o = (uint16_t *)rgb565;
+    for (int y = 0; y < h; y += 2) {
+        const uint8_t *s = yuv + y * w * 2;
+        for (int x = 0; x < w; x += 2, s += 4) {
+            int r, g, b;
+            yuv_rgb((s[0] + s[2]) >> 1, s[1], s[3], &r, &g, &b);
+            *o++ = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
     }
-    jpeg_dec_close(dec);
-    return ok;
 }
 
 extern "C" void vision_init(void)
@@ -104,14 +107,13 @@ extern "C" int vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *o
 
 #define EYE_H 24
 #define EYE_W 40
-extern "C" int vision_eye_open(const uint8_t *rgb565, int w, int h, int cx, int cy, int ew, int eh, float *p_open)
+extern "C" int vision_eye_open(const uint8_t *yuv, int w, int h, int cx, int cy, int ew, int eh, float *p_open)
 {
     if (!s_eye) return 0;
-    int x0 = cx - ew / 2, y0 = cy - eh / 2;
+    int x0 = (cx - ew / 2) & ~1, y0 = cy - eh / 2;     // x чётный — пара Y0 U Y1 V не рвётся
     if (x0 < 0 || y0 < 0 || x0 + ew > w || y0 + eh > h || ew < 8 || eh < 5) return 0;
 
     // прямоугольник глаза → 24x40 RGB (усреднение по ячейкам), вход NHWC 0..1
-    const uint16_t *px = (const uint16_t *)rgb565;
     const float k = DL_RESCALE(s_eye_in->exponent);
     const bool i16 = s_eye_in->dtype == dl::DATA_TYPE_INT16;
     int16_t *in16 = (int16_t *)s_eye_in->data;
@@ -126,8 +128,10 @@ extern "C" int vision_eye_open(const uint8_t *rgb565, int w, int h, int cx, int 
             int r = 0, g = 0, b = 0, n = 0;
             for (int y = sy0; y < sy1; y++)
                 for (int x = sx0; x < sx1; x++) {
-                    uint16_t c = px[y * w + x];
-                    r += (c >> 11) << 3; g += ((c >> 5) & 0x3F) << 2; b += (c & 0x1F) << 3;
+                    const uint8_t *q = yuv + (y * w + (x & ~1)) * 2;     // Y0 U Y1 V
+                    int pr, pg, pb;
+                    yuv_rgb(q[(x & 1) * 2], q[1], q[3], &pr, &pg, &pb);
+                    r += pr; g += pg; b += pb;
                     n++;
                 }
             float rgb[3] = { r / (255.0f * n), g / (255.0f * n), b / (255.0f * n) };

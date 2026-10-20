@@ -16,12 +16,12 @@ typedef struct {
 } vision_face_t;
 
 void vision_init(void);
-// Быстрая распаковка JPEG в RGB565 (младший байт первым). out выровнен на 16, w*h*2 байт. 1 — успех.
-int  vision_decode(const uint8_t *jpg, size_t len, uint8_t *out, int w, int h);
+// Кадр камеры YUV422 (Y0 U Y1 V) w×h → уменьшенный вдвое RGB565LE (w/2 × h/2) для поиска лица.
+void vision_yuv_half(const uint8_t *yuv, int w, int h, uint8_t *rgb565);
 // Самое крупное лицо в кадре (RGB565, младший байт первым — после jpg2rgb565). 1 — найдено.
 int  vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *out);
-// Открыт ли глаз около (cx, cy): нейросеть OCEC по прямоугольнику ew×eh (RGB565LE кадр). 1 — открыт, p_open — вероятность.
-int  vision_eye_open(const uint8_t *rgb565, int w, int h, int cx, int cy, int ew, int eh, float *p_open);
+// Открыт ли глаз около (cx, cy): нейросеть OCEC по прямоугольнику ew×eh полного кадра YUV422. 1 — открыт, p_open — вероятность.
+int  vision_eye_open(const uint8_t *yuv, int w, int h, int cx, int cy, int ew, int eh, float *p_open);
 
 #ifdef __cplusplus
 }
