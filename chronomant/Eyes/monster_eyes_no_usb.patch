@@ -1,0 +1,37 @@
+diff --git a/src/Eyes_Assets.cpp b/src/Eyes_Assets.cpp
+index 68aab35..18a800c 100644
+--- a/src/Eyes_Assets.cpp
++++ b/src/Eyes_Assets.cpp
+@@ -353,7 +353,12 @@ public:
+ //  2. STORAGE
+ // ===========================================================================
+ 
++#if defined(ARDUINO_ARCH_ESP32) && !defined(SOC_USB_OTG_SUPPORTED)
++#define EYES_NO_USB_DRIVE 1 // ESP32 / C3: no USB OTG, no drive mode
++#endif
++#ifndef EYES_NO_USB_DRIVE
+ static Adafruit_USBD_MSC usb_msc;
++#endif
+ static volatile bool mscWritten = false;
+ static volatile uint32_t lastWriteMillis = 0;
+ 
+@@ -417,6 +422,11 @@ void Adafruit_Monster_Eyes::runDriveMode(void) {
+   if (!fsMounted)
+     EYES_ERR("Volume not mountable -- format it from the host.\n");
+ 
++#ifdef EYES_NO_USB_DRIVE
++  EYES_ERR("No USB drive on this chip -- flash a FAT image instead.\n");
++  for (;;)
++    delay(1000);
++#else
+   usb_msc.setID("Adafruit", "Eye Assets", "1.0");
+   usb_msc.setCapacity(flash.size() / 512, 512);
+   usb_msc.setReadWriteCallback(mscReadCb, mscWriteCb, mscFlushCb);
+@@ -430,6 +440,7 @@ void Adafruit_Monster_Eyes::runDriveMode(void) {
+     delay(10);
+     TinyUSBDevice.attach();
+   }
++#endif
+ 
+   EYES_DBG("Drive exported. Rebooting automatically once writes stop.\n");
+ 
