@@ -51,6 +51,29 @@ extern "C" void vision_yuv_half(const uint8_t *yuv, int w, int h, uint8_t *rgb56
     }
 }
 
+extern "C" int vision_zone_diff(const uint8_t *yuv, int w, int h, int cx, int cy, int zw, int zh,
+                                uint8_t *prev, int prev_size, int *prev_ok)
+{
+    int x0 = cx - zw / 2, y0 = cy - zh / 2;
+    if (x0 < 0 || y0 < 0 || x0 + zw > w || y0 + zh > h) { *prev_ok = 0; return 0; }
+    uint8_t cur[prev_size];
+    int n = 0, sc = 0, sp = 0;
+    for (int y = y0; y < y0 + zh && n < prev_size; y += 2)        // через пиксель — хватает
+        for (int x = x0; x < x0 + zw && n < prev_size; x += 2) {
+            cur[n] = yuv[(y * w + x) * 2];                          // Y пикселя x — байт 2x
+            sc += cur[n]; sp += prev[n]; n++;
+        }
+    int r = 0;
+    if (*prev_ok && n) {
+        int dm = (sc - sp) / n, sum = 0;                            // общий сдвиг яркости не считаем
+        for (int i = 0; i < n; i++) sum += abs(cur[i] - prev[i] - dm);
+        r = sum / n;
+    }
+    memcpy(prev, cur, n);
+    *prev_ok = 1;
+    return r;
+}
+
 extern "C" void vision_init(void)
 {
     s_face = new HumanFaceDetect();

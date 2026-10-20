@@ -18,6 +18,11 @@ typedef struct {
 void vision_init(void);
 // Кадр камеры YUV422 (Y0 U Y1 V) w×h → уменьшенный вдвое RGB565LE (w/2 × h/2) для поиска лица.
 void vision_yuv_half(const uint8_t *yuv, int w, int h, uint8_t *rgb565);
+// Рывок/моргание: насколько изменилась картинка в зоне (cx, cy, zw×zh) с прошлого раза — средняя
+// разница яркости 0..255 без учёта общего сдвига яркости (автоэкспозиция). prev — Y зоны с прошлого
+// раза (prev_size байт), *prev_ok = 0 — сравнивать не с чем (вернёт 0 и запомнит).
+int  vision_zone_diff(const uint8_t *yuv, int w, int h, int cx, int cy, int zw, int zh,
+                      uint8_t *prev, int prev_size, int *prev_ok);
 // Самое крупное лицо в кадре (RGB565, младший байт первым — после jpg2rgb565). 1 — найдено.
 int  vision_face(const uint8_t *rgb565, int w, int h, vision_face_t *out);
 // Открыт ли глаз около (cx, cy): нейросеть OCEC по прямоугольнику ew×eh полного кадра YUV422. 1 — открыт, p_open — вероятность.
