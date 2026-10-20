@@ -3,14 +3,16 @@
 // сборка и заливка — ./build.sh, графика — ./make_fat.sh. OTA нет: игра от глаз не зависит.
 //
 // Что показывают (по состоянию, которое шлют Руны):
-//   N ничего        — SLEEP:  веки закрыты = чёрный экран
-//   M движение      — SEARCH: обычный глаз (hazel) открыт, часто водит взглядом — ищет
-//   F лицо          — SPIRAL: спираль (doom-spiral), взгляд в центре, не моргает, крутится
-//   D финиш         — DEMON:  глаз демона (огонь), рыщет взглядом. Навсегда, до команды R или перезагрузки
+//   N ничего              — SLEEP:  веки закрыты = чёрный экран
+//   M движение            — SEARCH: обычный глаз (hazel) открыт, часто водит взглядом — ищет
+//   F лицо найдено        — STARE:  обычный глаз перестал искать, взгляд в центре — уставился
+//   L захват держится 5 с — SPIRAL: спираль (doom-spiral), взгляд в центре, не моргает, крутится
+//   D финиш               — DEMON:  глаз демона (огонь), рыщет взглядом. Навсегда, до команды R
+// Пороги (5 с и т.п.) считают Руны; глаза только показывают присланный этап.
 // Смена набора — за закрытыми веками (~2,3 с на загрузку).
 //
 // Связь с Рунами — провод, UART0 C3, 115200 8N1:
-//   Руны → глаза: "S N|M|F|D\n" ~10 раз в секунду; "R\n" — сброс финиша. Нет строк 3 с — считаем N.
+//   Руны → глаза: "S N|M|F|L|D\n" ~10 раз в секунду; "R\n" — сброс финиша. Нет строк 3 с — считаем N.
 //   глаза → Руны: "E <режим> <к/с> <свободно байт>\n" раз в секунду — «живы».
 //   Те же команды принимаются по USB (Serial) — для проверки без Рун.
 //
@@ -49,8 +51,8 @@ Eyes_ESPLCD display(EYES_ESPLCD_GC9A01A, TFT_W, TFT_H, TFT_SCK, TFT_MOSI,
                     TFT_CS_L, TFT_DC, TFT_RST, TFT_CS_R);
 Adafruit_Monster_Eyes eyes(&display);
 
-enum Mode { SLEEP, SEARCH, SPIRAL, DEMON };
-static const char *MODE_NAME[] = { "sleep", "search", "spiral", "demon" };
+enum Mode { SLEEP, SEARCH, STARE, SPIRAL, DEMON };
+static const char *MODE_NAME[] = { "sleep", "search", "stare", "spiral", "demon" };
 static Mode mode = SLEEP;
 static const char *loaded = "hazel";    // какой набор сейчас в памяти
 static char state = 'N';                // последнее состояние от Рун
@@ -83,12 +85,15 @@ static void useSet(const char *set) {
 
 static void setMode(Mode m) {
   if (m == mode) return;
-  if (mode != SLEEP) lids(0, 1, 300);    // закрыть глаза (если открыты)
+  const char *set = m == SPIRAL ? "doom-spiral" : m == DEMON ? "demon" : "hazel";
+  // веки закрываем, только если глаза открыты и нужен другой набор (поиск ↔ уставился — без моргания)
+  bool reload = m == SLEEP || mode == SLEEP || strcmp(set, loaded);
+  if (reload && mode != SLEEP) lids(0, 1, 300);
   mode = m;
   Serial.printf("режим %s\n", MODE_NAME[m]);
   if (m == SLEEP) { eyes.setBlink(1); return; }   // так и держим закрытыми
-  useSet(m == SPIRAL ? "doom-spiral" : m == DEMON ? "demon" : "hazel");
-  if (m == SPIRAL) {
+  useSet(set);
+  if (m == STARE || m == SPIRAL) {
     eyes.setAutoGaze(false);             // уставился в центр
     eyes.setGaze(0, 0);
     eyes.setAutoBlink(false);
@@ -97,15 +102,23 @@ static void setMode(Mode m) {
     eyes.setGazeMax(m == DEMON ? 600000 : 1000000);
     eyes.setAutoBlink(true);
   }
-  lids(1, 0, 300);
-  eyes.releaseBlink();
+  if (reload) {
+    lids(1, 0, 300);
+    eyes.releaseBlink();
+  }
 }
 
 // Строка от Рун (или с USB): "S N|M|F|D", "R"
 static void command(const char *s) {
   lastLine = millis();
-  if (s[0] == 'S' && s[1] == ' ' && s[2] && strchr("NMFD", s[2])) state = s[2];
-  else if (s[0] == 'R') { finished = false; Serial.println("финиш сброшен"); }
+  if (s[0] == 'S' && s[1] == ' ' && s[2] && strchr("NMFLD", s[2])) {
+    state = s[2];
+    if (state == 'D') finished = true;
+  } else if (s[0] == 'R') {
+    if (finished) Serial.println("финиш сброшен");
+    finished = false;
+    state = 'N';
+  }
 }
 
 static void readLine(Stream &in, char *buf, size_t &n) {
@@ -147,8 +160,7 @@ void loop() {
   readLine(Serial0, lb, ln);
   if (millis() - lastLine > LINK_LOST_MS) state = 'N';
 
-  if (state == 'D') finished = true;
-  setMode(finished ? DEMON : state == 'F' ? SPIRAL : state == 'M' ? SEARCH : SLEEP);
+  setMode(finished ? DEMON : state == 'L' ? SPIRAL : state == 'F' ? STARE : state == 'M' ? SEARCH : SLEEP);
 
   static uint32_t last = 0;
   if (millis() - last >= 1000) {
