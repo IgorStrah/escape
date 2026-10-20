@@ -21,11 +21,19 @@ for d in $SETS; do
         while read u; do curl -s -o ".deps/eyes/$d/$(basename "$u")" "$u"; done
 done
 
+# hazel: текстуры заранее уменьшаем сами (prep_tex.py) под бюджет ~88 КБ на обе:
+# радужка ~70%, белок 30% (правка в monster_eyes_c3.patch). Спираль без белка — ей весь бюджет.
+STAGE=.build/eyes
+rm -rf $STAGE && mkdir -p $STAGE
+for d in $SETS; do cp -r .deps/eyes/$d $STAGE/; done
+python3 prep_tex.py .deps/eyes/hazel/iris.bmp   $STAGE/hazel/iris.bmp   368 80
+python3 prep_tex.py .deps/eyes/hazel/sclera.bmp $STAGE/hazel/sclera.bmp 400 30
+
 IMG=.build/fat.img
 rm -f $IMG
 mkfs.fat -C -S 512 -n EYES $IMG $SIZE_KB >/dev/null
-for d in $SETS; do mcopy -i $IMG -s .deps/eyes/$d ::/; done
-mcopy -i $IMG .deps/eyes/$EYE/config.eye ::/config.eye
+for d in $SETS; do mcopy -i $IMG -s $STAGE/$d ::/; done
+mcopy -i $IMG $STAGE/$EYE/config.eye ::/config.eye
 mdir -i $IMG ::/ | tail -3
 echo "набор: $EYE"
 

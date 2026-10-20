@@ -3,7 +3,7 @@
 #   ./build.sh            — собрать
 #   ./build.sh /dev/ttyACM0 — собрать и залить по USB
 # Библиотеки качаются в .deps/ на зафиксированных коммитах (проверено на ядре esp32 3.3.7),
-# к Adafruit Monster Eyes применяется monster_eyes_no_usb.patch (у C3 нет USB-диска).
+# к Adafruit Monster Eyes применяется monster_eyes_c3.patch (у C3 нет USB-диска; белку 30% памяти вместо 4 КБ).
 # Остальные (Adafruit_SPIFlash 5.1.1, ArduinoJson 7.4.3, Adafruit_BusIO 1.17.4,
 # Adafruit_GFX_Library 1.12.5) берутся из ~/Arduino/libraries.
 set -e
@@ -26,7 +26,7 @@ dep Adafruit-ST7735-Library  adafruit/Adafruit-ST7735-Library     1cebcfc7567fe9
 dep Adafruit_ILI9341         adafruit/Adafruit_ILI9341            bdd8a0f00b1c66e50c7efdfb5f1835e8df9f50cb
 dep Arduino_GFX              moononournation/Arduino_GFX          c2e39350ff09c3720702bd3f050cb581fa45a8e9
 dep Adafruit_TSL2585         adafruit/Adafruit_TSL2585            e46b6beb3fbc7d64d6d2e453762cb3f8b2d11483
-git -C $DEPS/Adafruit_Monster_Eyes apply "$PWD/monster_eyes_no_usb.patch"
+git -C $DEPS/Adafruit_Monster_Eyes apply "$PWD/monster_eyes_c3.patch"
 
 LIBS=""
 for d in $DEPS/*/; do LIBS="$LIBS --library $PWD/$d"; done

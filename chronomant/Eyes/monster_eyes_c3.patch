@@ -1,5 +1,5 @@
 diff --git a/src/Eyes_Assets.cpp b/src/Eyes_Assets.cpp
-index 68aab35..18a800c 100644
+index 68aab35..0a82228 100644
 --- a/src/Eyes_Assets.cpp
 +++ b/src/Eyes_Assets.cpp
 @@ -353,7 +353,12 @@ public:
@@ -35,3 +35,18 @@ index 68aab35..18a800c 100644
  
    EYES_DBG("Drive exported. Rebooting automatically once writes stop.\n");
  
+@@ -732,9 +743,11 @@ bool Adafruit_Monster_Eyes::mediaLoad(int size, uint32_t texBudget) {
+   loadOneEyelid(_settings.upperFile, _upperOpen, _upperClosed, size, true);
+   loadOneEyelid(_settings.lowerFile, _lowerOpen, _lowerClosed, size, false);
+ 
+-  uint32_t scleraBudget = texBudget / 8;
+-  if (scleraBudget > 4096)
+-    scleraBudget = 4096;
++  // Chronomant: the sclera gets 30% instead of a 4 KB cap (128x16 smeared a
++  // veined sclera); a set without a sclera gives the whole budget to the iris.
++  uint32_t scleraBudget = (_settings.scleraFile && _settings.scleraFile[0])
++                              ? texBudget * 30 / 100
++                              : 0;
+ 
+   // The iris gets the lion's share; the sclera is mostly flat colour anyway.
+   struct {
