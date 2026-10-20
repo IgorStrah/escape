@@ -1,5 +1,5 @@
 // ГЛАЗА ХРОНОМАНТА — два круглых GC9A01 240x240 на ESP32-C3.
-// Шаг 1: замер. Без сети — смотрим, какой размер глаза влез в память и сколько кадров в секунду.
+// Шаг 2: наборы глаз по кругу раз в 20 с (смена — за закрытыми веками). Без сети.
 // Графика — библиотека Adafruit Monster Eyes (MIT) с нашей правкой под C3 (monster_eyes_no_usb.patch),
 // сборка и заливка — ./build.sh. OTA нет: это декорация, игра от неё не зависит.
 //
@@ -25,10 +25,41 @@
 #define TFT_W     240
 #define TFT_H     240
 #define SPI_HZ    40000000      // 80 МГц — быстрее, но не все экраны держат
+#define SWITCH_MS 20000         // смена набора
 
 Eyes_ESPLCD display(EYES_ESPLCD_GC9A01A, TFT_W, TFT_H, TFT_SCK, TFT_MOSI,
                     TFT_CS_L, TFT_DC, TFT_RST, TFT_CS_R);
 Adafruit_Monster_Eyes eyes(&display);
+
+// наборы — папки на FAT-разделе (make_fat.sh), в каждой свой config.eye
+static const char *SETS[] = { "hazel", "doom-spiral", "hypno_red", "demon", "snake_green" };
+static const int NSETS = sizeof(SETS) / sizeof(SETS[0]);
+static int cur = 0;
+
+// Плавно прикрыть/открыть веки: from→to за ms, с отрисовкой
+static void lids(float from, float to, uint32_t ms) {
+  uint32_t t0 = millis();
+  for (;;) {
+    float k = (millis() - t0) / (float)ms;
+    if (k > 1) k = 1;
+    eyes.setBlink(from + (to - from) * k);
+    eyes.animate();
+    if (k >= 1) break;
+  }
+}
+
+static void nextSet() {
+  cur = (cur + 1) % NSETS;
+  char path[40];
+  snprintf(path, sizeof(path), "%s/config.eye", SETS[cur]);
+  lids(0, 1, 250);                       // закрыли глаза — подмены не видно
+  uint32_t t0 = millis();
+  bool ok = eyes.loadEye(path);
+  Serial.printf("набор %s: %s за %lu мс, свободно %u байт\n", SETS[cur], ok ? "ок" : eyes.errorString(),
+                (unsigned long)(millis() - t0), (unsigned)ESP.getFreeHeap());
+  lids(1, 0, 250);
+  eyes.releaseBlink();                   // дальше моргает сам
+}
 
 void setup() {
   Serial.begin(115200);
@@ -40,6 +71,8 @@ void setup() {
   eyes.setEyeRadius(125);
   eyes.setIrisRadius(60);
   eyes.setProfile(true);         // время кадра и передачи — в строку EYES
+  eyes.keepStorageMounted(true); // для смены наборов на ходу
+  eyes.setConfigFile("hazel/config.eye");
   display.setSPISpeed(SPI_HZ);
   display.setOrientation(true /* invert */);
   if (!eyes.begin()) {
@@ -51,6 +84,11 @@ void setup() {
 
 void loop() {
   eyes.animate();
+  static uint32_t lastSwitch = millis();
+  if (millis() - lastSwitch >= SWITCH_MS) {
+    nextSet();
+    lastSwitch = millis();
+  }
   static uint32_t last = 0;
   if (millis() - last >= 1000) {
     last = millis();
