@@ -128,7 +128,7 @@ static void setMode(Mode m) {
     eyes.setAutoBlink(true);
   }
   if (reload) {
-    lids(1, 0, 300);
+    lids(1, 0, 100);                     // открываем быстро — медленно выглядит неживым; закрываем 300 мс
     eyes.releaseBlink();
   }
 }
