@@ -5,14 +5,16 @@
 // Что показывают (по состоянию, которое шлют Руны):
 //   N ничего              — SLEEP:  веки закрыты = чёрный экран
 //   M движение            — SEARCH: обычный глаз (hazel) открыт, часто водит взглядом — ищет
-//   F лицо найдено        — STARE:  обычный глаз перестал искать, взгляд в центре — уставился
+//   F лицо найдено        — STARE:  обычный глаз перестал искать, взгляд в центре — уставился;
+//                                   зрачок во весь глаз и сужается до точки по ходу захвата ("S F <0..100>")
 //   L захват держится 5 с — SPIRAL: спираль (doom-spiral), взгляд в центре, не моргает, крутится
 //   D финиш               — DEMON:  глаз демона (огонь), рыщет взглядом. Навсегда, до команды R
 // Пороги (5 с и т.п.) считают Руны; глаза только показывают присланный этап.
 // Смена набора — за закрытыми веками (~2,3 с на загрузку).
 //
 // Связь с Рунами — провод, UART0 C3, 115200 8N1:
-//   Руны → глаза: "S N|M|F|L|D\n" ~10 раз в секунду; "R\n" — сброс финиша. Нет строк 3 с — считаем N.
+//   Руны → глаза: "S N|M|F|L|D [прогресс захвата 0..100]\n" ~10 раз в секунду; "R\n" — сброс финиша. Нет строк 3 с — считаем N.
+//                 "B\n" — перезагрузиться в загрузчик ROM (Руны прошивают глаза по этим же RX/TX).
 //   глаза → Руны: "E <режим> <к/с> <свободно байт>\n" раз в секунду — «живы».
 //   Те же команды принимаются по USB (Serial) — для проверки без Рун.
 //
@@ -24,22 +26,31 @@
 //   SDA   ->   GPIO6   (MOSI, общий)
 //   DC    ->   GPIO5   (общий)
 //   RES   ->   GPIO3   (общий)
-//   CS    ->   GPIO7   левый глаз / GPIO10 правый глаз
+//   CS    ->   GPIO7 / GPIO10 (какой из них левый — см. FLIP ниже)
 //   BLK   ->   3V3 или не подключать (подсветка всегда горит)
-// Провод к Рунам (S3):
-//   C3 GPIO20 (RX) <- S3 GPIO21 (TX)      C3 EN    <- S3 GPIO1 (сброс глаз, открытый сток)
-//   C3 GPIO21 (TX) -> S3 GPIO14 (RX)      C3 GPIO9 <- S3 GPIO42 (вход в загрузчик, открытый сток;
-//                                         не GPIO2 — на Freenove там светодиод, тянул бы BOOT к земле)
+// Провод к Рунам (S3), три жилы:
+//   C3 GPIO20 (RX) <- S3 GPIO21 (TX)
+//   C3 GPIO21 (TX) -> S3 GPIO14 (RX)
 //   GND — общий
+// EN на этой плате не выведен: зависание лечит сторожевой таймер (loop не вернулся 5 с — перезагрузка),
+// загрузчик — командой B (программно, без ножки GPIO9).
 // GPIO2/8/9 — ножки загрузки C3, под экраны их не берём.
 #include <Adafruit_Monster_Eyes.h>
+#include "soc/rtc_cntl_reg.h"
 
 #define TFT_SCK   4
 #define TFT_MOSI  6
 #define TFT_DC    5
 #define TFT_RST   3
+// FLIP 1 — если сборку глаз поставят вверх ногами: картинка на 180°, левый/правый экраны меняются местами
+#define FLIP      0
+#if FLIP
+#define TFT_CS_L  10
+#define TFT_CS_R  7
+#else
 #define TFT_CS_L  7
 #define TFT_CS_R  10
+#endif
 #define TFT_W     240
 #define TFT_H     240
 #define SPI_HZ    40000000      // 80 МГц — быстрее, но не все экраны держат
@@ -56,6 +67,8 @@ static const char *MODE_NAME[] = { "sleep", "search", "stare", "spiral", "demon"
 static Mode mode = SLEEP;
 static const char *loaded = "hazel";    // какой набор сейчас в памяти
 static char state = 'N';                // последнее состояние от Рун
+static int  progress = 0;               // прогресс захвата 0..100 — зрачок сужается
+static float pupilNow = 1;              // зрачок в STARE (плавно догоняет цель)
 static bool finished = false;           // был финиш — демон навсегда
 static uint32_t lastLine = 0;
 
@@ -63,6 +76,7 @@ static uint32_t lastLine = 0;
 static void lids(float from, float to, uint32_t ms) {
   uint32_t t0 = millis();
   for (;;) {
+    feedLoopWDT();
     float k = (millis() - t0) / (float)ms;
     if (k > 1) k = 1;
     eyes.setBlink(from + (to - from) * k);
@@ -77,7 +91,9 @@ static void useSet(const char *set) {
   char path[40];
   snprintf(path, sizeof(path), "%s/config.eye", set);
   uint32_t t0 = millis();
-  bool ok = eyes.loadEye(path);
+  feedLoopWDT();
+  bool ok = eyes.loadEye(path);         // ~2,3 с — меньше сторожевых 5 с
+  feedLoopWDT();
   Serial.printf("набор %s: %s за %lu мс, свободно %u байт\n", set, ok ? "ок" : eyes.errorString(),
                 (unsigned long)(millis() - t0), (unsigned)ESP.getFreeHeap());
   if (ok) loaded = set;
@@ -93,6 +109,15 @@ static void setMode(Mode m) {
   Serial.printf("режим %s\n", MODE_NAME[m]);
   if (m == SLEEP) { eyes.setBlink(1); return; }   // так и держим закрытыми
   useSet(set);
+  if (m == STARE) {                      // зрачок — индикатор захвата: от «во весь глаз» до точки
+    eyes.setPupilRange(0.03, 0.85);
+    pupilNow = eyes.pupil();
+  } else if (m == SEARCH) {              // обычная «живая» реакция зрачка
+    eyes.setPupilRange(0.12, 0.35);
+    eyes.releasePupil();
+  } else {
+    eyes.releasePupil();                 // спираль, демон — пределы из их config.eye (loadEye их ставит)
+  }
   if (m == STARE || m == SPIRAL) {
     eyes.setAutoGaze(false);             // уставился в центр
     eyes.setGaze(0, 0);
@@ -113,7 +138,13 @@ static void command(const char *s) {
   lastLine = millis();
   if (s[0] == 'S' && s[1] == ' ' && s[2] && strchr("NMFLD", s[2])) {
     state = s[2];
+    progress = s[3] == ' ' ? constrain(atoi(s + 4), 0, 100) : 0;
     if (state == 'D') finished = true;
+  } else if (s[0] == 'B') {
+    Serial.println("в загрузчик ROM");
+    Serial.flush();
+    REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
+    esp_restart();
   } else if (s[0] == 'R') {
     if (finished) Serial.println("финиш сброшен");
     finished = false;
@@ -142,13 +173,14 @@ void setup() {
   eyes.keepStorageMounted(true); // для смены наборов на ходу
   eyes.setConfigFile("hazel/config.eye");
   display.setSPISpeed(SPI_HZ);
-  display.setOrientation(true /* invert */);
+  display.setOrientation(true /* invert */, false, FLIP, FLIP);   // отражение X+Y = поворот на 180°
   if (!eyes.begin()) {
     Serial.print("Monster Eyes: ошибка: ");
     Serial.println(eyes.errorString());
     while (1) delay(1000);
   }
   eyes.setBlink(1);              // старт — спим
+  enableLoopWDT();               // loop не вернулся 5 с — перезагрузка
 }
 
 void loop() {
@@ -161,6 +193,10 @@ void loop() {
   if (millis() - lastLine > LINK_LOST_MS) state = 'N';
 
   setMode(finished ? DEMON : state == 'L' ? SPIRAL : state == 'F' ? STARE : state == 'M' ? SEARCH : SLEEP);
+  if (mode == STARE) {
+    pupilNow += (1.0f - progress / 100.0f - pupilNow) * 0.15f;   // плавно, строки приходят 10 раз в секунду
+    eyes.setPupil(pupilNow);
+  }
 
   static uint32_t last = 0;
   if (millis() - last >= 1000) {

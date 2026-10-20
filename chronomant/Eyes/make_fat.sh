@@ -30,6 +30,9 @@ python3 prep_tex.py .deps/eyes/hazel/iris.bmp   $STAGE/hazel/iris.bmp   368 80
 python3 prep_tex.py .deps/eyes/hazel/sclera.bmp $STAGE/hazel/sclera.bmp 400 30
 # демон — круглый зрачок: щелевой меняет геометрию, и смена набора пересчитывает таблицы ~21 с вместо ~2,3 с
 sed -i '/slitPupilRadius/d' $STAGE/demon/config.eye
+# hazel: радужка 60 px, как в M4_Eyes (без этого библиотека берёт 110 из 120 — радужка на весь глаз)
+sed -i 's/"eyeRadius"     : 125,/"eyeRadius"     : 125,\n  "irisRadius"    : 60,/' $STAGE/hazel/config.eye
+grep -q irisRadius $STAGE/hazel/config.eye
 
 IMG=.build/fat.img
 rm -f $IMG

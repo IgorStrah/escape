@@ -13,7 +13,14 @@
 //
 // MQTT: quest/chronomage/runes/{state,info,rssi,gaze}; cmd "ИМЯ число":
 //   LOCK мс, ZONE %, MINEYE px, THR % (глаз открыт), BLINK кадры, JERK 0..255, CHECK мс (лицо в захвате, 0 — каждый кадр),
-//   SHIFT % межглазья, BJERK 0..255 (рывок для моргания), BEST 0, CLK 0..7 / 8 штатно, PDMA 0/1
+//   SHIFT % межглазья, BJERK 0..255 (рывок для моргания), BEST 0, CLK 0..7 / 8 штатно, PDMA 0/1,
+//   FLIP 0/1 (камера на 180°), MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
+//   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
+//
+// Глаза (ESP32-C3, chronomant/Eyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO20, S3 GPIO14 (RX) ← C3 GPIO21, GND.
+//   Руны → глаза 10 раз в секунду "S N|M|F|L|D <0..100>": ничего / движение / лицо / захват ≥ SPIRAL мс / финиш,
+//   число — прогресс захвата до спирали (зрачок сужается); "R" — сброс финиша.
+//   глаза → Руны раз в секунду "E <режим> <к/с> <память>" — живы. Тишина 5 с — "dead" в хаб.
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -37,6 +44,7 @@
 #include "img_converters.h"
 #include "esp_heap_caps.h"
 #include "nvs.h"
+#include "driver/uart.h"
 #include "vision.h"
 
 static const char *TAG = "runes";
@@ -109,6 +117,26 @@ static volatile int   s_clk_req      = -1;    // CLK n: делитель час�
 static volatile int   s_clk_div      = 5;     // текущий делитель (-1 — как поставил драйвер, ~6 к/с)
 static volatile int   s_pdma_req     = -1;    // PDMA 0/1: камера пишет кадры прямо в PSRAM
 static volatile int   s_pdma         = 1;     // без неё камера не успевает уже на CLK 3
+static volatile int   s_flip         = 1;     // камера стоит вверх ногами: картинка на 180°
+static volatile int   s_flip_req     = -1;    // FLIP 0/1
+// глаза-декорация
+static volatile int   s_motion_min   = 20;    // движение: изменилось столько ‰ кадра (сетка 80x60)
+static volatile int   s_motion_hold  = 10000; // после последнего движения глаза ещё столько мс открыты
+static volatile int   s_spiral_ms    = 5000;  // захват держится столько — глаза в спираль
+static volatile int   s_finish_ms    = 0;     // захват держится столько — финиш (0 — только командой FINISH)
+static volatile int   s_finished     = 0;     // финиш: глаза демона, пока не сбросят
+static volatile char  s_eyes_manual  = 0;     // этап глаз вручную (EYES x), 0 — автоматика
+static volatile int   s_eyes_reset   = 0;     // отправить глазам "R"
+static volatile int   s_eyes_swap    = 0;     // ESWAP 1: ножки TX/RX к глазам наоборот (если провода перепутаны)
+static volatile char  s_eyes_stage   = 'N';   // что сейчас шлём глазам
+static volatile int   s_eyes_prog    = 0;     // прогресс захвата до спирали 0..100 — у глаз сужается зрачок
+static volatile int   s_motion       = 0;     // ‰ кадра изменилось за кадр
+static volatile int64_t s_motion_us  = 0;     // когда последний раз было движение
+static volatile int64_t s_face_us    = 0;     // когда последний раз видели лицо
+static char           s_eyes_mode[12] = "?";  // что ответили глаза
+static volatile float s_eyes_fps     = 0;
+static volatile int   s_eyes_heap    = 0;
+static volatile int64_t s_eyes_us    = 0;     // когда глаза последний раз отвечали
 static volatile float s_cap_fps      = 0;     // сколько кадров в секунду реально отдаёт камера
 static volatile int   s_cap_bad      = 0;     // битых кадров за замер
 
@@ -158,6 +186,8 @@ static void cam_clock(void)
     if (!s || s->id.PID != OV2640_PID) return;
     s->set_framesize(s, FRAMESIZE_VGA);                                 // заново ставит штатную частоту
     if (s_clk_div >= 0) s->set_reg(s, 0x111, 0xFF, 0x80 | s_clk_div);   // CLKRC (банк сенсора): удвоение + делитель
+    s->set_vflip(s, s_flip);                                            // FLIP: отражение по обеим осям = 180°
+    s->set_hmirror(s, s_flip);
     vTaskDelay(pdMS_TO_TICKS(200));
 }
 
@@ -223,6 +253,7 @@ static void camera_requests(void)
         changed = true;
     }
     if (s_clk_req >= 0) { s_clk_div = s_clk_req >= 8 ? -1 : s_clk_req; s_clk_req = -1; changed = true; }
+    if (s_flip_req >= 0) { s_flip = s_flip_req; s_flip_req = -1; changed = true; }
     if (changed) {
         cam_clock();
         if (!measure_capture()) camera_recover();
@@ -267,11 +298,88 @@ static void set_zones(const vision_face_t *f, float d)
     s_eye_h = s_eye_w * 3 / 5;
 }
 
+// Движение в кадре: сетка 80x60 яркостей (каждый 8-й пиксель), доля точек, изменившихся сильнее 20
+// с прошлого кадра (общий сдвиг яркости — автоэкспозиция — не считаем), в ‰.
+#define MOT_W 80
+#define MOT_H 60
+static int motion_permille(const uint8_t *yuv, uint8_t *cur, uint8_t *prev, bool *ok)
+{
+    int sc = 0, sp = 0;
+    for (int y = 0; y < MOT_H; y++)
+        for (int x = 0; x < MOT_W; x++) {
+            uint8_t v = yuv[((y * 8 + 4) * CAM_W + x * 8 + 4) * 2];      // Y пикселя x — байт 2x
+            cur[y * MOT_W + x] = v;
+            sc += v; sp += prev[y * MOT_W + x];
+        }
+    int r = 0;
+    if (*ok) {
+        int dm = (sc - sp) / (MOT_W * MOT_H), cnt = 0;
+        for (int i = 0; i < MOT_W * MOT_H; i++) if (abs(cur[i] - prev[i] - dm) > 20) cnt++;
+        r = cnt * 1000 / (MOT_W * MOT_H);
+    }
+    memcpy(prev, cur, MOT_W * MOT_H);
+    *ok = true;
+    return r;
+}
+
+// Глаза-декорация (C3) по проводу: шлём этап 10 раз в секунду, принимаем "E <режим> <к/с> <память>"
+#define EYES_UART  UART_NUM_1
+#define EYES_TX    21
+#define EYES_RX    14
+#define EYES_DEAD_US (5 * 1000000LL)
+static void eyes_task(void *arg)
+{
+    uart_config_t c = {
+        .baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1, .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT,
+    };
+    uart_driver_install(EYES_UART, 512, 0, 0, NULL, 0);
+    uart_param_config(EYES_UART, &c);
+    int swapped = -1;
+    char line[48];
+    int n = 0;
+    for (;;) {
+        if (swapped != s_eyes_swap) {
+            swapped = s_eyes_swap;
+            uart_set_pin(EYES_UART, swapped ? EYES_RX : EYES_TX, swapped ? EYES_TX : EYES_RX,
+                         UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+            ESP_LOGI(TAG, "глаза: TX GPIO%d, RX GPIO%d", swapped ? EYES_RX : EYES_TX, swapped ? EYES_TX : EYES_RX);
+        }
+        if (s_eyes_reset) { s_eyes_reset = 0; uart_write_bytes(EYES_UART, "R\n", 2); }
+        char out[16];
+        int k = snprintf(out, sizeof(out), "S %c %d\n", s_eyes_stage, s_eyes_prog);
+        uart_write_bytes(EYES_UART, out, k);
+        uint8_t b[64];
+        int r = uart_read_bytes(EYES_UART, b, sizeof(b), pdMS_TO_TICKS(100));
+        for (int i = 0; i < r; i++) {
+            if (b[i] == '\n' || b[i] == '\r') {
+                line[n] = 0;
+                char mode[12];
+                float fps;
+                int heap;
+                if (n && sscanf(line, "E %11s %f %d", mode, &fps, &heap) == 3) {   // остальное (лог загрузки C3) — мимо
+                    snprintf(s_eyes_mode, sizeof(s_eyes_mode), "%s", mode);
+                    s_eyes_fps = fps;
+                    s_eyes_heap = heap;
+                    s_eyes_us = esp_timer_get_time();
+                }
+                n = 0;
+            } else if (n < (int)sizeof(line) - 1) {
+                line[n++] = b[i];
+            }
+        }
+    }
+}
+
+static bool eyes_alive(void) { return s_eyes_us && esp_timer_get_time() - s_eyes_us < EYES_DEAD_US; }
+
 static void gaze_task(void *arg)
 {
     uint8_t *rgb  = heap_caps_aligned_alloc(16, AN_W * AN_H * 2, MALLOC_CAP_SPIRAM);
     uint8_t *prev = heap_caps_malloc(2 * ZONE_PREV, MALLOC_CAP_SPIRAM);
-    if (!rgb || !prev) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
+    uint8_t *mot  = heap_caps_malloc(2 * MOT_W * MOT_H, MALLOC_CAP_SPIRAM);   // сетка движения: текущая + прошлая
+    if (!rgb || !prev || !mot) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
+    bool mot_ok = false;
     vision_init();
     measure_capture();
 
@@ -301,6 +409,8 @@ static void gaze_task(void *arg)
         }
         const uint8_t *yuv = fb->buf;
         int64_t t0 = esp_timer_get_time(), now = t0;
+        s_motion = motion_permille(yuv, mot, mot + MOT_W * MOT_H, &mot_ok);
+        if (s_motion >= s_motion_min) s_motion_us = now;
 
         // лицо: в ожидании — каждый кадр, в захвате — раз в s_face_check_ms (и подряд, пока не найдётся)
         int has = -1;                                   // -1 — не искали
@@ -313,7 +423,7 @@ static void gaze_task(void *arg)
             if (has) {                                  // координаты копии → координаты полного кадра
                 f.x *= 2; f.y *= 2; f.w *= 2; f.h *= 2; f.nose_x *= 2; f.nose_y *= 2;
                 for (int i = 0; i < 2; i++) { f.eye_x[i] *= 2; f.eye_y[i] *= 2; }
-                s_face = f; face_seen = now;
+                s_face = f; face_seen = now; s_face_us = now;
             }
             s_has_face = has;
         }
@@ -396,6 +506,16 @@ static void gaze_task(void *arg)
             break;
         }
 
+        // этап для глаз-декорации
+        if (s_finish_ms > 0 && s_gaze == G_LOCK && s_lock_total_ms >= s_finish_ms) s_finished = 1;
+        char st = s_finished                                                ? 'D'
+                : (s_gaze == G_LOCK && s_lock_total_ms >= s_spiral_ms)      ? 'L'
+                : (s_gaze == G_LOCK || (s_face_us && now - s_face_us < 1000000)) ? 'F'
+                : (s_motion_us && now - s_motion_us < s_motion_hold * 1000LL) ? 'M' : 'N';
+        s_eyes_stage = s_eyes_manual ? s_eyes_manual : st;
+        s_eyes_prog  = s_gaze != G_LOCK ? 0 : s_spiral_ms <= 0 ? 100
+                     : (s_lock_total_ms >= s_spiral_ms ? 100 : s_lock_total_ms * 100 / s_spiral_ms);
+
         if (++frames == 10) {
             int64_t t = esp_timer_get_time();
             s_an_fps = 10.0f * 1e6f / (float)(t - fps_t0);
@@ -404,10 +524,12 @@ static void gaze_task(void *arg)
         }
         if ((now - last_log) / 1000 >= 200) {          // строка в порт 5 раз в секунду
             last_log = now;
-            printf("RUNES %s %.1fs | face %c eyes %3d/%3d%% jerk %2d/%2d bl %d | %s | %.1f fps conv %d face %d eyes %d\n",
+            printf("RUNES %s %.1fs | face %c eyes %3d/%3d%% jerk %2d/%2d bl %d | %s | mot %d | EYES %c %s %.0f | %.1f fps conv %d face %d eyes %d\n",
                    GAZE_NAME[s_gaze], s_gaze == G_LOCK ? s_lock_total_ms / 1000.0 : 0.0,
                    has < 0 ? '.' : has ? 'Y' : 'n', (int)(s_eye_p[0] * 100), (int)(s_eye_p[1] * 100),
-                   s_jerk[0], s_jerk[1], s_blinks, why ? why : "ok", s_an_fps, s_t_conv, s_t_face, s_t_eyes);
+                   s_jerk[0], s_jerk[1], s_blinks, why ? why : "ok", s_motion,
+                   s_eyes_stage, eyes_alive() ? s_eyes_mode : "dead", s_eyes_fps,
+                   s_an_fps, s_t_conv, s_t_face, s_t_eyes);
         }
         vTaskDelay(1);
     }
@@ -428,20 +550,24 @@ static esp_err_t h_capture(httpd_req_t *req)
 
 static esp_err_t h_status(httpd_req_t *req)
 {
-    char buf[700];
+    char buf[1000];
     vision_face_t f = s_face;
     snprintf(buf, sizeof(buf),
         "{\"gaze\":\"%s\",\"reason\":\"%s\",\"why\":\"%s\",\"face\":%d,\"box\":[%d,%d,%d,%d],"
         "\"eyes\":[[%d,%d,%.2f],[%d,%d,%.2f]],\"zone\":[%d,%d],\"eyeD\":%d,\"jerk\":[%d,%d],\"blinks\":%d,"
         "\"lockMs\":%d,\"bestMs\":%d,\"fps\":%.1f,\"w\":%d,\"h\":%d,"
         "\"lim\":{\"zone\":%d,\"minEye\":%d,\"thr\":%d,\"jerk\":%d,\"check\":%d,\"shift\":%d},"
-        "\"tConv\":%d,\"tFace\":%d,\"tEyes\":%d,\"capFps\":%.1f,\"capBad\":%d,\"clk\":%d,\"pdma\":%d,\"bjerk\":%d}",
+        "\"tConv\":%d,\"tFace\":%d,\"tEyes\":%d,\"capFps\":%.1f,\"capBad\":%d,\"clk\":%d,\"pdma\":%d,\"bjerk\":%d,"
+        "\"flip\":%d,\"motion\":%d,\"motionMin\":%d,\"stage\":\"%c\",\"manual\":%d,\"finished\":%d,"
+        "\"eyesMode\":\"%s\",\"eyesFps\":%.1f,\"eyesHeap\":%d,\"eyesAlive\":%d}",
         GAZE_NAME[s_gaze], s_reason, s_why, s_has_face, f.x, f.y, f.w, f.h,
         s_eye_x[0], s_eye_y[0], s_eye_p[0], s_eye_x[1], s_eye_y[1], s_eye_p[1],
         s_eye_w, s_eye_h, s_eye_d, s_jerk[0], s_jerk[1], s_blinks,
         s_gaze == G_LOCK ? s_lock_total_ms : 0, s_best_ms, s_an_fps, CAM_W, CAM_H,
         s_zone, s_min_eye_d, s_eye_thr, s_jerk_max, s_face_check_ms, s_shift_max,
-        s_t_conv, s_t_face, s_t_eyes, s_cap_fps, s_cap_bad, s_clk_div, s_pdma, s_blink_jerk);
+        s_t_conv, s_t_face, s_t_eyes, s_cap_fps, s_cap_bad, s_clk_div, s_pdma, s_blink_jerk,
+        s_flip, s_motion, s_motion_min, s_eyes_stage, s_eyes_manual != 0, s_finished,
+        s_eyes_mode, s_eyes_fps, s_eyes_heap, eyes_alive());
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     return httpd_resp_sendstr(req, buf);
@@ -470,7 +596,9 @@ static esp_err_t h_index(httpd_req_t *req)
         "'<br>глаза: '+Math.round(d.eyes[0][2]*100)+'% / '+Math.round(d.eyes[1][2]*100)+'% (открыт от '+d.lim.thr+'%), моргания '+d.blinks+"
         "'<br>рывок: '+d.jerk[0]+' / '+d.jerk[1]+' (моргание от '+d.bjerk+' + глаз закрыт, срыв от '+d.lim.jerk+')'+"
         "'<br>анализ '+d.fps.toFixed(1)+' к/с: кадр '+d.tConv+' + лицо '+d.tFace+' + глаза '+d.tEyes+' мс'+"
-        "'<br>камера '+d.capFps.toFixed(1)+' к/с'+(d.capBad?', битых '+d.capBad:'')+', CLK '+(d.clk<0?'штатно':d.clk)+', PDMA '+d.pdma;"
+        "'<br>камера '+d.capFps.toFixed(1)+' к/с'+(d.capBad?', битых '+d.capBad:'')+', CLK '+(d.clk<0?'штатно':d.clk)+', PDMA '+d.pdma+(d.flip?', 180°':'')+"
+        "'<br>движение '+d.motion+'‰ (от '+d.motionMin+'), глазам: '+d.stage+(d.manual?' (вручную)':'')+(d.finished?' ФИНИШ':'')+"
+        "', глаза: '+(d.eyesAlive?d.eyesMode+' '+d.eyesFps.toFixed(0)+' к/с':'<b style=color:#f44>не отвечают</b>');"
         "o.textContent=(d.lockMs/1000).toFixed(1);r.textContent=(d.bestMs/1000).toFixed(1);"
         "}).catch(()=>{}).finally(()=>setTimeout(t,200))}t()</script>";
     httpd_resp_set_type(req, "text/html");
@@ -590,7 +718,8 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         xEventGroupSetBits(s_ev, MQTT_UP);
         esp_mqtt_client_subscribe(s_mqtt, TOPIC_BASE "cmd", 0);
         esp_mqtt_client_publish(s_mqtt, TOPIC_BASE "buttons",
-            "ResetBest:" TOPIC_BASE "cmd:BEST 0", 0, 0, 1);
+            "ResetBest:" TOPIC_BASE "cmd:BEST 0|Finish:" TOPIC_BASE "cmd:FINISH 1|FinishReset:" TOPIC_BASE "cmd:FINISH 0|"
+            "EyesAuto:" TOPIC_BASE "cmd:EYES AUTO", 0, 0, 1);
     } else if (id == MQTT_EVENT_DATA) {
         char cmd[32];
         int n = ev->data_len < (int)sizeof(cmd) - 1 ? ev->data_len : (int)sizeof(cmd) - 1;
@@ -602,11 +731,22 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             {"THR", &s_eye_thr, 1, 99}, {"BLINK", &s_blink_frames, 1, 10}, {"JERK", &s_jerk_max, 1, 255},
             {"CHECK", &s_face_check_ms, 0, 10000}, {"SHIFT", &s_shift_max, 5, 300}, {"BEST", &s_best_ms, 0, 0},
             {"BJERK", &s_blink_jerk, 1, 255}, {"CLK", &s_clk_req, 0, 8}, {"PDMA", &s_pdma_req, 0, 1},
+            {"FLIP", &s_flip_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
+            {"SPIRAL", &s_spiral_ms, 0, 600000}, {"FINISH", &s_finished, 0, 1}, {"FINMS", &s_finish_ms, 0, 3600000},
         };
         char *sp = strchr(cmd, ' ');
         if (sp) {
             *sp = 0;
-            int v = atoi(sp + 1);
+            const char *a = sp + 1;
+            if (!strcmp(cmd, "EYES")) {                     // EYES N|M|F|L|D — этап вручную, R — сброс финиша, AUTO
+                if (!strcmp(a, "AUTO"))                      s_eyes_manual = 0;
+                else if (a[0] == 'R')                        { s_finished = 0; s_eyes_manual = 0; s_eyes_reset = 1; }
+                else if (a[0] && strchr("NMFLD", a[0]))      s_eyes_manual = a[0];
+                ESP_LOGI(TAG, "cmd EYES %s", a);
+                return;
+            }
+            if (!strcmp(cmd, "FINISH") && atoi(a) == 0) s_eyes_reset = 1;   // сброс финиша — и глазам
+            int v = atoi(a);
             for (size_t i = 0; i < sizeof(P) / sizeof(P[0]); i++)
                 if (!strcmp(cmd, P[i].k) && v >= P[i].lo && v <= P[i].hi) { *P[i].v = v; ESP_LOGI(TAG, "cmd %s = %d", cmd, v); }
         }
@@ -659,6 +799,7 @@ void app_main(void)
     if (cam) xTaskCreatePinnedToCoreWithCaps(gaze_task, "gaze", 32 * 1024, NULL, 3, NULL, 1,
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
+    xTaskCreatePinnedToCoreWithCaps(eyes_task, "eyes", 4096, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     wifi_start();
     if (mdns_init() == ESP_OK) {
         mdns_hostname_set(HOSTNAME);
@@ -691,6 +832,10 @@ void app_main(void)
         pub("state", s_gaze == G_LOCK ? "ON" : "OFF", 0);
         pub("info", info, 0);
         pub("gaze", s_gaze == G_LOCK ? "1" : "0", 1);
+        char ey[40];
+        if (eyes_alive()) snprintf(ey, sizeof(ey), "%c %s %.0f", s_eyes_stage, s_eyes_mode, s_eyes_fps);
+        else              snprintf(ey, sizeof(ey), "%c dead", s_eyes_stage);
+        pub("eyes", ey, 0);
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             char r[8];
