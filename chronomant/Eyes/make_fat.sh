@@ -7,7 +7,7 @@
 # (без прослойки износа ESP-IDF), поэтому образ — обычный FAT с секторами 512 байт.
 set -e
 cd "$(dirname "$0")"
-SETS="hazel doom-spiral hypno_red demon snake_green"   # всё не влезает: 15 наборов = 4,3 МБ
+SETS="hazel doom-spiral demon"   # классический, спираль, демон (огонь)
 EYE=${EYE:-hazel}
 OFFSET=0x210000
 SIZE_KB=1920

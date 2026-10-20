@@ -1,5 +1,5 @@
 // ГЛАЗА ХРОНОМАНТА — два круглых GC9A01 240x240 на ESP32-C3.
-// Шаг 2: наборы глаз по кругу раз в 20 с (смена — за закрытыми веками). Без сети.
+// Шаг 2: демо — чёрный экран / обычный глаз / спираль по кругу раз в 20 с. Без сети.
 // Графика — библиотека Adafruit Monster Eyes (MIT) с нашей правкой под C3 (monster_eyes_no_usb.patch),
 // сборка и заливка — ./build.sh. OTA нет: это декорация, игра от неё не зависит.
 //
@@ -25,16 +25,22 @@
 #define TFT_W     240
 #define TFT_H     240
 #define SPI_HZ    40000000      // 80 МГц — быстрее, но не все экраны держат
-#define SWITCH_MS 20000         // смена набора
+#define SWITCH_MS 20000         // смена режима
 
 Eyes_ESPLCD display(EYES_ESPLCD_GC9A01A, TFT_W, TFT_H, TFT_SCK, TFT_MOSI,
                     TFT_CS_L, TFT_DC, TFT_RST, TFT_CS_R);
 Adafruit_Monster_Eyes eyes(&display);
 
-// наборы — папки на FAT-разделе (make_fat.sh), в каждой свой config.eye
-static const char *SETS[] = { "hazel", "doom-spiral", "hypno_red", "demon", "snake_green" };
-static const int NSETS = sizeof(SETS) / sizeof(SETS[0]);
-static int cur = 0;
+// Режимы демо (по кругу раз в SWITCH_MS):
+//   SLEEP  — веки закрыты = чёрный экран
+//   EYE    — обычный глаз (hazel): сам смотрит по сторонам и моргает
+//   SPIRAL — спираль (doom-spiral): взгляд в центре и замер, не моргает, радужка крутится
+// Наборы — папки на FAT-разделе (make_fat.sh), в каждой свой config.eye. demon тоже залит, но не в круге:
+// у него щелевой зрачок, смена геометрии пересчитывает таблицы ~21 с.
+enum Mode { SLEEP, EYE, SPIRAL, NMODES };
+static const char *MODE_NAME[] = { "sleep", "eye", "spiral" };
+static Mode mode = EYE;
+static const char *loaded = "hazel";
 
 // Плавно прикрыть/открыть веки: from→to за ms, с отрисовкой
 static void lids(float from, float to, uint32_t ms) {
@@ -48,17 +54,34 @@ static void lids(float from, float to, uint32_t ms) {
   }
 }
 
-static void nextSet() {
-  cur = (cur + 1) % NSETS;
+// Набор глаз, если нужен другой — веки при этом уже закрыты
+static void useSet(const char *set) {
+  if (!strcmp(set, loaded)) return;
   char path[40];
-  snprintf(path, sizeof(path), "%s/config.eye", SETS[cur]);
-  lids(0, 1, 250);                       // закрыли глаза — подмены не видно
+  snprintf(path, sizeof(path), "%s/config.eye", set);
   uint32_t t0 = millis();
   bool ok = eyes.loadEye(path);
-  Serial.printf("набор %s: %s за %lu мс, свободно %u байт\n", SETS[cur], ok ? "ок" : eyes.errorString(),
+  Serial.printf("набор %s: %s за %lu мс, свободно %u байт\n", set, ok ? "ок" : eyes.errorString(),
                 (unsigned long)(millis() - t0), (unsigned)ESP.getFreeHeap());
-  lids(1, 0, 250);
-  eyes.releaseBlink();                   // дальше моргает сам
+  if (ok) loaded = set;
+}
+
+static void setMode(Mode m) {
+  if (mode != SLEEP) lids(0, 1, 300);    // закрыть глаза (если открыты)
+  mode = m;
+  Serial.printf("режим %s\n", MODE_NAME[m]);
+  if (m == SLEEP) { eyes.setBlink(1); return; }   // так и держим закрытыми
+  useSet(m == SPIRAL ? "doom-spiral" : "hazel");
+  if (m == SPIRAL) {
+    eyes.setAutoGaze(false);             // уставился в центр
+    eyes.setGaze(0, 0);
+    eyes.setAutoBlink(false);
+  } else {
+    eyes.setAutoGaze(true);
+    eyes.setAutoBlink(true);
+  }
+  lids(1, 0, 300);
+  eyes.releaseBlink();
 }
 
 void setup() {
@@ -86,7 +109,7 @@ void loop() {
   eyes.animate();
   static uint32_t lastSwitch = millis();
   if (millis() - lastSwitch >= SWITCH_MS) {
-    nextSet();
+    setMode((Mode)((mode + 1) % NMODES));
     lastSwitch = millis();
   }
   static uint32_t last = 0;
