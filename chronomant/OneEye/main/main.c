@@ -11,16 +11,17 @@
 //
 // Логика — см. «Взгляд» ниже. Лицо и точки глаз — ESP-DL human_face_detect, открыт ли глаз — OCEC.
 //
-// MQTT: quest/chronomage/runes/{state,info,rssi,gaze}; cmd "ИМЯ число":
+// MQTT: quest/noblink/room1/{state,info,rssi,gaze}; cmd "ИМЯ число":
 //   LOCK мс, ZONE %, MINEYE px, THR % (глаз открыт), BLINK кадры, JERK 0..255, CHECK мс (лицо в захвате, 0 — каждый кадр),
 //   SHIFT % межглазья, BJERK 0..255 (рывок для моргания), BEST 0, CLK 0..7 / 8 штатно, PDMA 0/1,
 //   FLIP 0/1 (камера на 180°), MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
 //   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
 //
-// Глаза (ESP32-C3, chronomant/Eyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO20, S3 GPIO14 (RX) ← C3 GPIO21, GND.
+// Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO20, S3 GPIO14 (RX) ← C3 GPIO21, GND.
 //   Руны → глаза 10 раз в секунду "S N|M|F|L|D <0..100>": ничего / движение / лицо / захват ≥ SPIRAL мс / финиш,
 //   число — прогресс захвата до спирали (зрачок сужается); "R" — сброс финиша.
 //   глаза → Руны раз в секунду "E <режим> <к/с> <память>" — живы. Тишина 5 с — "dead" в хаб.
+//   В хабе глаза — отдельное устройство quest/eyes/room1/{state,info}; cmd: N|M|F|L|D (этап вручную), AUTO, R (сброс финиша).
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -51,11 +52,12 @@ static const char *TAG = "runes";
 
 #define WIFI_SSID     "weasgley"
 #define WIFI_PASS     "weasgley123"
-#define HOSTNAME      "chrono-runes"
+#define HOSTNAME      "noblink-room1"     // «Не моргай», комната 1 (Хрономант: room0 / room1)
 #define HUB_HOST      "quest-hub"          // mDNS, без .local
 #define HUB_FALLBACK  "192.168.0.136"
 #define OTA_PASSWORD  "chrono"
-#define TOPIC_BASE    "quest/chronomage/runes/"
+#define TOPIC_BASE    "quest/noblink/room1/"
+#define EYES_BASE     "quest/eyes/room1/"  // два глаза (C3) — своей сети нет, публикуем за них отсюда
 
 // ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
 // Прошивка, пришедшая по OTA, считается рабочей только после Wi-Fi И MQTT к хабу.
@@ -717,14 +719,25 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "MQTT подключён");
         xEventGroupSetBits(s_ev, MQTT_UP);
         esp_mqtt_client_subscribe(s_mqtt, TOPIC_BASE "cmd", 0);
+        esp_mqtt_client_subscribe(s_mqtt, EYES_BASE "cmd", 0);
         esp_mqtt_client_publish(s_mqtt, TOPIC_BASE "buttons",
-            "ResetBest:" TOPIC_BASE "cmd:BEST 0|Finish:" TOPIC_BASE "cmd:FINISH 1|FinishReset:" TOPIC_BASE "cmd:FINISH 0|"
-            "EyesAuto:" TOPIC_BASE "cmd:EYES AUTO", 0, 0, 1);
+            "ResetBest:" TOPIC_BASE "cmd:BEST 0|Finish:" TOPIC_BASE "cmd:FINISH 1|FinishReset:" TOPIC_BASE "cmd:FINISH 0", 0, 0, 1);
+        esp_mqtt_client_publish(s_mqtt, EYES_BASE "buttons",
+            "Sleep:" EYES_BASE "cmd:N|Search:" EYES_BASE "cmd:M|Stare:" EYES_BASE "cmd:F|Spiral:" EYES_BASE "cmd:L|"
+            "Demon:" EYES_BASE "cmd:D|Auto:" EYES_BASE "cmd:AUTO", 0, 0, 1);
     } else if (id == MQTT_EVENT_DATA) {
         char cmd[32];
         int n = ev->data_len < (int)sizeof(cmd) - 1 ? ev->data_len : (int)sizeof(cmd) - 1;
         memcpy(cmd, ev->data, n);
         cmd[n] = 0;
+        if (ev->topic_len == (int)strlen(EYES_BASE "cmd") && !memcmp(ev->topic, EYES_BASE "cmd", ev->topic_len)) {
+            // глаза: N|M|F|L|D — этап вручную, AUTO — автоматика, R — сброс финиша
+            if (!strcmp(cmd, "AUTO"))                         s_eyes_manual = 0;
+            else if (cmd[0] == 'R')                           { s_finished = 0; s_eyes_manual = 0; s_eyes_reset = 1; }
+            else if (cmd[0] && !cmd[1] && strchr("NMFLD", cmd[0])) s_eyes_manual = cmd[0];
+            ESP_LOGI(TAG, "глаза cmd %s", cmd);
+            return;
+        }
         // "ИМЯ число": см. шапку файла
         static const struct { const char *k; volatile int *v; int lo, hi; } P[] = {
             {"LOCK", &s_lock_ms, 0, 5000}, {"ZONE", &s_zone, 5, 50}, {"MINEYE", &s_min_eye_d, 4, 300},
@@ -832,10 +845,15 @@ void app_main(void)
         pub("state", s_gaze == G_LOCK ? "ON" : "OFF", 0);
         pub("info", info, 0);
         pub("gaze", s_gaze == G_LOCK ? "1" : "0", 1);
-        char ey[40];
-        if (eyes_alive()) snprintf(ey, sizeof(ey), "%c %s %.0f", s_eyes_stage, s_eyes_mode, s_eyes_fps);
-        else              snprintf(ey, sizeof(ey), "%c dead", s_eyes_stage);
-        pub("eyes", ey, 0);
+        if (xEventGroupGetBits(s_ev) & MQTT_UP) {          // глаза — отдельным устройством в хабе
+            char ey[128];
+            bool alive = eyes_alive();
+            esp_mqtt_client_publish(s_mqtt, EYES_BASE "state", alive ? s_eyes_mode : "dead", 0, 0, 0);
+            if (alive) snprintf(ey, sizeof(ey), "%s | этап %c%s | %.0f fps | ram %dk", s_eyes_mode, s_eyes_stage,
+                                s_eyes_manual ? " (вручную)" : "", s_eyes_fps, s_eyes_heap / 1024);
+            else       snprintf(ey, sizeof(ey), "dead | этап %c | нет ответа по проводу", s_eyes_stage);
+            esp_mqtt_client_publish(s_mqtt, EYES_BASE "info", ey, 0, 0, 0);
+        }
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             char r[8];
