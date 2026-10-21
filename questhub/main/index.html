@@ -78,7 +78,10 @@ body{font-family:sans-serif;background:#111;color:#eee;min-height:100vh}
 <body>
 <div class="header">
   <h2>Quest Hub</h2>
-  <button class="btn-settings" onclick="openSettings()">Settings</button>
+  <div>
+    <button class="btn-settings" onclick="forgetOffline()" title="Убрать из списка все устройства не в сети">Reset</button>
+    <button class="btn-settings" onclick="openSettings()">Settings</button>
+  </div>
 </div>
 <div class="tab-bar" id="tabBar"></div>
 <div id="cycleBar" style="padding:6px 16px;font-size:12px;color:#666;background:#161616;border-bottom:1px solid #2a2a2a"></div>
@@ -356,6 +359,15 @@ function refresh() {
 function sendButton(key, idx) {
   var xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/button?key=' + encodeURIComponent(key) + '&index=' + idx, true);
+  xhr.send();
+}
+
+function forgetOffline() {
+  var n = state && state.devices ? state.devices.filter(function(d){ return !d.online; }).length : 0;
+  if (!confirm('Убрать из списка устройства не в сети (' + n + ')?')) return;
+  var xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/forget', true);
+  xhr.onreadystatechange = function() { if (xhr.readyState === 4) refresh(); };
   xhr.send();
 }
 

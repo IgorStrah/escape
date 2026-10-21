@@ -3,6 +3,7 @@
 //   GET  /api/state    — JSON: вкладки, устройства, цикл (+ поля памяти для контроля нагрузки)
 //   POST /api/button?key=..&index=..
 //   POST /api/settings — {"tabs":[{label,powerKey}],"deviceTabs":{key:idx}}
+//   POST /api/forget   — убрать из таблицы все устройства не в сети ("мёртвые души")
 //   POST /ota?pw=...   — прошивка по воздуху (тело = .bin)
 #include <string.h>
 #include <stdlib.h>
@@ -163,6 +164,26 @@ static esp_err_t h_button(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
 }
 
+static esp_err_t h_forget(httpd_req_t *req)
+{
+    int n = 0;
+    hub_lock();
+    for (int i = 0; i < HUB_MAX_DEVICES; i++) {
+        hub_device_t *d = &g_devices[i];
+        if (!d->used || device_online(d)) continue;
+        ESP_LOGI(TAG, "забыт %s", d->key);
+        memset(d, 0, sizeof(*d));
+        d->rssi_max  = -127;
+        d->tab_index = -1;
+        n++;
+    }
+    hub_unlock();
+    char r[48];
+    snprintf(r, sizeof(r), "{\"status\":\"ok\",\"removed\":%d}", n);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, r);
+}
+
 static esp_err_t h_settings(httpd_req_t *req)
 {
     int len = req->content_len;
@@ -253,6 +274,7 @@ esp_err_t web_start(void)
         { .uri = "/api/state",    .method = HTTP_GET,  .handler = h_state },
         { .uri = "/api/button",   .method = HTTP_POST, .handler = h_button },
         { .uri = "/api/settings", .method = HTTP_POST, .handler = h_settings },
+        { .uri = "/api/forget",   .method = HTTP_POST, .handler = h_forget },
         { .uri = "/ota",          .method = HTTP_POST, .handler = h_ota },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(srv, &uris[i]);
