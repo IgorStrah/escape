@@ -71,6 +71,7 @@ static bool g_ota_pending = false;
 #include <NimBLEDevice.h>
 #include <ArduinoOTA.h>
 #include <ESP32Servo.h>
+#include <Preferences.h>
 
 // ============ WiFi / MQTT ============
 static const char*    WIFI_SSID      = "weasgley";
@@ -114,7 +115,14 @@ static const uint8_t INPUT_MIN = 55;   // меньше — серво вырыв
 static const uint8_t INPUT_MAX = 200;  // больше — серво вырывает
 
 // ============ Анти-чит ============
-static const int8_t RSSI_THRESHOLD = -75;
+// Анти-чит: пульт ближе порога (сигнал сильнее) — платформа стоит ровно.
+// Порог меняется командой "ACTHR -71" и хранится в NVS. Новая плата с антеной — сигнал сильнее, отсюда -71.
+static int8_t        acThreshold = -71;
+static const int8_t  AC_HYST     = 5;      // отпускаем, только когда сигнал слабее порога на 5 дБм — без дёрганья на границе
+static const float   AC_TAU_MS   = 500;    // сглаживание сигнала ~0.5 с
+volatile float       acRssi      = -100;   // сглаженный сигнал пульта
+volatile bool        acPark      = false;  // анти-чит сейчас держит платформу ровно
+static uint32_t      acLastMs    = 0;
 
 // ============ Инверсия осей ============
 static const bool INVERT_ROLL  = false;
@@ -443,6 +451,8 @@ class ServerCallbacks : public NimBLEServerCallbacks {
     bleConnHandle      = 0xFFFF;
     platRssiReset      = true;
     lastRssi = -100;
+    acRssi   = -100;
+    acPark   = false;
     Serial.printf("\n❌ Controller disconnected (reason: %d)\n", reason);
     centerServos();
     mqtt.publish(TOPIC_INFO, "Controller disconnected");
@@ -470,14 +480,28 @@ class CharacteristicCallbacks : public NimBLECharacteristicCallbacks {
     uint8_t x = (uint8_t)constrain(atoi(xStr), 0, 255);
     uint8_t y = (uint8_t)constrain(atoi(yStr), 0, 255);
 
-    if (rStr) lastRssi = (int8_t)atoi(rStr);
+    if (rStr) {
+      lastRssi = (int8_t)atoi(rStr);
+      // сглаживание по времени (экспонента ~0.5 с) — один пакет с выбросом не решает
+      uint32_t nowMs = millis();
+      if (acRssi <= -99.5f) acRssi = lastRssi;
+      else {
+        float k = (nowMs - acLastMs) / AC_TAU_MS;
+        if (k > 1) k = 1;
+        acRssi += (lastRssi - acRssi) * k;
+      }
+      acLastMs = nowMs;
+      // гистерезис: паркуем сильнее порога, отпускаем слабее порога на AC_HYST
+      if (!acPark && acRssi > acThreshold)                 acPark = true;
+      else if (acPark && acRssi < acThreshold - AC_HYST)   acPark = false;
+    }
 
-    if (rssiAntiCheatEnabled && lastRssi > RSSI_THRESHOLD) {
+    if (rssiAntiCheatEnabled && acPark) {
       x = 128;
       y = 128;
       static uint16_t cheatCount = 0;
       if (++cheatCount % 100 == 0) {
-        Serial.printf("⚠️  [AC] RSSI %d > %d → PARK\n", lastRssi, RSSI_THRESHOLD);
+        Serial.printf("⚠️  [AC] RSSI %.0f > %d → PARK\n", acRssi, acThreshold);
       }
     }
 
@@ -494,7 +518,7 @@ class CharacteristicCallbacks : public NimBLECharacteristicCallbacks {
                       lastRssi > -80 ? "▰▰▱▱▱" : "▰▱▱▱▱";
       Serial.printf("[BLE] X:%3d Y:%3d | RSSI:%d %s | AC:%s\n",
                     x, y, lastRssi, q,
-                    rssiAntiCheatEnabled ? (lastRssi > RSSI_THRESHOLD ? "🚫PARK" : "✅OK") : "OFF");
+                    rssiAntiCheatEnabled ? (acPark ? "🚫PARK" : "✅OK") : "OFF");
     }
   }
 };
@@ -512,6 +536,14 @@ void onMqttCommand(const char* topic, const char* payload) {
       finPinArmed = false; finPinHighSince = 0;     // финиш — только после "пусто"
       motionMask  = 0;                              // и после движений пульта
       Serial.println("✅ Maze ACTIVATED");
+
+    } else if (strncasecmp(payload, "ACTHR", 5) == 0) {
+      // "ACTHR -71" — точно; "ACTHR+" / "ACTHR-" — кнопки хаба, шаг 2 дБм (+ = срабатывает ближе к лабиринту)
+      int v = payload[5] == '+' ? acThreshold + 2 : payload[5] == '-' ? acThreshold - 2 : atoi(payload + 5);
+      acThreshold = (int8_t)constrain(v, -100, -20);
+      acPark = false;
+      Preferences pr; pr.begin("maze", false); pr.putChar("acthr", acThreshold); pr.end();
+      Serial.printf("[AC] порог %d дБм (сохранён)\n", acThreshold);
 
     } else if (strncasecmp(payload, "FINMS ", 6) == 0) {
       finPinDebounceMs = constrain(atoi(payload + 6), 10, 2000);
@@ -548,10 +580,10 @@ void onMqttCommand(const char* topic, const char* payload) {
       rssiAntiCheatEnabled = !rssiAntiCheatEnabled;
       if (rssiAntiCheatEnabled) {
         char info[64];
-        snprintf(info, sizeof(info), "RSSI check ON (< %d dBm)", RSSI_THRESHOLD);
+        snprintf(info, sizeof(info), "RSSI check ON (< %d dBm)", acThreshold);
         mqtt.publish(TOPIC_INFO, info);
         mqtt.publish(g_topic_mode, "RSSI_SW");
-        Serial.printf("🛡️  RSSI ON, threshold: %d\n", RSSI_THRESHOLD);
+        Serial.printf("🛡️  RSSI ON, threshold: %d\n", acThreshold);
       } else {
         mqtt.publish(TOPIC_INFO, "RSSI check OFF");
         mqtt.publish(g_topic_mode, "OFF");
@@ -579,6 +611,7 @@ void onMqttCommand(const char* topic, const char* payload) {
 
 // ============ Setup ============
 void setup() {
+  { Preferences pr; pr.begin("maze", true); acThreshold = pr.getChar("acthr", acThreshold); pr.end(); }
   {
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t st;
@@ -662,8 +695,8 @@ void setup() {
 
   char buttons_config[256];
   snprintf(buttons_config, sizeof(buttons_config),
-           "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW",
-           topic_cmd, topic_cmd, topic_cmd, topic_cmd, topic_mode);
+           "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW|AC+:%s:ACTHR+|AC-:%s:ACTHR-",
+           topic_cmd, topic_cmd, topic_cmd, topic_cmd, topic_mode, topic_cmd, topic_cmd);
   buttonsPublished = mqtt.publish(topic_buttons, buttons_config, 0, true);   // 0 = QoS, true = retain
   Serial.printf("[MQTT] Buttons: %s\n", buttonsPublished ? "✅" : "❌");
 
@@ -788,7 +821,7 @@ void loop() {
     snprintf(tb, sizeof(tb), "quest/maze/room0/buttons");
     snprintf(tc, sizeof(tc), "quest/maze/room0/cmd");
     snprintf(tm, sizeof(tm), "quest/maze/room0/mode");
-    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tc, tm);
+    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW|AC+:%s:ACTHR+|AC-:%s:ACTHR-", tc, tc, tc, tc, tm, tc, tc);
     buttonsPublished = mqtt.publish(tb, bc, 0, true);
     Serial.printf("[MQTT] Buttons retry: %s\n", buttonsPublished ? "✅" : "❌");
   }
@@ -802,7 +835,7 @@ void loop() {
     snprintf(tb, sizeof(tb), "quest/maze/room0/buttons");
     snprintf(tc, sizeof(tc), "quest/maze/room0/cmd");
     snprintf(tm, sizeof(tm), "quest/maze/room0/mode");
-    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW", tc, tc, tc, tc, tm);
+    snprintf(bc, sizeof(bc), "ON:%s:ON|OFF:%s:OFF|FINISH:%s:FINISH|RESET:%s:RESET|RSSI_SW:%s:RSSI_SW|AC+:%s:ACTHR+|AC-:%s:ACTHR-", tc, tc, tc, tc, tm, tc, tc);
     mqtt.publish(tb, bc, 0, true);
     Serial.println("[MQTT] Buttons re-published (periodic)");
   }
@@ -820,14 +853,15 @@ void loop() {
     mqtt.publish("quest/maze/room0/rssi", String(WiFi.RSSI()).c_str());
 
     // коротко и латиницей: хаб хранит 63 байта, русский текст обрезался посреди буквы.
-    // rssi — замер платформы (медиана 0.5 с); AC:park — анти-чит сейчас держит платформу ровно (пульт слишком близко);
+    // rssi — замер платформы (медиана 0.5 с); AC:park/on -63/-71 — анти-чит: сглаженный сигнал пульта / порог;
     // roll/pitch — углы, которые сейчас уходят на сервы
     char info[96];
-    snprintf(info, sizeof(info), "%s BLE:%s rssi%d AC:%s | roll %d pitch %d",
+    snprintf(info, sizeof(info), "%s BLE:%s rssi%d AC:%s %d/%d | roll %d pitch %d",
              mazeActive ? "ACT" : "OFF",
              bleClientConnected ? "on" : "off",
              platRssiFilt,
-             !rssiAntiCheatEnabled ? "off" : (lastRssi > RSSI_THRESHOLD ? "park" : "on"),
+             !rssiAntiCheatEnabled ? "off" : (acPark ? "park" : "on"),
+             (int)acRssi, acThreshold,
              (int)reportRollA, (int)reportPitchA);
     mqtt.publish(TOPIC_INFO, info);
     Serial.printf("[RSSI] пульт:%d плат:%d фильтр:%d\n", lastRssi, platRssi, platRssiFilt);
