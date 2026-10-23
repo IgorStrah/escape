@@ -1,318 +1,88 @@
 /*
- * «5 рун» — станция часов (ESP32-C3 SuperMini). ШАГ 1: одна стрелка + фотодатчик «нуля».
- * Серва 360° держит не угол, а скорость: где стрелка — считаем по таблице «импульс → скорость»
- * и обнуляем на каждом проходе через фотодатчик. Здесь эту таблицу снимаем и проверяем.
+ * «5 рун» — станция часов (ESP32-C3 SuperMini). Тест: серва отдельно, датчики отдельно.
+ * Серва крутит демо (плавный разгон в одну сторону, держит, торможение, пауза, то же в другую)
+ * и НИКАК не зависит от датчиков. Фотодатчики 5 стрелок только читаются: каждое срабатывание —
+ * строка в порт, пока любой датчик видит объект — горит синий светодиод платы (GPIO8).
+ * (Калибровка скорости по датчику, crawl/tick, слежение за углом — в истории git, коммит 17cebf0.)
  *
  * Подключение:
  *   I2C SDA GPIO4, SCL GPIO5 → PCA9685 (0x40), серва стрелки 1 — канал 0
- *   фотодатчик стрелки 1 → GPIO0 (цифровой: есть объект / нет)
- *   GPIO20/21 не трогаем — рядом антенна, Wi-Fi глохнет. GPIO2/9 — загрузочные.
+ *   фотодатчики стрелок 1-5 → GPIO0, 1, 3, 6, 7 (0 — объект, 1 — пусто)
+ *   GPIO8 — синий светодиод платы (потом там будет адресная лента)
  *
  * Команды в мониторе порта (115200):
- *   scan        — найти устройства на I2C
- *   p 1500      — импульс сервы, мкс (1500 ≈ стоп; меньше/больше — в разные стороны)
- *   s 30        — скорость, °/с (+ одна сторона, − другая) — по таблице калибровки
- *   stop        — остановить
- *   cal         — калибровка: обороты на разных импульсах в обе стороны, по датчику
- *   tab         — показать таблицу
- *   crawl 8     — ползти «8 секунд на сектор» (36°/8 с = 4,5 °/с) — плавно по таблице
- *   tick 8      — то же толчками: раз в секунду короткий толчок на 36°/8 = 4,5°
- *   lvl 0|1     — какой уровень датчика значит «стрелка над датчиком» (по умолчанию 0)
- *   log 0|1     — печатать каждый проход через датчик
- *   mux         — проверить мультиплексор TCA9548A (0x70) и что висит за каждым из 8 каналов
- *   sens 0|1    — печатать каждое изменение фотодатчиков всех 5 стрелок (по умолчанию 1)
- *   demo        — демо (включается само при старте, если PCA9685 нашлась): плавный разгон в одну сторону,
- *                 держим, плавное торможение, пауза, то же в другую. Любая другая команда его останавливает.
+ *   demo     — демо сервы (включается само при старте)
+ *   stop     — остановить серву
+ *   p 1500   — импульс сервы, мкс
+ *   lvl 0|1  — какой уровень значит «объект» (по умолчанию 0)
  */
 #include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
 
-#define I2C_SDA      4
-#define I2C_SCL      5
-#define PCA_ADDR     0x40
-#define SERVO_CH     0
-#define SENSOR_PIN   0
-#define SECTORS      10            // 10 символов по кругу, сектор 36°
-#define PASS_MIN_US  30000         // проходы чаще — дребезг
+#define I2C_SDA   4
+#define I2C_SCL   5
+#define PCA_ADDR  0x40
+#define SERVO_CH  0
+#define LED_PIN   8               // синий светодиод SuperMini, горит при LOW
 
 Adafruit_PWMServoDriver pca(PCA_ADDR);
-
-// ---------- датчик ----------
-static volatile int      g_active = 0;          // уровень «стрелка над датчиком»
-static volatile uint32_t g_on_us = 0;           // начало текущего прохода
-static volatile uint32_t g_pass_us = 0;         // середина последнего прохода (это и есть «0»)
-static volatile uint32_t g_pass_width = 0;      // сколько стрелка была над датчиком, мкс
-static volatile uint32_t g_passes = 0;
-static uint32_t          g_pass_seen = 0;       // сколько проходов уже обработали в loop
-
-static void IRAM_ATTR onSensor() {
-  uint32_t now = micros();
-  bool over = digitalRead(SENSOR_PIN) == g_active;
-  if (over) {
-    if (now - g_pass_us > PASS_MIN_US) g_on_us = now;
-  } else if (g_on_us) {
-    g_pass_width = now - g_on_us;
-    g_pass_us = g_on_us + g_pass_width / 2;      // середина флажка
-    g_on_us = 0;
-    g_passes++;
-  }
-}
+static bool g_pca_found = false;
 
 // ---------- серва ----------
 static int g_us = 1500;
 static void servoUs(int us) {
   g_us = constrain(us, 500, 2500);
-  pca.writeMicroseconds(SERVO_CH, g_us);
+  if (g_pca_found) pca.writeMicroseconds(SERVO_CH, g_us);
 }
 
-// таблица калибровки: смещение импульса от 1500 → скорость, °/с (со знаком)
-static const int OFFS[] = {10, 15, 20, 25, 30, 40, 50, 70, 100, 150, 200, 300, 400};
-static const int NOFF = sizeof(OFFS) / sizeof(OFFS[0]);
-static float g_speed[2][NOFF];                   // [0] — импульс 1500-off, [1] — 1500+off; 0 — не крутится
-static bool  g_calibrated = false;
-
-// Скорость при импульсе us — по таблице, линейно между точками
-static float speedAt(int us) {
-  if (!g_calibrated) return 0;
-  int off = us - 1500, side = off > 0, a = abs(off);
-  if (a < OFFS[0]) return 0;
-  for (int i = 1; i < NOFF; i++)
-    if (a <= OFFS[i]) {
-      float k = (a - OFFS[i - 1]) / (float)(OFFS[i] - OFFS[i - 1]);
-      return g_speed[side][i - 1] + (g_speed[side][i] - g_speed[side][i - 1]) * k;
-    }
-  return g_speed[side][NOFF - 1];
-}
-
-// Импульс для нужной скорости (°/с, со знаком) — обратная таблица
-static int usFor(float v) {
-  if (!g_calibrated || v == 0) return 1500;
-  int side = -1;
-  for (int s = 0; s < 2; s++)                    // какая сторона даёт этот знак скорости
-    for (int i = 0; i < NOFF; i++)
-      if (g_speed[s][i] != 0 && (g_speed[s][i] > 0) == (v > 0)) side = s;
-  if (side < 0) return 1500;
-  float a = fabsf(v);
-  float prevV = 0; int prevOff = OFFS[0];
-  for (int i = 0; i < NOFF; i++) {
-    float sv = fabsf(g_speed[side][i]);
-    if (sv == 0) continue;                       // тут ещё стоит
-    if (a <= sv) {
-      float k = prevV == 0 ? 1 : (a - prevV) / (sv - prevV);
-      int off = prevV == 0 ? OFFS[i] : prevOff + (int)((OFFS[i] - prevOff) * k);
-      return side ? 1500 + off : 1500 - off;
-    }
-    prevV = sv; prevOff = OFFS[i];
-  }
-  return side ? 1500 + OFFS[NOFF - 1] : 1500 - OFFS[NOFF - 1];
-}
-
-// Ждать следующий проход через датчик; 0 — не дождались
-static uint32_t waitPass(uint32_t timeout_ms) {
-  uint32_t n0 = g_passes, t0 = millis();
-  while (g_passes == n0) {
-    if (millis() - t0 > timeout_ms) return 0;
-    delay(1);
-  }
-  return g_pass_us;
-}
-
-static void printTable() {
-  Serial.println(F("смещение  импульс −     °/с   |  импульс +     °/с"));
-  for (int i = 0; i < NOFF; i++)
-    Serial.printf("  %3d      %4d   %8.2f   |   %4d   %8.2f\n", OFFS[i], 1500 - OFFS[i], g_speed[0][i],
-                  1500 + OFFS[i], g_speed[1][i]);
-}
-
-static void calibrate() {
-  Serial.println(F("[cal] калибровка: на каждом импульсе — время одного оборота между проходами датчика"));
-  for (int side = 0; side < 2; side++)
-    for (int i = 0; i < NOFF; i++) {
-      int us = side ? 1500 + OFFS[i] : 1500 - OFFS[i];
-      servoUs(us);
-      delay(400);                                // разгон
-      uint32_t a = waitPass(30000), b = a ? waitPass(30000) : 0;
-      float v = 0;
-      if (a && b) {
-        float per = (b - a) / 1e6f;
-        v = 360.0f / per;
-      }
-      // знак: одна сторона импульса — «+», другая — «−» (куда именно — увидим глазами)
-      g_speed[side][i] = side ? v : -v;
-      Serial.printf("[cal] %4d мкс: %s\n", us, v ? (String(360.0f / v, 2) + " с/оборот, " + String(v, 2) + " °/с").c_str()
-                                                 : "за 30 с нет двух проходов — стоит или очень медленно");
-    }
-  servoUs(1500);
-  g_calibrated = true;
-  printTable();
-}
-
-// ---------- режимы ----------
-enum Mode { M_RAW, M_SPEED, M_TICK, M_DEMO };
-static Mode  g_mode = M_RAW;
-static float g_target = 0;        // °/с для M_SPEED / M_TICK
-static int   g_log = 1;
-
-// Оценка положения стрелки: интегрируем скорость по таблице, на проходе датчика — сверка с 0
-static float g_angle = 0;
-static uint32_t g_last_us = 0;
-
-static void track() {
-  uint32_t now = micros();
-  float dt = (now - g_last_us) / 1e6f;
-  g_last_us = now;
-  g_angle += speedAt(g_us) * dt;
-  if (g_passes != g_pass_seen) {
-    g_pass_seen = g_passes;
-    float err = fmodf(g_angle, 360.0f);
-    if (err > 180) err -= 360;
-    if (err < -180) err += 360;
-    if (g_log) Serial.printf("[pass] #%lu ширина флажка %.1f мс, ошибка оценки %+.1f°\n",
-                             (unsigned long)g_passes, g_pass_width / 1000.0f, err);
-    g_angle = 0;
-  }
-  g_angle = fmodf(g_angle + 360.0f, 360.0f);
-}
-
-static void tickMode() {
-  // раз в секунду — толчок на g_target градусов умеренной скоростью, потом стоп
-  static uint32_t next = 0;
-  static uint32_t stopAt = 0;
-  uint32_t now = millis();
-  if (stopAt && now >= stopAt) { servoUs(1500); stopAt = 0; }
-  if (now >= next) {
-    next = now + 1000;
-    float v = g_target > 0 ? 45 : -45;          // толчок на 45 °/с
-    int us = usFor(v);
-    float vr = speedAt(us);
-    if (vr == 0) return;
-    servoUs(us);
-    stopAt = now + (uint32_t)(fabsf(g_target / vr) * 1000);
-  }
-}
-
-// Демо: 0 → +MAX за RAMP, держим HOLD, MAX → 0 за RAMP, пауза; то же в другую сторону
 #define DEMO_MAX   300            // смещение импульса от 1500, мкс
 #define DEMO_RAMP  3000           // мс
 #define DEMO_HOLD  3000
 #define DEMO_PAUSE 1000
+static bool     g_demo = false;
 static uint32_t g_demo_t0 = 0;
-static void demoMode() {
+static void demoTick() {
   const uint32_t half = 2 * DEMO_RAMP + DEMO_HOLD + DEMO_PAUSE;
   uint32_t t = (millis() - g_demo_t0) % (2 * half);
   int dir = t < half ? 1 : -1;
   t %= half;
   float k;
-  if      (t < DEMO_RAMP)                  k = t / (float)DEMO_RAMP;                       // разгон
-  else if (t < DEMO_RAMP + DEMO_HOLD)      k = 1;                                          // держим
-  else if (t < 2 * DEMO_RAMP + DEMO_HOLD)  k = 1 - (t - DEMO_RAMP - DEMO_HOLD) / (float)DEMO_RAMP;  // торможение
-  else                                     k = 0;                                          // пауза
-  k = k * k * (3 - 2 * k);                 // плавно на краях
+  if      (t < DEMO_RAMP)                  k = t / (float)DEMO_RAMP;
+  else if (t < DEMO_RAMP + DEMO_HOLD)      k = 1;
+  else if (t < 2 * DEMO_RAMP + DEMO_HOLD)  k = 1 - (t - DEMO_RAMP - DEMO_HOLD) / (float)DEMO_RAMP;
+  else                                     k = 0;
+  k = k * k * (3 - 2 * k);
   servoUs(1500 + dir * (int)(DEMO_MAX * k));
 }
 
-static bool g_pca_found = false;
-
-// ---------- мультиплексор I2C TCA9548A: 5 PN532 с одинаковым адресом — каждый на своём канале ----------
-#define MUX_ADDR 0x70
-static bool muxSelect(int ch) {                 // ch < 0 — все каналы выключены
-  Wire.beginTransmission(MUX_ADDR);
-  Wire.write(ch < 0 ? 0 : (1 << ch));
-  return Wire.endTransmission() == 0;
-}
-static int muxRead() {
-  if (Wire.requestFrom(MUX_ADDR, 1) != 1) return -1;
-  return Wire.read();
-}
-static void muxTest() {
-  // TCA9548A хранит маску каналов: записали — должны прочитать то же. PCA9685 по общему адресу так не ответит.
-  bool ok = true;
-  for (int m : {0x05, 0xA0, 0x00}) {
-    Wire.beginTransmission(MUX_ADDR); Wire.write(m);
-    int w = Wire.endTransmission();
-    int r = muxRead();
-    Serial.printf("[mux] записал 0x%02X → прочитал %s0x%02X\n", m, r < 0 ? "ошибка " : "", r < 0 ? 0 : r);
-    if (w != 0 || r != m) ok = false;
-  }
-  if (!ok) { Serial.println(F("[mux] на 0x70 не TCA9548A (или не отвечает) — проверь адрес/питание")); return; }
-  Serial.println(F("[mux] TCA9548A на 0x70 — ОК. Что за каналами:"));
-  for (int ch = 0; ch < 8; ch++) {
-    muxSelect(ch);
-    String list;
-    for (uint8_t a = 1; a < 127; a++) {
-      if (a == MUX_ADDR || a == PCA_ADDR) continue;            // эти видны всегда, они на основной шине
-      Wire.beginTransmission(a);
-      if (Wire.endTransmission() == 0) list += String(" 0x") + String(a, HEX) + (a == 0x24 ? "(PN532)" : "");
-    }
-    Serial.printf("  канал %d:%s\n", ch, list.length() ? list.c_str() : " пусто");
-  }
-  muxSelect(-1);
-}
-
-// ---------- фотодатчики всех 5 стрелок ----------
+// ---------- фотодатчики ----------
 static const int SENS_PINS[5] = {0, 1, 3, 6, 7};
-static int g_sens_log = 1;
+static int      g_active = 0;     // уровень «объект»
+static uint32_t g_hits[5];        // сколько раз сработал
+static uint32_t g_on_ms[5];       // когда начал видеть объект
+
 static void sensorsPoll() {
   static int last[5] = {-1, -1, -1, -1, -1};
+  bool any = false;
   for (int i = 0; i < 5; i++) {
     int v = digitalRead(SENS_PINS[i]);
-    if (v != last[i]) {
-      if (g_sens_log && last[i] >= 0) Serial.printf("[sens] стрелка %d (GPIO%d): %d → %d\n", i + 1, SENS_PINS[i], last[i], v);
-      last[i] = v;
-    }
-  }
-}
-
-static void scanI2C() {
-  Serial.println(F("[scan] I2C:"));
-  int n = 0;
-  for (uint8_t a = 1; a < 127; a++) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) {
-      const char *what = a == 0x40 ? "PCA9685 (сервы)?" : (a >= 0x70 && a <= 0x77) ? "TCA9548A (мультиплексор) или общий адрес PCA9685"
-                       : (a >= 0x20 && a <= 0x27) ? "PCF8574/HLF8574 (расширитель)?" : a == 0x24 ? "PN532?" : "";
-      Serial.printf("  0x%02X  %s\n", a, what);
-      if (a == PCA_ADDR) g_pca_found = true;
-      n++;
-    }
-  }
-  Serial.printf("[scan] найдено %d\n", n);
-}
-
-// Поиск шины: какие выводы подтянуты к 3,3 В (линии I2C в покое — «1») и на какой паре отвечает устройство
-static void findI2C() {
-  static const int PINS[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 21};
-  const int N = sizeof(PINS) / sizeof(PINS[0]);
-  Wire.end();
-  detachInterrupt(digitalPinToInterrupt(SENSOR_PIN));
-  Serial.print(F("[find] уровни без подтяжки (внешняя подтяжка = стабильно 1): "));
-  for (int i = 0; i < N; i++) {
-    pinMode(PINS[i], INPUT);
-    delay(2);
-    int a = digitalRead(PINS[i]);
-    pinMode(PINS[i], INPUT_PULLDOWN);            // тянем вниз: если всё равно 1 — снаружи подтяжка
-    delay(2);
-    int b = digitalRead(PINS[i]);
-    pinMode(PINS[i], INPUT);
-    Serial.printf("G%d=%d%s ", PINS[i], a, b ? "(подтянут)" : "");
-  }
-  Serial.println();
-  int found = 0;
-  for (int i = 0; i < N; i++)
-    for (int j = 0; j < N; j++) {
-      if (i == j) continue;
-      Wire.begin(PINS[i], PINS[j], 100000);
-      for (uint8_t a = 1; a < 127; a++) {
-        Wire.beginTransmission(a);
-        if (Wire.endTransmission() == 0) { Serial.printf("[find] SDA GPIO%d, SCL GPIO%d: 0x%02X\n", PINS[i], PINS[j], a); found++; }
+    bool over = v == g_active;
+    any |= over;
+    if (v == last[i]) continue;
+    if (last[i] >= 0) {
+      if (over) {
+        g_hits[i]++;
+        g_on_ms[i] = millis();
+        Serial.printf("[sens] стрелка %d (GPIO%d): СРАБОТАЛ #%lu\n", i + 1, SENS_PINS[i], (unsigned long)g_hits[i]);
+      } else {
+        Serial.printf("[sens] стрелка %d (GPIO%d): отпустил через %lu мс\n", i + 1, SENS_PINS[i],
+                      (unsigned long)(millis() - g_on_ms[i]));
       }
-      Wire.end();
     }
-  Serial.printf("[find] готово, ответов %d\n", found);
-  Wire.begin(I2C_SDA, I2C_SCL, 400000);
-  pinMode(SENSOR_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), onSensor, CHANGE);
+    last[i] = v;
+  }
+  digitalWrite(LED_PIN, any ? LOW : HIGH);
 }
 
 static void command(String s) {
@@ -320,58 +90,40 @@ static void command(String s) {
   int sp = s.indexOf(' ');
   String c = sp < 0 ? s : s.substring(0, sp);
   float v = sp < 0 ? 0 : s.substring(sp + 1).toFloat();
-  if      (c == "scan")  scanI2C();
-  else if (c == "find")  findI2C();
-  else if (c == "p")     { g_mode = M_RAW; servoUs((int)v); }
-  else if (c == "stop")  { g_mode = M_RAW; servoUs(1500); }
-  else if (c == "s")     { g_mode = M_SPEED; g_target = v; servoUs(usFor(v)); }
-  else if (c == "crawl") { g_mode = M_SPEED; g_target = 36.0f / (v ? v : 8); servoUs(usFor(g_target)); }
-  else if (c == "tick")  { g_mode = M_TICK; g_target = 36.0f / (v ? v : 8); }
-  else if (c == "cal")   { g_mode = M_RAW; calibrate(); }
-  else if (c == "tab")   printTable();
-  else if (c == "lvl")   g_active = (int)v;
-  else if (c == "log")   g_log = (int)v;
-  else if (c == "mux")   muxTest();
-  else if (c == "sens")  g_sens_log = (int)v;
-  else if (c == "demo")  { g_mode = M_DEMO; g_demo_t0 = millis(); }
-  else Serial.println(F("команды: scan, p <мкс>, s <°/с>, stop, cal, tab, crawl <с/сектор>, tick <с/сектор>, lvl 0|1, log 0|1"));
-  if (c == "s" || c == "crawl")
-    Serial.printf("[ok] цель %.2f °/с → импульс %d мкс%s\n", g_target, g_us, g_calibrated ? "" : " (нет калибровки — сначала cal)");
+  if      (c == "demo") { g_demo = true; g_demo_t0 = millis(); }
+  else if (c == "stop") { g_demo = false; servoUs(1500); }
+  else if (c == "p")    { g_demo = false; servoUs((int)v); }
+  else if (c == "lvl")  g_active = (int)v;
+  else Serial.println(F("команды: demo, stop, p <мкс>, lvl 0|1"));
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1500);
-  Serial.println(F("\n=== 5 рун: шаг 1 — стрелка + датчик ==="));
-  Wire.begin(I2C_SDA, I2C_SCL, 400000);
-  scanI2C();
-  if (!g_pca_found) {                              // вдруг SDA/SCL перепутаны — пробуем наоборот
-    Wire.end();
-    Wire.begin(I2C_SCL, I2C_SDA, 400000);
-    Serial.printf("[scan] пробую наоборот: SDA GPIO%d, SCL GPIO%d\n", I2C_SCL, I2C_SDA);
-    scanI2C();
-    if (g_pca_found) Serial.println(F("[scan] >>> SDA и SCL перепутаны местами — работаю так, но лучше переставить провода"));
-    else { Wire.end(); Wire.begin(I2C_SDA, I2C_SCL, 400000); }
-  }
-  pca.begin();
-  pca.setOscillatorFrequency(27000000);
-  pca.setPWMFreq(50);
-  // PCA9685 по умолчанию отвечает ещё и на общий адрес 0x70 — тот же, что у TCA9548A. Отключаем.
-  Wire.beginTransmission(PCA_ADDR); Wire.write(0x00); Wire.endTransmission();
-  Wire.requestFrom(PCA_ADDR, 1);
-  uint8_t mode1 = Wire.read();
-  Wire.beginTransmission(PCA_ADDR); Wire.write(0x00); Wire.write(mode1 & ~0x01); Wire.endTransmission();
-  servoUs(1500);
+  Serial.println(F("\n=== 5 рун: серва (демо) + датчики только читаются ==="));
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, HIGH);
+  for (int i = 0; i < 5; i++) pinMode(SENS_PINS[i], INPUT_PULLUP);
 
-  pinMode(SENSOR_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(SENSOR_PIN), onSensor, CHANGE);
-  for (int i = 1; i < 5; i++) pinMode(SENS_PINS[i], INPUT_PULLUP);
-  g_last_us = micros();
-  muxTest();
-  Serial.printf("датчик сейчас: %d (lvl %d = «над датчиком»)\n", digitalRead(SENSOR_PIN), g_active);
+  Wire.begin(I2C_SDA, I2C_SCL, 400000);
+  Wire.beginTransmission(PCA_ADDR);
+  g_pca_found = Wire.endTransmission() == 0;
+  if (g_pca_found) {
+    pca.begin();
+    pca.setOscillatorFrequency(27000000);
+    pca.setPWMFreq(50);
+    // PCA9685 по умолчанию отвечает ещё и на общий адрес 0x70 — тот же, что у TCA9548A. Отключаем.
+    Wire.beginTransmission(PCA_ADDR); Wire.write(0x00); Wire.endTransmission();
+    Wire.requestFrom(PCA_ADDR, 1);
+    uint8_t mode1 = Wire.read();
+    Wire.beginTransmission(PCA_ADDR); Wire.write(0x00); Wire.write(mode1 & ~0x01); Wire.endTransmission();
+    servoUs(1500);
+    g_demo = true; g_demo_t0 = millis();
+    Serial.println(F("[pca] 0x40 есть — крутим демо"));
+  } else {
+    Serial.println(F("[pca] 0x40 не найдена — серва стоит, проверь I2C и питание"));
+  }
   command("help");
-  if (g_pca_found) { g_mode = M_DEMO; g_demo_t0 = millis(); Serial.println(F("[demo] PCA9685 есть — крутим демо")); }
-  else Serial.println(F("[demo] PCA9685 на 0x40 не найдена — демо не запускаю, проверь провода I2C и питание"));
 }
 
 void loop() {
@@ -381,18 +133,17 @@ void loop() {
     if (ch == '\n' || ch == '\r') { if (line.length()) command(line); line = ""; }
     else line += ch;
   }
-  track();
-  if (g_mode == M_TICK) tickMode();
-  if (g_mode == M_DEMO) demoMode();
+  if (g_demo) demoTick();
   sensorsPoll();
 
   static uint32_t last = 0;
   if (millis() - last >= 1000) {
     last = millis();
-    Serial.printf("[st] импульс %d мкс (%.2f °/с) | угол ≈ %5.1f°, сектор %d | датчики 1-5: %d%d%d%d%d | проходов %lu\n",
-                  g_us, speedAt(g_us), g_angle, (int)(g_angle / (360.0f / SECTORS)),
+    Serial.printf("[st] импульс %d мкс | датчики 1-5: %d%d%d%d%d | срабатываний %lu %lu %lu %lu %lu\n", g_us,
                   digitalRead(SENS_PINS[0]), digitalRead(SENS_PINS[1]), digitalRead(SENS_PINS[2]),
-                  digitalRead(SENS_PINS[3]), digitalRead(SENS_PINS[4]), (unsigned long)g_passes);
+                  digitalRead(SENS_PINS[3]), digitalRead(SENS_PINS[4]),
+                  (unsigned long)g_hits[0], (unsigned long)g_hits[1], (unsigned long)g_hits[2],
+                  (unsigned long)g_hits[3], (unsigned long)g_hits[4]);
   }
   delay(2);
 }
