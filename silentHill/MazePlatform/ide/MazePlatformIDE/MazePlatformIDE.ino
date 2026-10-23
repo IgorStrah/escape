@@ -598,6 +598,11 @@ void setup() {
   Serial.printf("[FINPIN] Pin %d\n", FINPIN);
 
   // WiFi
+  WiFi.onEvent([](WiFiEvent_t e, WiFiEventInfo_t info) {   // причина отказа — для диагностики
+    if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+      Serial.printf("[WiFi] disconnect reason %d (%s)\n", info.wifi_sta_disconnected.reason,
+                    WiFi.disconnectReasonName((wifi_err_reason_t)info.wifi_sta_disconnected.reason));
+  });
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);

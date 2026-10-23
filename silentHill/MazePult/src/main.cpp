@@ -168,8 +168,9 @@ void setup() {
 
   // Whitelist — сканируем только лабиринт, все остальные BLE устройства
   // игнорируются на уровне контроллера, не попадают в стек вообще
-  NimBLEDevice::whiteListAdd(NimBLEAddress("78:1c:3c:f5:93:2e", BLE_ADDR_PUBLIC));
-  Serial.println("[BLE] Whitelist: maze only (78:1c:3c:f5:93:2e)");
+  // плата лабиринта (BT-адрес = MAC платы + 2; прежняя плата была 78:1c:3c:f5:93:2e)
+  NimBLEDevice::whiteListAdd(NimBLEAddress("38:3e:51:d4:0a:3e", BLE_ADDR_PUBLIC));
+  Serial.println("[BLE] Whitelist: maze only (38:3e:51:d4:0a:3e)");
 
   NimBLEScan* pScan = NimBLEDevice::getScan();
   pScan->setScanCallbacks(&scanCallbacks);
