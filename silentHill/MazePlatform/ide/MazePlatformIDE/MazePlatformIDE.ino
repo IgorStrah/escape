@@ -147,9 +147,9 @@ volatile uint8_t rawY                 = 128;
 // ── Замер уровня сигнала пульта на самой платформе (диагностика) ──
 // Пока ТОЛЬКО для вывода в хаб рядом с замером пульта; анти-чит работает по-старому (lastRssi).
 // Платформа раз в PLAT_RSSI_INTERVAL_MS читает RSSI своего BLE-соединения (HCI Read RSSI)
-// и считает медиану по последним PLAT_RSSI_N замерам (= окно ~2 с).
-static const uint32_t PLAT_RSSI_INTERVAL_MS = 200;
-static const uint8_t  PLAT_RSSI_N           = 10;
+// и считает медиану по последним PLAT_RSSI_N замерам (= окно 0.5 с).
+static const uint32_t PLAT_RSSI_INTERVAL_MS = 100;
+static const uint8_t  PLAT_RSSI_N           = 5;
 volatile uint16_t bleConnHandle = 0xFFFF;   // 0xFFFF — нет соединения
 volatile bool     platRssiReset = false;    // сбросить окно (подключение/отключение пульта)
 int8_t  platRssi      = -100;               // последний замер платформы
@@ -819,17 +819,16 @@ void loop() {
     // rssi — доп. признак "жив и в сети" для хаба
     mqtt.publish("quest/maze/room0/rssi", String(WiFi.RSSI()).c_str());
 
-    // RSSI: пульт = замер пульта (по нему работает анти-чит), плат = замер платформы,
-    // фильтр = медиана замеров платформы за ~2 с
-    char info[160];
-    // коротко и латиницей: хаб хранит 63 байта, русский текст обрезался посреди буквы
-    snprintf(info, sizeof(info),
-             "%s BLE:%s P%d/%d AC:%s|fin %lums/%lu mv%u/4 x%u",
+    // коротко и латиницей: хаб хранит 63 байта, русский текст обрезался посреди буквы.
+    // rssi — замер платформы (медиана 0.5 с); AC:park — анти-чит сейчас держит платформу ровно (пульт слишком близко);
+    // roll/pitch — углы, которые сейчас уходят на сервы
+    char info[96];
+    snprintf(info, sizeof(info), "%s BLE:%s rssi%d AC:%s | roll %d pitch %d",
              mazeActive ? "ACT" : "OFF",
              bleClientConnected ? "on" : "off",
-             lastRssi, platRssiFilt,
-             rssiAntiCheatEnabled ? "on" : "off",
-             finLastPulseMs, (unsigned long)finPinDebounceMs, motionCount(), finBlocked);
+             platRssiFilt,
+             !rssiAntiCheatEnabled ? "off" : (lastRssi > RSSI_THRESHOLD ? "park" : "on"),
+             (int)reportRollA, (int)reportPitchA);
     mqtt.publish(TOPIC_INFO, info);
     Serial.printf("[RSSI] пульт:%d плат:%d фильтр:%d\n", lastRssi, platRssi, platRssiFilt);
   }
