@@ -1,0 +1,19 @@
+#pragma once
+#include <Arduino.h>
+
+// Вибро (огибающая через ШИМ) и WS2812 на кончике.
+namespace feedback {
+
+void begin();
+void tick(uint16_t dtMs);   // огибающая вибро, вызывается из задачи датчика каждые 5 мс
+void loop();                // светодиод (Люмос), из loop()
+
+void vibroReady();          // замер: слабо, быстро нарастает, держится
+void vibroOk();             // заклинание ушло: коротко, быстро нарастает до максимума
+void vibroTest(uint8_t level, uint16_t riseMs, uint16_t holdMs, uint16_t fallMs);
+
+void lumos(uint16_t sec);   // зажечь кончик на sec секунд
+void ledTest(uint8_t r, uint8_t g, uint8_t b, uint16_t ms);
+bool lumosOn();
+
+}

@@ -1,0 +1,188 @@
+#include "spells.h"
+#include "settings.h"
+#include "dtw.h"
+#include <LittleFS.h>
+
+namespace spells {
+
+Meta meta[MAX_SPELLS];
+Tpl  tpl[MAX_SPELLS][MAX_TPL];
+
+static const uint32_t EXP_MAGIC = 0x4C505357;   // 'WSPL'
+
+struct ExpHeader {
+  uint32_t magic;
+  uint8_t  spells, tpls, pts, ch;
+};
+
+static void defaults() {
+  memset(meta, 0, sizeof(meta));
+  strlcpy(meta[0].name, "Шум (отказ)", sizeof(meta[0].name));
+  meta[0].enabled = 1;
+  for (int s = 1; s < MAX_SPELLS; s++) {
+    snprintf(meta[s].name, sizeof(meta[s].name), s == 1 ? "Люмос" : "Заклинание %d", s);
+    meta[s].codes[0] = IR_CODE_BASE + s;
+    meta[s].nCodes = 1;
+    meta[s].enabled = 1;
+    meta[s].lumos = (s == 1);
+  }
+}
+
+static String spellPath(int s) { return "/s" + String(s) + ".bin"; }
+
+void saveMeta() {
+  File f = LittleFS.open("/meta.bin", "w");
+  if (f) { f.write((const uint8_t*)meta, sizeof(meta)); f.close(); }
+}
+
+static void saveSpell(int s) {
+  File f = LittleFS.open(spellPath(s), "w");
+  if (f) { f.write((const uint8_t*)tpl[s], sizeof(tpl[s])); f.close(); }
+}
+
+void begin() {
+  if (!LittleFS.begin(true)) Serial.println("[FS] LittleFS не поднялся");
+  defaults();
+  memset(tpl, 0, sizeof(tpl));
+  File f = LittleFS.open("/meta.bin", "r");
+  if (f && f.size() == sizeof(meta)) f.read((uint8_t*)meta, sizeof(meta));
+  if (f) f.close();
+  for (int s = 0; s < MAX_SPELLS; s++) {
+    File t = LittleFS.open(spellPath(s), "r");
+    if (t && t.size() == sizeof(tpl[s])) t.read((uint8_t*)tpl[s], sizeof(tpl[s]));
+    if (t) t.close();
+  }
+}
+
+int count(int s) {
+  int n = 0;
+  for (int t = 0; t < MAX_TPL; t++) n += tpl[s][t].used ? 1 : 0;
+  return n;
+}
+
+static void fill(Tpl& T, const motion::Attempt& a) {
+  T.used = 1;
+  T.durMs = a.durMs;
+  memcpy(T.pts, a.pts, sizeof(T.pts));
+}
+
+int addTemplate(int s, const motion::Attempt& a) {
+  if (s < 0 || s >= MAX_SPELLS) return -1;
+  for (int t = 0; t < MAX_TPL; t++) {
+    if (!tpl[s][t].used) { fill(tpl[s][t], a); saveSpell(s); return t; }
+  }
+  return -1;
+}
+
+bool replaceTemplate(int s, int t, const motion::Attempt& a) {
+  if (s < 0 || s >= MAX_SPELLS || t < 0 || t >= MAX_TPL) return false;
+  fill(tpl[s][t], a);
+  saveSpell(s);
+  return true;
+}
+
+bool deleteTemplate(int s, int t) {
+  if (s < 0 || s >= MAX_SPELLS || t < 0 || t >= MAX_TPL) return false;
+  memset(&tpl[s][t], 0, sizeof(Tpl));
+  saveSpell(s);
+  return true;
+}
+
+void clearSpell(int s) {
+  if (s < 0 || s >= MAX_SPELLS) return;
+  memset(tpl[s], 0, sizeof(tpl[s]));
+  saveSpell(s);
+}
+
+uint32_t threshold(int s) { return meta[s].thr ? meta[s].thr : cfg.defThr; }
+
+Result recognize(const motion::Attempt& a) {
+  Result r;
+  memset(&r, 0, sizeof(r));
+  r.spell = -1; r.second = -1; r.tpl = -1;
+  r.score = r.secondScore = UINT32_MAX;
+  uint32_t t0 = micros();
+  int band = N_PTS * cfg.bandPct / 100;
+
+  for (int s = 0; s < MAX_SPELLS; s++) {
+    r.best[s] = UINT32_MAX;
+    r.bestTpl[s] = -1;
+    if (!meta[s].enabled) continue;
+    for (int t = 0; t < MAX_TPL; t++) {
+      if (!tpl[s][t].used) continue;
+      uint32_t sc = dtwScore(a.pts, tpl[s][t].pts, band, cfg.wDir, cfg.wAcc, cfg.wTwist, r.best[s]);
+      if (sc < r.best[s]) { r.best[s] = sc; r.bestTpl[s] = t; }
+    }
+  }
+  for (int s = 0; s < MAX_SPELLS; s++) {
+    if (r.best[s] == UINT32_MAX) continue;
+    if (r.best[s] < r.score) {
+      r.second = r.spell; r.secondScore = r.score;
+      r.spell = s; r.score = r.best[s]; r.tpl = r.bestTpl[s];
+    } else if (r.best[s] < r.secondScore) {
+      r.second = s; r.secondScore = r.best[s];
+    }
+  }
+  r.us = micros() - t0;
+
+  if (a.pre == motion::PRE_SHORT) { r.reason = "слишком коротко"; return r; }
+  if (a.pre == motion::PRE_LONG)  { r.reason = "слишком долго"; return r; }
+  if (a.pre == motion::PRE_SHAKE) { r.reason = "тряска"; return r; }
+  if (r.spell < 0)                { r.reason = "нет эталонов"; return r; }
+  if (r.spell == 0)               { r.reason = "похоже на шум"; return r; }
+  if (r.score > threshold(r.spell)) { r.reason = "выше порога"; return r; }
+  if (r.second >= 0 && (uint64_t)r.score * 100 > (uint64_t)r.secondScore * cfg.marginPct) {
+    r.reason = "неуверенно";
+    return r;
+  }
+  r.accepted = 1;
+  r.reason = "засчитано";
+  return r;
+}
+
+size_t exportSize() { return sizeof(ExpHeader) + sizeof(meta) + sizeof(tpl); }
+
+void exportTo(void (*write)(const uint8_t*, size_t, void*), void* ctx) {
+  ExpHeader h = {EXP_MAGIC, MAX_SPELLS, MAX_TPL, N_PTS, N_CH};
+  write((const uint8_t*)&h, sizeof(h), ctx);
+  write((const uint8_t*)meta, sizeof(meta), ctx);
+  const uint8_t* p = (const uint8_t*)tpl;
+  size_t left = sizeof(tpl);
+  while (left) {
+    size_t n = left > 4096 ? 4096 : left;
+    write(p, n, ctx);
+    p += n; left -= n;
+  }
+}
+
+bool importFile(const char* path) {
+  File f = LittleFS.open(path, "r");
+  if (!f) return false;
+  ExpHeader h;
+  bool ok = f.size() == exportSize() && f.read((uint8_t*)&h, sizeof(h)) == sizeof(h) &&
+            h.magic == EXP_MAGIC && h.spells == MAX_SPELLS && h.tpls == MAX_TPL &&
+            h.pts == N_PTS && h.ch == N_CH;
+  if (ok) {
+    ok = f.read((uint8_t*)meta, sizeof(meta)) == sizeof(meta) &&
+         f.read((uint8_t*)tpl, sizeof(tpl)) == sizeof(tpl);
+  }
+  f.close();
+  LittleFS.remove(path);
+  if (!ok) { begin(); return false; }   // порченый файл — перечитать своё
+  saveMeta();
+  for (int s = 0; s < MAX_SPELLS; s++) saveSpell(s);
+  return true;
+}
+
+uint32_t benchmark(int n) {
+  static int16_t A[N_PTS][N_CH], B[N_PTS][N_CH];
+  for (int i = 0; i < N_PTS; i++)
+    for (int c = 0; c < N_CH; c++) { A[i][c] = random(-1000, 1000); B[i][c] = random(-1000, 1000); }
+  int band = N_PTS * cfg.bandPct / 100;
+  uint32_t t0 = micros();
+  volatile uint32_t sink = 0;
+  for (int k = 0; k < n; k++) sink += dtwScore(A, B, band, cfg.wDir, cfg.wAcc, cfg.wTwist, UINT32_MAX);
+  return micros() - t0;
+}
+
+}

@@ -7,6 +7,7 @@
 - `chronomant/` — квест «Хрономант»: устройства CandleAndMask, ESP32_book, FastLightAndColor, LightAndCrystals, PeltierPlates, Scales, TestHub.
 - `silentHill/` — квест «Silent Hill»: DoorLock1, ExitTag, MazePlatform, MazePult, QuestPower, Room1-3 Light, Room2Rfid, SoundPlayer0/1.
   Сеть Wi-Fi (Cisco Aironet, SSID `weasgley`) описана в `silentHill/NETWORK.md` — это актуальный источник по сети.
+- `magickwand/` — волшебная палочка (ESP32-C3 + BMI160, ИК, вибро, своя веб-морда, без хаба), см. `magickwand/README.md`.
 - `ouija/`, `magic/`, `thinks/` — пока заготовки.
 
 ## Правила

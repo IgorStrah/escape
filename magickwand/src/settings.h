@@ -1,0 +1,57 @@
+#pragma once
+#include <Arduino.h>
+
+class WebServer;
+
+// Все настройки палочки, хранятся в NVS одним блобом.
+struct Settings {
+  uint32_t magic;
+  uint8_t  wandNo;          // 1..10 → хост wand-N
+  char     ssid[33];
+  char     pass[65];
+  uint8_t  wifiOffAfterCast;  // 1 = после первого заклинания Wi-Fi выключается
+  uint8_t  wifiSleep;         // энергосбережение Wi-Fi
+  uint8_t  irInTraining;      // слать ИК, пока открыта тренировка
+
+  // вибро «готов» (замер)
+  uint8_t  rdyLevel;  uint16_t rdyRiseMs; uint16_t rdyHoldMs; uint16_t rdyFallMs;
+  // вибро «заклинание ушло»
+  uint8_t  okLevel;   uint16_t okRiseMs;
+
+  // замер и запись жеста
+  uint16_t stillDps;     // гироскоп ниже — «неподвижна»
+  uint16_t stillAccMg;   // |a|-1g в пределах
+  uint16_t stillMs;      // сколько держать неподвижно до «готов»
+  uint16_t armMs;        // сколько ждать начала жеста после «готов»
+  uint16_t startDps;     // порог начала жеста по гироскопу
+  uint16_t startMg;      // ... или по ускорению
+  uint16_t prerollMs;    // сколько взять до начала
+  uint16_t endDps;       // ниже — палочка снова замерла
+  uint16_t endStillMs;   // сколько замереть, чтобы жест закончился
+  uint16_t minMs;        // короче — отброс
+  uint16_t maxMs;        // длиннее — отброс
+  uint16_t shakeRevX10;  // разворотов в секунду ×10, больше — тряска (0 = выкл)
+  uint16_t cooldownMs;   // пауза после жеста
+
+  // распознавание
+  uint8_t  wDir, wAcc, wTwist;  // веса каналов, /16
+  uint8_t  bandPct;             // насколько можно растягивать по времени, %
+  uint8_t  marginPct;           // лучший должен быть ≤ margin% от второго
+  uint16_t defThr;              // порог по умолчанию
+
+  // Люмос
+  uint16_t lumosSec; uint8_t lumR, lumG, lumB;
+
+  // ИК
+  uint8_t  irRepeat; uint16_t irGapMs; uint8_t irKHz;
+
+  // продольная ось палочки в осях датчика (калибровка «кончик вверх»)
+  float    axis[3];
+};
+
+extern Settings cfg;
+
+void   settingsLoad();
+void   settingsSave();
+String settingsJson();
+void   settingsFromArgs(WebServer& srv);   // все известные поля из аргументов запроса
