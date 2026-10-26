@@ -125,6 +125,8 @@ static uint32_t waitPass(uint32_t timeout_ms) {
 static float g_tick_deg = 3.33f;     // на сколько градусов уходит стрелка за один тик (замер: 108 тиков на оборот)
 static int   g_tick_ms  = 32;        // длина толчка
 static float g_edge     = -1;        // граница секторов: угол от «нуля» датчика вперёд, -1 — не мерили
+static float g_bnd[SECTORS];         // обученные границы секторов (угол от нуля датчика), <0 — не задана
+static bool  g_bnd_init = false;
 static Preferences prefs;
 // Замер быстрее 1000 °/с — дребезг датчика: заменяем средним соседей
 static void sanitizeTable() {
@@ -142,6 +144,7 @@ static void calSave() {
   prefs.putBytes("speed", g_speed, sizeof(g_speed));
   prefs.putFloat("tick", g_tick_deg);
   prefs.putFloat("edge", g_edge);
+  prefs.putBytes("bnd", g_bnd, sizeof(g_bnd));
   prefs.end();
   Serial.println(F("[nvs] калибровка сохранена"));
 }
@@ -150,6 +153,8 @@ static void calLoad() {
   bool ok = prefs.getBytes("speed", g_speed, sizeof(g_speed)) == sizeof(g_speed);
   g_tick_deg = prefs.getFloat("tick", g_tick_deg);
   g_edge = prefs.getFloat("edge", g_edge);
+  for (int i = 0; i < SECTORS; i++) g_bnd[i] = -1;
+  prefs.getBytes("bnd", g_bnd, sizeof(g_bnd));
   prefs.end();
   g_calibrated = ok;
   if (ok) sanitizeTable();
@@ -246,6 +251,70 @@ static void tickOnce(int dir) {      // один толчок, угол меня
 }
 static float wrap360(float a) { a = fmodf(a, 360.0f); return a < 0 ? a + 360.0f : a; }
 static int sectorOf(float a) { return (int)(wrap360(a - g_edge) / 36.0f) % SECTORS; }
+static float bnd(int k) { k = (k % SECTORS + SECTORS) % SECTORS; return g_bnd[k] >= 0 ? g_bnd[k] : wrap360(g_edge + 36.0f * k); }
+
+// ---------- обучение границ: home → go → j ± → mark ----------
+static void tickN(int n) {                       // n тиков (минус — назад), угол ведём сами
+  for (int i = 0; i < abs(n); i++) { tickOnce(n > 0 ? 1 : -1); g_angle = wrap360(g_angle + (n > 0 ? g_tick_deg : -g_tick_deg)); delay(200); }
+}
+static bool homeHand() {                          // тиками вперёд до середины флажка — точный ноль
+  int ticks = 0, on = -1;
+  while (ticks < 250) {
+    tickOnce(+1); ticks++;
+    delay(200);
+    bool over = digitalRead(SENSOR_PIN) == g_active;
+    if (over && on < 0) on = ticks;
+    if (!over && on >= 0) {
+      float center = (on + ticks - 1) / 2.0f;
+      g_angle = (ticks - center) * g_tick_deg;
+      newPass();
+      Serial.printf("[home] ноль найден, стою на %.1f° после него\n", g_angle);
+      return true;
+    }
+  }
+  Serial.println(F("[home] датчик не увидел стрелку за 250 тиков"));
+  return false;
+}
+// Доехать до угла a непрерывным ходом: самая медленная ровная скорость вперёд, два прохода датчика —
+// точное время оборота прямо сейчас, от второго прохода ждём a/360 оборота и стоп. Тики тут не копятся.
+#define GO_US_OFF 0                      // какой импульс: usFor(140) — самая медленная ровная скорость
+static bool goAngle(float a) {
+  a = wrap360(a);
+  int us = usFor(140);
+  servoUs(us);
+  newPass();
+  uint32_t t0 = millis();
+  // Три прохода подряд → два оборота. Отличаются больше чем на 1,5% — оборот «плавал», меряем дальше.
+  uint32_t p[3] = {0, 0, 0};
+  int np = 0;
+  float per = 0;
+  while (true) {
+    if (millis() - t0 > 20000) { servoUs(1500); Serial.println(F("[go] нет ровных оборотов за 20 с")); return false; }
+    // проход с долгим касанием (стрелка стояла над датчиком, напр. после установки на границу у нуля) — не в счёт
+    if (newPass() && g_pass_width < 300000) {
+      if (np == 3) { p[0] = p[1]; p[1] = p[2]; np = 2; }
+      p[np++] = g_pass_us;
+      if (np == 3) {
+        float a1 = (p[1] - p[0]) / 1e6f, a2 = (p[2] - p[1]) / 1e6f;
+        if (fabsf(a1 - a2) / a2 < 0.015f) { per = a2; break; }
+        Serial.printf("[go] обороты %.3f и %.3f с — разные, меряю ещё\n", a1, a2);
+      }
+    }
+    delay(1);
+  }
+  uint32_t p2 = p[2];
+  uint32_t due = p2 + (uint32_t)(a / 360.0f * per * 1e6f);
+  while ((int32_t)(micros() - due) < 0) delay(1);
+  servoUs(1500);
+  g_angle = a;
+  Serial.printf("[go] оборот %.3f с (%.1f °/с), стою на %.1f°\n", per, 360 / per, a);
+  return true;
+}
+static void printBnd() {
+  for (int k = 0; k < SECTORS; k++)
+    Serial.printf("  граница %d: %6.1f°%s, сектор %d шириной %.1f°\n", k, bnd(k), g_bnd[k] >= 0 ? "" : " (по 36°)", k,
+                  wrap360(bnd(k + 1) - bnd(k)));
+}
 
 // Стрелка стоит РОВНО на границе двух секторов: тикаем вперёд до датчика, считаем тики → где границы
 static bool measureEdge() {
@@ -320,28 +389,13 @@ static void gameRound(int target) {
   }
   // 2) случайный сектор; до его начала: вперёд до прохода датчика (точный ноль), дальше по времени, хвост тиками
   int k = target >= 0 ? target : esp_random() % SECTORS;
-  float start = wrap360(g_edge + 36.0f * k);
+  float start = bnd(k), width = wrap360(bnd(k + 1) - bnd(k));
   Serial.printf("[game] цель: сектор %d (начало на %.1f° от нуля датчика)\n", k, start);
-  servoUs(usFor(140));
-  float vr = speedAt(g_us);
-  uint32_t t0 = millis();
-  newPass();
-  while (!newPass()) { if (millis() - t0 > 6000) { Serial.println(F("[game] нет прохода датчика")); servoUs(1500); g_sens_log = sensLog; return; } delay(1); }
-  float run = wrap360(start - 12.0f);                            // непрерывно — до 12° не доезжая
-  if (run < 5) run += 360;
-  uint32_t passAge = micros() - g_pass_us;
-  int32_t wait_us = (int32_t)(run / vr * 1e6f) - (int32_t)passAge;
-  if (wait_us > 0) delayMicroseconds(wait_us % 1000), delay(wait_us / 1000);
-  servoUs(1500);
-  g_angle = run;
-  delay(300);
-  int n = (int)lroundf(wrap360(start - g_angle) / g_tick_deg);
-  if (n > 20) n = 0;                                             // перелетели — без доводки
-  for (int i = 0; i < n; i++) { tickOnce(+1); g_angle += g_tick_deg; delay(250); }
+  if (!goAngle(start)) { g_sens_log = sensLog; return; }
   Serial.printf("[game] стою в начале сектора %d (оценка %.1f°). Ползу через сектор: 8 с, тиками\n", k, g_angle);
   delay(1500);
   // 3) ползём через сектор: 36° за 8 с
-  int ticks = (int)lroundf(36.0f / g_tick_deg);
+  int ticks = (int)lroundf(width / g_tick_deg);
   uint32_t period = 8000 / ticks;
   for (int i = 1; i <= ticks; i++) {
     tickOnce(+1);
@@ -502,6 +556,22 @@ static void command(String s) {
   else if (c == "edge")  { g_mode = M_RAW; measureEdge(); }
   else if (c == "game")  { g_mode = M_RAW; gameTest(); }
   else if (c == "tour")  { g_mode = M_RAW; tour(); }
+  else if (c == "home")  { g_mode = M_RAW; homeHand(); }
+  else if (c == "go")    { g_mode = M_RAW; goAngle(v); }
+  else if (c == "gob")   { g_mode = M_RAW; goAngle(bnd((int)v)); Serial.printf("[go] это граница %d\n", (int)v); }
+  else if (c == "j")     { g_mode = M_RAW; tickN((int)v); Serial.printf("[j] стою на %.1f°\n", g_angle); }
+  else if (c == "mark")  { int k = (int)v; if (k >= 0 && k < SECTORS) { g_bnd[k] = g_angle; calSave(); Serial.printf("[mark] граница %d = %.1f°\n", k, g_angle); } }
+  else if (c == "bnd")   printBnd();
+  else if (c == "bset") {                         // bset K A — граница K = A градусов (не зависит от того, где стрелка)
+    int k = (int)v; float a = s.substring(s.lastIndexOf(' ') + 1).toFloat();
+    if (k >= 0 && k < SECTORS && s.indexOf(' ') != s.lastIndexOf(' ')) { g_bnd[k] = wrap360(a); calSave(); Serial.printf("[mark] граница %d = %.1f°\n", k, g_bnd[k]); }
+  }
+  else if (c == "up")    Serial.printf("[up] работаю %lu с, последний сброс: %d\n", millis() / 1000, (int)esp_reset_reason());
+  else if (c == "mk") {                           // mk K D — граница K = где стою + D градусов (поправка меньше тика)
+    int k = (int)v; float d = s.substring(s.lastIndexOf(' ') + 1).toFloat();
+    if (s.indexOf(' ') == s.lastIndexOf(' ')) d = 0;
+    if (k >= 0 && k < SECTORS) { g_bnd[k] = wrap360(g_angle + d); calSave(); Serial.printf("[mark] граница %d = %.1f°\n", k, g_bnd[k]); }
+  }
   else if (c == "tdeg")  { g_tick_deg = v; calSave(); }
   else Serial.println(F("команды: scan, p <мкс>, s <°/с>, stop, cal, tab, crawl <с/сектор>, tick <с/сектор>, lvl 0|1, log 0|1"));
   if (c == "s" || c == "crawl")
@@ -512,6 +582,12 @@ void setup() {
   Serial.begin(115200);
   delay(1500);
   Serial.println(F("\n=== 5 рун: шаг 1 — стрелка + датчик ==="));
+  {
+    static const char *RR[] = {"?", "питание", "внешний", "программный", "паника", "WDT прерываний", "WDT задач",
+                               "WDT", "сон", "ПРОСАДКА ПИТАНИЯ (brownout)", "SDIO", "USB", "JTAG"};
+    int r = (int)esp_reset_reason();
+    Serial.printf("[boot] причина сброса: %d %s\n", r, r < 13 ? RR[r] : "");
+  }
   Wire.begin(I2C_SDA, I2C_SCL, 400000);
   scanI2C();
   if (!g_pca_found) {                              // вдруг SDA/SCL перепутаны — пробуем наоборот
