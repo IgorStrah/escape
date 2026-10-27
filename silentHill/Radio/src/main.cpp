@@ -11,7 +11,7 @@
  *   - ВЫЗОВ ОПЕРАТОРА: игроки стучат по рации 3 раза (паузы до ~1.2 с) → state=ON
  *     (плитка в хабе, лампа на пульте мигает белым), рация тихо шипит белым шумом.
  *     Вызов снимает оператор: нажал кнопку пульта (UDP-голос или radio/mic/state=ON).
- *     Стук = короткий резкий удар (<= 70 мс); речь и другие длинные звуки отбрасываются.
+ *     Стук = короткий резкий удар (<= 300 мс, пик не тише откалиброванного порога); речь и другие длинные звуки отбрасываются.
  *     Шипение и голос оператора смешиваются — ничто ничего не блокирует.
  *   - VOX (громкий крик) больше ни на что не влияет — только индикатор уровня в Serial.
  *   - Микрофон → ws://<ip>/ws (PCM 16 бит, 16 кГц): кнопка "Слушать" в хабе.
@@ -91,11 +91,12 @@ static const char* T_TV    = "quest/main/room0/info";   // ТВ: "... exit=OPEN 
 // Вызов оператора стуком
 #define CALL_HISS_AMP     900      // шипение во время вызова (из 32768, ~-31 dBFS), умножается на Spk
 #define KNOCK_BLOCK       80       // анализ стука блоками по 5 мс
-#define KNOCK_MAX_MS      70       // удар короче этого; дольше — речь/музыка, сбрасывает серию
-#define KNOCK_LONG_MS     300      // звук длиннее — принудительно закрываем событие и подстраиваем фон
+#define KNOCK_MAX_MS      300      // удар со "звоном" корпуса — до ~290 мс; дольше — речь/музыка, сбрасывает серию
+#define KNOCK_LONG_MS     400      // звук длиннее — принудительно закрываем событие и подстраиваем фон
 #define KNOCK_MIN_GAP_MS  120      // ближе — дребезг того же удара
 #define KNOCK_MAX_GAP_MS  1300     // дальше — серия начинается заново
-#define KNOCK_ABS_DB      -45.0f   // удар не тише этого (dBFS)
+#define KNOCK_CAL_MS      10000    // калибровка: столько слушаем удары
+#define KNOCK_CAL_MARGIN  6.0f     // порог = 3-й по громкости удар калибровки минус столько дБ
 #define KNOCK_COUNT       3
 
 #define WS_MAX_CLIENTS    4
@@ -144,7 +145,11 @@ static volatile uint32_t noiseAtMs    = 0;      // 0 = помехи не зап�
 static volatile bool     callActive   = false;  // вызов оператора идёт
 static volatile uint8_t  knockSeq     = 0;      // стуков в текущей серии
 static volatile float    knockBgDb    = -100.0f;
-static float             knockDb      = 20.0f;  // насколько удар громче фона, дБ (NVS "knock")
+static float             knockDb      = 20.0f;  // начало удара: громче фона на столько дБ
+static float             knockAbs     = -15.0f; // пик удара не тише этого, dBFS (NVS "kabs", калибруется KNOCKCAL)
+static volatile uint32_t calUntil     = 0;      // калибровка идёт до этого millis(), 0 = нет
+static volatile uint8_t  calN         = 0;      // ударов записано
+static float             calPeaks[16];
 
 static uint32_t rngState = 54321;
 static inline uint32_t xrand() {
@@ -539,20 +544,24 @@ static void cfgLoad() {
     prefs.getBytes("cfg", &c, sizeof(Cfg));
     if (c.version == CFG_DEFAULTS.version) cfg = c;
   }
-  knockDb = prefs.getFloat("knock", knockDb);
+  knockAbs = prefs.getFloat("kabs", knockAbs);
   prefs.end();
 }
 
 static void cfgSave() {
   prefs.begin("radio", false);
   prefs.putBytes("cfg", &cfg, sizeof(Cfg));
-  prefs.putFloat("knock", knockDb);
+  prefs.putFloat("kabs", knockAbs);
   prefs.end();
 }
 
 static void cfgInfo(char* buf, size_t n) {
+  if (calUntil) {
+    snprintf(buf, n, "CAL knock now! %us left | hits %u", (unsigned)((calUntil - millis()) / 1000), (unsigned)calN);
+    return;
+  }
   snprintf(buf, n, "%s spk %u mic %u knock %.0f | k%u bg %.0f",
-           callActive ? "CALL" : "idle", cfg.spkVol, cfg.micVol, knockDb,
+           callActive ? "CALL" : "idle", cfg.spkVol, cfg.micVol, knockAbs,
            (unsigned)knockSeq, (float)knockBgDb);
 }
 
@@ -728,7 +737,7 @@ void micTask(void* arg) {
         if (own) {
           kEv = false;
         } else if (!kEv) {
-          if (e > knockBgDb + knockDb && e > KNOCK_ABS_DB) {
+          if (e > knockBgDb + (calUntil ? 10.0f : knockDb)) {
             kEv = true; kEvBlocks = 1; kPeak = e; kEvStart = t;
           } else {
             float k = (e < knockBgDb) ? 0.05f : 0.003f;          // фон: вниз быстро, вверх ~2 с
@@ -740,7 +749,12 @@ void micTask(void* arg) {
           uint32_t dur = kEvBlocks * 5;
           if (e < kPeak - 18.0f || e < knockBgDb + 6.0f) {        // звук кончился
             kEv = false;
-            if (dur <= KNOCK_MAX_MS) {
+            if (calUntil) {                                        // калибровка: только записываем
+              if (calN < 16) calPeaks[calN++] = kPeak;
+              Serial.printf("[KCAL] удар %u: пик %.0f, %u мс\n", (unsigned)calN, kPeak, (unsigned)dur);
+            } else if (dur <= KNOCK_MAX_MS && kPeak < knockAbs) {
+              // тише откалиброванного удара — звук комнаты
+            } else if (dur <= KNOCK_MAX_MS) {
               uint32_t gap = t - kLastKnock;
               if (knockSeq > 0 && gap < KNOCK_MIN_GAP_MS) {
                 // дребезг того же удара
@@ -1003,8 +1017,7 @@ static void publishButtons() {
     "Spk-:"  TOPIC_BASE "cmd:SPK-|"
     "Mic+:"  TOPIC_BASE "cmd:MIC+|"
     "Mic-:"  TOPIC_BASE "cmd:MIC-|"
-    "Knock+:" TOPIC_BASE "cmd:KNOCK+|"
-    "Knock-:" TOPIC_BASE "cmd:KNOCK-", 0, true);
+    "KnockCal:" TOPIC_BASE "cmd:KNOCKCAL", 0, true);
 }
 
 static void printHelp() {
@@ -1014,7 +1027,8 @@ static void printHelp() {
     "  REBOOT         перезагрузка\n"
     "  SPK+ / SPK-    громкость динамика (0..10)\n"
     "  MIC+ / MIC-    громкость прослушки (0..10, шаг 3 дБ)\n"
-    "  KNOCK+/KNOCK-  чувствительность стука (порог над фоном ∓3 дБ), knock 20 — точно\n"
+    "  KNOCKCAL       калибровка: 10 с стучать по рации, порог встанет сам\n"
+    "  KNOCK+/KNOCK-  порог громкости удара ∓3 дБ, knock -15 — точно (dBFS)\n"
     "  CALL / HANGUP  вызов вручную / снять\n"
     "  THR+ / THR-    порог VOX ±3 дБ\n"
     "  VOX            VOX вкл/выкл\n"
@@ -1047,9 +1061,18 @@ static void handleCommand(String line) {
   else if (cmd == "SPK-")                   { if (cfg.spkVol > 0)  cfg.spkVol--; }
   else if (cmd == "MIC+")                   { if (cfg.micVol < 10) cfg.micVol++; }
   else if (cmd == "MIC-")                   { if (cfg.micVol > 0)  cfg.micVol--; }
-  else if (cmd == "KNOCK+")                 knockDb = max(6.0f,  knockDb - 3);   // + = чувствительнее
-  else if (cmd == "KNOCK-")                 knockDb = min(45.0f, knockDb + 3);
-  else if (cmd == "KNOCK"     && hasArg)    knockDb = constrain(arg.toFloat(), 6.0f, 45.0f);
+  else if (cmd == "KNOCK+")                 knockAbs = max(-60.0f, knockAbs - 3);   // + = чувствительнее
+  else if (cmd == "KNOCK-")                 knockAbs = min(0.0f,   knockAbs + 3);
+  else if (cmd == "KNOCK"     && hasArg)    knockAbs = constrain(arg.toFloat(), -60.0f, 0.0f);
+  else if (cmd == "KNOCKCAL") {
+    calN = 0;
+    knockSeq = 0;
+    calUntil = millis() + KNOCK_CAL_MS;
+    if (calUntil == 0) calUntil = 1;
+    Serial.println(F("[KCAL] стучите по рации 10 с"));
+    if (mqtt.connected()) publishInfo();
+    return;
+  }
   else if (cmd == "CALL")                   { callActive = true;  Serial.println(F("[CALL] вручную")); return; }
   else if (cmd == "HANGUP")                 { callActive = false; Serial.println(F("[CALL] снят вручную")); return; }
   else if (cmd == "THR+")                   cfg.absDb += 3;
@@ -1302,6 +1325,23 @@ void loop() {
   roamCheck();
 
   uint32_t now = millis();
+
+  // калибровка стука: время вышло — порог по 3-му по громкости удару
+  if (calUntil && (int32_t)(now - calUntil) >= 0) {
+    calUntil = 0;
+    uint8_t n = calN;
+    if (n >= 3) {
+      float p[16];
+      memcpy(p, calPeaks, sizeof(float) * n);
+      for (int i = 1; i < n; i++) for (int j = i; j > 0 && p[j] > p[j - 1]; j--) { float x = p[j]; p[j] = p[j - 1]; p[j - 1] = x; }
+      knockAbs = constrain(p[2] - KNOCK_CAL_MARGIN, -60.0f, 0.0f);
+      cfgSave();
+      Serial.printf("[KCAL] ударов %u, 3-й по громкости %.0f → порог %.0f dBFS (сохранён)\n", n, p[2], knockAbs);
+    } else {
+      Serial.printf("[KCAL] мало ударов (%u) — порог не меняю (%.0f)\n", n, knockAbs);
+    }
+    publishInfo();
+  }
 
   // дверь → помехи
   if (noiseAtMs && (int32_t)(now - noiseAtMs) >= 0) {
