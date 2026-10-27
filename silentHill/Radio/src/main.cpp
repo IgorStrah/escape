@@ -1016,8 +1016,7 @@ static void publishButtons() {
     "Spk+:"  TOPIC_BASE "cmd:SPK+|"
     "Spk-:"  TOPIC_BASE "cmd:SPK-|"
     "Mic+:"  TOPIC_BASE "cmd:MIC+|"
-    "Mic-:"  TOPIC_BASE "cmd:MIC-|"
-    "KnockCal:" TOPIC_BASE "cmd:KNOCKCAL", 0, true);
+    "Mic-:"  TOPIC_BASE "cmd:MIC-", 0, true);   // калибровка стука — командой KNOCKCAL (Serial/cmd)
 }
 
 static void printHelp() {
