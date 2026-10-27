@@ -12,7 +12,7 @@
  *     (плитка в хабе, лампа на пульте мигает белым), рация тихо шипит белым шумом.
  *     Вызов снимает оператор: нажал кнопку пульта (UDP-голос или radio/mic/state=ON).
  *     Стук = пик >= 0 dBFS (голос тише, до -2) И "ядро" у пика <= 40 мс (голос 105+ мс);
- *     отголоски звона корпуса (< 200 мс после удара) склеиваются с ударом.
+ *     отголоски звона корпуса (первые 250 мс после удара) склеиваются с ударом.
  *     Шипение и голос оператора смешиваются — ничто ничего не блокирует.
  *   - VOX (громкий крик) больше ни на что не влияет — только индикатор уровня в Serial.
  *   - Микрофон → ws://<ip>/ws (PCM 16 бит, 16 кГц): кнопка "Слушать" в хабе.
@@ -96,9 +96,9 @@ static const char* T_TV    = "quest/main/room0/info";   // ТВ: "... exit=OPEN 
 // голос — пик -7..-2 dBFS, ядро 105–760 мс. Стук = пик >= knockAbs (0) И ядро <= KNOCK_CORE_MS.
 #define KNOCK_CORE_MS     40       // ядро удара короче этого; длиннее — голос/музыка, сбрасывает серию
 #define KNOCK_LONG_MS     400      // звук длиннее — принудительно закрываем событие и подстраиваем фон
-#define KNOCK_ECHO_MS     200      // отголоски звона корпуса: событие ближе к концу предыдущего — тот же удар
+#define KNOCK_ECHO_MS     250      // отголоски звона корпуса: звук в первые 250 мс после начала удара — тот же удар
 #define KNOCK_EV_BLOCKS   (KNOCK_LONG_MS / 5 + 1)
-#define KNOCK_MAX_GAP_MS  1300     // дальше — серия начинается заново
+#define KNOCK_MAX_GAP_MS  1500     // дальше — серия начинается заново
 #define KNOCK_CAL_MS      10000    // калибровка: столько слушаем удары
 #define KNOCK_CAL_MARGIN  6.0f     // порог = слабый удар калибровки (20-й процентиль) минус столько дБ
 #define KNOCK_COUNT       3
@@ -711,7 +711,7 @@ void micTask(void* arg) {
   int      kEvBlocks = 0, kBlk = 0;
   float    kPeak = -100, kAcc = 0;
   float    kEvE[KNOCK_EV_BLOCKS];          // уровни блоков текущего звука — для длины "ядра"
-  uint32_t kLastKnock = 0, kEchoEnd = 0;   // kEchoEnd: конец последнего удара/его отголоска
+  uint32_t kLastKnock = 0, kHitStart = 0;  // начало последнего удара — от него отсчитываем отголоски
 
   for (;;) {
     size_t n = 0;
@@ -758,17 +758,16 @@ void micTask(void* arg) {
             int core = 0;                                          // сколько блоков держится у пика
             for (int j = 0; j < kEvBlocks; j++) if (kEvE[j] > kPeak - 10.0f) core++;
             uint32_t coreMs = core * 5, startMs = t - kEvBlocks * 5;
-            bool echo = kEchoEnd && startMs - kEchoEnd < KNOCK_ECHO_MS;
+            bool echo = kHitStart && startMs - kHitStart < KNOCK_ECHO_MS;
             if (!ended) knockBgDb = e - 6.0f;                      // очень долгий звук — фон подтягиваем
             if (calUntil) {                                        // калибровка: записываем удары (без отголосков)
-              if (echo) kEchoEnd = t;
-              else if (kPeak > knockBgDb + 20.0f && coreMs <= KNOCK_CORE_MS) {
-                kEchoEnd = t;
+              if (!echo && kPeak > knockBgDb + 20.0f && coreMs <= KNOCK_CORE_MS) {
+                kHitStart = startMs;
                 if (calN < 16) calPeaks[calN++] = kPeak;
                 Serial.printf("[KCAL] удар %u: пик %.0f, ядро %u мс\n", (unsigned)calN, kPeak, (unsigned)coreMs);
               }
             } else if (echo) {
-              kEchoEnd = t;                                        // звон корпуса после удара — не новый удар
+              // звон корпуса после удара — не новый удар
             } else if (kPeak < knockAbs) {
               // тише удара — голос/комната, не считаем и не сбрасываем
             } else if (coreMs > KNOCK_CORE_MS) {
@@ -778,7 +777,7 @@ void micTask(void* arg) {
               uint32_t gap = startMs - kLastKnock;
               knockSeq   = (knockSeq == 0 || gap > KNOCK_MAX_GAP_MS) ? 1 : knockSeq + 1;
               kLastKnock = startMs;
-              kEchoEnd   = t;
+              kHitStart  = startMs;
               Serial.printf("[KNOCK] %u/%d пик %.0f ядро %u мс фон %.0f\n", (unsigned)knockSeq, KNOCK_COUNT,
                             kPeak, (unsigned)coreMs, (float)knockBgDb);
               if (knockSeq >= KNOCK_COUNT) {
