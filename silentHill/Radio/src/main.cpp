@@ -8,15 +8,20 @@
  *
  * Что делает:
  *   - Голос с пульта (RadioMic) приходит по UDP :5005 (OPUS) → эффекты рации → динамик.
- *   - Микрофон → VOX: игроки громко говорят → state=ON (плитка в хабе, лампа на пульте).
- *     Пока играет динамик (и lock мс после) — VOX заблокирован, чтобы не слышать себя.
+ *   - ВЫЗОВ ОПЕРАТОРА: игроки стучат по рации 3 раза (паузы до ~1.2 с) → state=ON
+ *     (плитка в хабе, лампа на пульте мигает белым), рация тихо шипит белым шумом.
+ *     Вызов снимает оператор: нажал кнопку пульта (UDP-голос или radio/mic/state=ON).
+ *     Стук = короткий резкий удар (<= 70 мс); речь и другие длинные звуки отбрасываются.
+ *     Шипение и голос оператора смешиваются — ничто ничего не блокирует.
+ *   - VOX (громкий крик) больше ни на что не влияет — только индикатор уровня в Serial.
  *   - Микрофон → ws://<ip>/ws (PCM 16 бит, 16 кГц): кнопка "Слушать" в хабе.
  *     Хаб показывает её сам по топику .../listen — у любого устройства, которое его шлёт.
  *   - Открылась дверь (door/main OPEN, RFID RELAY3 open, выход exit=OPEN) →
  *     через 5 с жуткие помехи 5 с с затуханием. Каждый раз разные.
  *
  * Команды: quest/radio/radio/cmd (кнопки хаба) или Serial:
- *   NOISE, SPK+ SPK-, MIC+ MIC-, THR+ THR-, VOX,
+ *   NOISE, SPK+ SPK-, MIC+ MIC-, KNOCK+ KNOCK- (чувствительность стука ±3 дБ), CALL / HANGUP (тест),
+ *   THR+ THR-, VOX,
  *   abs <dB>, margin <dB>, hyst <dB>, attack <кадры>, hang <мс>, lock <мс>, m (индикатор), help
  *   Все изменения сразу сохраняются в NVS.
  *
@@ -83,6 +88,16 @@ static const char* T_TV    = "quest/main/room0/info";   // ТВ: "... exit=OPEN 
 
 #define NOISE_VOLUME      0.9f     // помехи: доля от максимума, не зависит от Spk+/-
 
+// Вызов оператора стуком
+#define CALL_HISS_AMP     900      // шипение во время вызова (из 32768, ~-31 dBFS), умножается на Spk
+#define KNOCK_BLOCK       80       // анализ стука блоками по 5 мс
+#define KNOCK_MAX_MS      70       // удар короче этого; дольше — речь/музыка, сбрасывает серию
+#define KNOCK_LONG_MS     300      // звук длиннее — принудительно закрываем событие и подстраиваем фон
+#define KNOCK_MIN_GAP_MS  120      // ближе — дребезг того же удара
+#define KNOCK_MAX_GAP_MS  1300     // дальше — серия начинается заново
+#define KNOCK_ABS_DB      -45.0f   // удар не тише этого (dBFS)
+#define KNOCK_COUNT       3
+
 #define WS_MAX_CLIENTS    4
 
 // ============ Настройки (NVS) ============
@@ -126,6 +141,10 @@ static volatile bool     noiseRequest = false;
 static volatile uint32_t rxPackets    = 0;
 static volatile uint32_t rxLost       = 0;
 static volatile uint32_t noiseAtMs    = 0;      // 0 = помехи не запланированы
+static volatile bool     callActive   = false;  // вызов оператора идёт
+static volatile uint8_t  knockSeq     = 0;      // стуков в текущей серии
+static volatile float    knockBgDb    = -100.0f;
+static float             knockDb      = 20.0f;  // насколько удар громче фона, дБ (NVS "knock")
 
 static uint32_t rngState = 54321;
 static inline uint32_t xrand() {
@@ -520,19 +539,21 @@ static void cfgLoad() {
     prefs.getBytes("cfg", &c, sizeof(Cfg));
     if (c.version == CFG_DEFAULTS.version) cfg = c;
   }
+  knockDb = prefs.getFloat("knock", knockDb);
   prefs.end();
 }
 
 static void cfgSave() {
   prefs.begin("radio", false);
   prefs.putBytes("cfg", &cfg, sizeof(Cfg));
+  prefs.putFloat("knock", knockDb);
   prefs.end();
 }
 
 static void cfgInfo(char* buf, size_t n) {
-  snprintf(buf, n, "spk %u mic %u thr %.0f vox %s | L %.0f F %.0f",
-           cfg.spkVol, cfg.micVol, cfg.absDb, cfg.voxOn ? "on" : "off",
-           (float)lastLevelDb, (float)floorDb);
+  snprintf(buf, n, "%s spk %u mic %u knock %.0f | k%u bg %.0f",
+           callActive ? "CALL" : "idle", cfg.spkVol, cfg.micVol, knockDb,
+           (unsigned)knockSeq, (float)knockBgDb);
 }
 
 // ============================================================
@@ -571,6 +592,10 @@ void udpTask(void* arg) {
     lastSeq = seq;
     rxPackets++;
     lastAudioMs = millis();
+    if (callActive) {                                // оператор нажал кнопку и говорит — вызов снят
+      callActive = false;
+      Serial.println(F("[CALL] снят: голос оператора"));
+    }
 
     pkt.len = len;
     memcpy(pkt.data, buf + 4, len);
@@ -626,6 +651,7 @@ void playTask(void* arg) {
     // ——— микс: голос с эффектами + помехи, общая громкость ———
     float vol = cfg.spkVol / 5.0f;
     bool  noiseOn = creepy.active;
+    bool  hissOn  = callActive;
     for (int i = 0; i < FRAME_SAMPLES; i++) {
       float s = 0;
       if (haveVoice) {
@@ -639,12 +665,13 @@ void playTask(void* arg) {
         s = v;
       }
       s *= vol;
+      if (hissOn)  s += (float)((int32_t)(xrand() >> 16) - 32768) * (CALL_HISS_AMP / 32768.0f) * vol;   // вызов: тихое шипение
       if (noiseOn) s += creepy.next() * NOISE_VOLUME;   // помехи — всегда на своей громкости
       if (s >  32767) s =  32767;
       if (s < -32768) s = -32768;
       out[i] = (int16_t)s;
     }
-    if (haveVoice || noiseOn) lastAudioMs = millis();
+    if (haveVoice || noiseOn || hissOn) lastAudioMs = millis();
 
     size_t w;
     i2s_write(I2S_NUM_0, out, sizeof(out), &w, portMAX_DELAY);   // темп задаёт DMA
@@ -664,6 +691,13 @@ void micTask(void* arg) {
   int      aboveCount = 0;
   uint32_t lastLoudMs = 0;
   float    dcX = 0, dcY = 0;
+  // стук: блоки по 5 мс, полоса выше 300 Гц (бас музыки не мешает)
+  Biquad   khp;
+  biquadInit(khp, true, 300);
+  bool     kInit = false, kEv = false;
+  int      kEvBlocks = 0, kBlk = 0;
+  float    kPeak = -100, kAcc = 0;
+  uint32_t kEvStart = 0, kLastKnock = 0;
 
   for (;;) {
     size_t n = 0;
@@ -680,6 +714,58 @@ void micTask(void* arg) {
       if (s < -32768) s = -32768;
       float f = biquadRun(lp, biquadRun(hp, s));
       acc += f * f;
+
+      // ——— стук ———
+      float kf = biquadRun(khp, s);
+      kAcc += kf * kf;
+      if (++kBlk == KNOCK_BLOCK) {
+        float    e   = 10.0f * log10f(kAcc / KNOCK_BLOCK / (32768.0f * 32768.0f) + 1e-12f);
+        uint32_t t   = millis();
+        bool     own = callActive || (t - lastAudioMs) < cfg.lockMs;   // свой динамик / вызов уже идёт
+        kAcc = 0;
+        kBlk = 0;
+        if (!kInit) { knockBgDb = e; kInit = true; }
+        if (own) {
+          kEv = false;
+        } else if (!kEv) {
+          if (e > knockBgDb + knockDb && e > KNOCK_ABS_DB) {
+            kEv = true; kEvBlocks = 1; kPeak = e; kEvStart = t;
+          } else {
+            float k = (e < knockBgDb) ? 0.05f : 0.003f;          // фон: вниз быстро, вверх ~2 с
+            knockBgDb = knockBgDb + k * (e - knockBgDb);
+          }
+        } else {
+          kEvBlocks++;
+          if (e > kPeak) kPeak = e;
+          uint32_t dur = kEvBlocks * 5;
+          if (e < kPeak - 18.0f || e < knockBgDb + 6.0f) {        // звук кончился
+            kEv = false;
+            if (dur <= KNOCK_MAX_MS) {
+              uint32_t gap = t - kLastKnock;
+              if (knockSeq > 0 && gap < KNOCK_MIN_GAP_MS) {
+                // дребезг того же удара
+              } else {
+                knockSeq = (knockSeq == 0 || gap > KNOCK_MAX_GAP_MS) ? 1 : knockSeq + 1;
+                kLastKnock = t;
+                Serial.printf("[KNOCK] %u/%d пик %.0f фон %.0f %u мс\n", (unsigned)knockSeq, KNOCK_COUNT,
+                              kPeak, (float)knockBgDb, (unsigned)dur);
+                if (knockSeq >= KNOCK_COUNT) {
+                  knockSeq   = 0;
+                  callActive = true;
+                  Serial.println(F("[CALL] ВЫЗОВ ОПЕРАТОРА"));
+                }
+              }
+            } else {
+              if (knockSeq) Serial.printf("[KNOCK] длинный звук %u мс — серия сброшена\n", (unsigned)dur);
+              knockSeq = 0;
+            }
+          } else if (dur > KNOCK_LONG_MS) {                        // долгий звук: не стук, фон подтягиваем
+            kEv = false;
+            knockSeq = 0;
+            knockBgDb = e - 6.0f;
+          }
+        }
+      }
 
       // прослушка: без постоянной составляющей, со своей громкостью
       float y = s - dcX + 0.995f * dcY;
@@ -917,9 +1003,8 @@ static void publishButtons() {
     "Spk-:"  TOPIC_BASE "cmd:SPK-|"
     "Mic+:"  TOPIC_BASE "cmd:MIC+|"
     "Mic-:"  TOPIC_BASE "cmd:MIC-|"
-    "Thr+:"  TOPIC_BASE "cmd:THR+|"
-    "Thr-:"  TOPIC_BASE "cmd:THR-|"
-    "VOX:"   TOPIC_BASE "cmd:VOX", 0, true);
+    "Knock+:" TOPIC_BASE "cmd:KNOCK+|"
+    "Knock-:" TOPIC_BASE "cmd:KNOCK-", 0, true);
 }
 
 static void printHelp() {
@@ -929,6 +1014,8 @@ static void printHelp() {
     "  REBOOT         перезагрузка\n"
     "  SPK+ / SPK-    громкость динамика (0..10)\n"
     "  MIC+ / MIC-    громкость прослушки (0..10, шаг 3 дБ)\n"
+    "  KNOCK+/KNOCK-  чувствительность стука (порог над фоном ∓3 дБ), knock 20 — точно\n"
+    "  CALL / HANGUP  вызов вручную / снять\n"
     "  THR+ / THR-    порог VOX ±3 дБ\n"
     "  VOX            VOX вкл/выкл\n"
     "  abs -30        порог VOX, dBFS\n"
@@ -960,6 +1047,11 @@ static void handleCommand(String line) {
   else if (cmd == "SPK-")                   { if (cfg.spkVol > 0)  cfg.spkVol--; }
   else if (cmd == "MIC+")                   { if (cfg.micVol < 10) cfg.micVol++; }
   else if (cmd == "MIC-")                   { if (cfg.micVol > 0)  cfg.micVol--; }
+  else if (cmd == "KNOCK+")                 knockDb = max(6.0f,  knockDb - 3);   // + = чувствительнее
+  else if (cmd == "KNOCK-")                 knockDb = min(45.0f, knockDb + 3);
+  else if (cmd == "KNOCK"     && hasArg)    knockDb = constrain(arg.toFloat(), 6.0f, 45.0f);
+  else if (cmd == "CALL")                   { callActive = true;  Serial.println(F("[CALL] вручную")); return; }
+  else if (cmd == "HANGUP")                 { callActive = false; Serial.println(F("[CALL] снят вручную")); return; }
   else if (cmd == "THR+")                   cfg.absDb += 3;
   else if (cmd == "THR-")                   cfg.absDb -= 3;
   else if (cmd == "VOX")                    cfg.voxOn = !cfg.voxOn;
@@ -1003,6 +1095,13 @@ static void scheduleNoise(int door, const char* why) {
 
 static void setupMqtt() {
   mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { handleCommand(String(p)); });
+  // оператор нажал кнопку пульта — вызов снят (дублирует снятие по UDP-голосу)
+  mqtt.subscribe("quest/radio/mic/state", [](const char* t, const char* p) {
+    if (callActive && strcasecmp(p, "ON") == 0) {
+      callActive = false;
+      Serial.println(F("[CALL] снят: кнопка оператора"));
+    }
+  });
 
   mqtt.subscribe(T_DOOR1, [](const char* t, const char* p) {
     if (strcasecmp(p, "OPEN") == 0) scheduleNoise(DOOR_TV, "дверь 1 (ТВ)");
@@ -1025,7 +1124,7 @@ static void setupMqtt() {
     Serial.println(F("[MQTT] connected"));
     publishAddress();
     publishButtons();
-    mqtt.publish(TOPIC_BASE "state", voxOpen ? "ON" : "OFF");
+    mqtt.publish(TOPIC_BASE "state", callActive ? "ON" : "OFF");
     publishInfo();
   };
   mqtt.begin();
@@ -1210,13 +1309,14 @@ void loop() {
     noiseRequest = true;
   }
 
-  // state: ON = игроки громко говорят. Сразу при смене + раз в 2 с (пульт по нему видит рацию)
-  static bool     lastVox   = false;
+  // state: ON = вызов оператора. Сразу при смене + раз в 2 с (пульт по нему видит рацию)
+  static bool     lastCall  = false;
   static uint32_t lastState = 0;
-  if (voxOpen != lastVox || now - lastState >= 2000) {
-    lastVox   = voxOpen;
+  if (callActive != lastCall || now - lastState >= 2000) {
+    if (callActive != lastCall) publishInfo();
+    lastCall  = callActive;
     lastState = now;
-    mqtt.publish(TOPIC_BASE "state", lastVox ? "ON" : "OFF");
+    mqtt.publish(TOPIC_BASE "state", lastCall ? "ON" : "OFF");
   }
 
   static uint32_t lastSlow = 0;
