@@ -43,6 +43,13 @@
 #include <Adafruit_NeoPixel.h>
 #include <PubSubClient.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+
+// Автооткат OTA: новая прошивка подтверждает себя только после Wi-Fi + MQTT,
+// иначе через ROLLBACK_TIMEOUT_MS откатывается на предыдущую.
+extern "C" bool verifyRollbackLater() { return true; }
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+bool otaPendingVerify = false;
 
 // ============================================================
 // КОНФИГУРАЦИЯ — СЕТЬ
@@ -121,7 +128,7 @@ IPAddress dns1    (192, 168, 8, 1);
 // Если данные на вертикальном куске заходят сверху — поставить 1.
 #define VERTICAL_REVERSED 0
 
-#define BRIGHTNESS   140
+#define BRIGHTNESS   210
 
 // ---- Тайминги ----
 #define BEAM_SPEED_MS    100   // летящая точка по горизонтали
@@ -919,6 +926,13 @@ void setup() {
 
   randomSeed(esp_random());
 
+  esp_ota_img_states_t otaState;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &otaState) == ESP_OK &&
+      otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+    otaPendingVerify = true;
+    Serial.println("[OTA] новая прошивка, ждём Wi-Fi + MQTT для подтверждения");
+  }
+
   pinMode(BUTTON_L_PIN, INPUT);   // сенсорная кнопка сама держит уровень, подтяжка не нужна
   pinMode(BUTTON_R_PIN, INPUT);
 
@@ -982,6 +996,17 @@ void loop() {
   wifiCheck();
   mqttCheck();
   mqttPublishPeriodic();
+
+  if (otaPendingVerify) {
+    if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+      esp_ota_mark_app_valid_cancel_rollback();
+      otaPendingVerify = false;
+      Serial.println("[OTA] прошивка подтверждена");
+    } else if (millis() > ROLLBACK_TIMEOUT_MS) {
+      Serial.println("[OTA] нет Wi-Fi/MQTT 5 мин — откат");
+      esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
+  }
 
   if (millis() - lastStatsTime >= STATS_PRINT_MS) {
     lastStatsTime = millis();
