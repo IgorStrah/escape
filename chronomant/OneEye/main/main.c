@@ -159,6 +159,10 @@ static volatile int   s_t_conv = 0, s_t_face = 0, s_t_eyes = 0;   // мс на �
 static const char *s_layout = "none";
 static char        s_sensor[16] = "none";
 
+// Режим наведения (/aim): камера в аппаратном JPEG, живой поток на :81/stream, анализ на паузе
+static camera_config_t s_cam_cfg;
+static volatile int s_aim = 0, s_aim_req = -1;
+
 static esp_err_t camera_try(const cam_pins_t *p)
 {
     camera_config_t c = {
@@ -177,6 +181,7 @@ static esp_err_t camera_try(const cam_pins_t *p)
         .grab_mode = CAMERA_GRAB_LATEST,
     };
     esp_camera_set_psram_mode(s_pdma);        // до init: камера ещё не запущена, просто запоминает режим
+    s_cam_cfg = c;                            // для режима наведения (переключение YUV ↔ JPEG)
     return esp_camera_init(&c);
 }
 
@@ -373,7 +378,70 @@ static void eyes_task(void *arg)
     }
 }
 
+// ---------- наведение по USB (UART0 = CH343): кадры JPEG в кабель, смотреть на компьютере tools/usbcam.py ----------
+// Команды строкой: "aim 1" — наведение (UART0 → 2 Мбит/с, журнал выключен, кадры: A5 5A 'J' 'P' + длина u32 LE + JPEG),
+// "aim 0" — обратно в игру (115200, журнал снова идёт).
+#define USBCAM_BAUD 2000000
+static void usbcam_task(void *arg)
+{
+    uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
+    char line[32];
+    int n = 0;
+    bool fast = false;
+    for (;;) {
+        uint8_t b[32];
+        int r = uart_read_bytes(UART_NUM_0, b, sizeof(b), s_aim ? 0 : pdMS_TO_TICKS(50));
+        for (int i = 0; i < r; i++) {
+            if (b[i] == '\n' || b[i] == '\r') {
+                line[n] = 0;
+                if (!strcmp(line, "aim 1")) s_aim_req = 1;
+                if (!strcmp(line, "aim 0")) s_aim_req = 0;
+                n = 0;
+            } else if (n < (int)sizeof(line) - 1) {
+                line[n++] = b[i];
+            }
+        }
+        if (s_aim && !fast) {                      // журнал гасим, скорость поднимаем
+            esp_log_level_set("*", ESP_LOG_NONE);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(200));
+            uart_set_baudrate(UART_NUM_0, USBCAM_BAUD);
+            fast = true;
+        } else if (!s_aim && fast) {
+            uart_wait_tx_done(UART_NUM_0, pdMS_TO_TICKS(200));
+            uart_set_baudrate(UART_NUM_0, 115200);
+            esp_log_level_set("*", ESP_LOG_INFO);
+            fast = false;
+        }
+        if (s_aim && fast) {
+            camera_fb_t *fb = esp_camera_fb_get();
+            if (!fb) continue;
+            if (fb->format == PIXFORMAT_JPEG) {
+                uint8_t hdr[8] = {0xA5, 0x5A, 'J', 'P', (uint8_t)fb->len, (uint8_t)(fb->len >> 8),
+                                  (uint8_t)(fb->len >> 16), (uint8_t)(fb->len >> 24)};
+                uart_write_bytes(UART_NUM_0, hdr, sizeof(hdr));
+                uart_write_bytes(UART_NUM_0, fb->buf, fb->len);
+            }
+            esp_camera_fb_return(fb);
+        }
+    }
+}
+
 static bool eyes_alive(void) { return s_eyes_us && esp_timer_get_time() - s_eyes_us < EYES_DEAD_US; }
+
+static void cam_clock(void);
+static bool measure_capture(void);
+static void aim_apply(int on)
+{
+    camera_config_t c = s_cam_cfg;
+    if (on) { c.pixel_format = PIXFORMAT_JPEG; c.jpeg_quality = 15; c.fb_count = 2; }
+    esp_err_t e = esp_camera_reconfigure(&c);
+    sensor_t *sn = esp_camera_sensor_get();
+    if (on && sn) { sn->set_vflip(sn, s_flip); sn->set_hmirror(sn, s_flip); }
+    if (!on) { cam_clock(); measure_capture(); }
+    s_aim = on;
+    ESP_LOGI(TAG, "наведение %s: %s", on ? "ВКЛ (JPEG, :81/stream)" : "выкл (анализ снова идёт)", esp_err_to_name(e));
+}
 
 static void gaze_task(void *arg)
 {
@@ -391,6 +459,8 @@ static void gaze_task(void *arg)
     int64_t fps_t0 = esp_timer_get_time();
 
     for (;;) {
+        if (s_aim_req >= 0) { int r = s_aim_req; s_aim_req = -1; if (r != s_aim) aim_apply(r); }
+        if (s_aim) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }   // наведение: кадры забирает поток
         camera_requests();
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) {
@@ -646,6 +716,56 @@ static esp_err_t h_ota(httpd_req_t *req)
     return ESP_OK;
 }
 
+#define PART_BOUNDARY "123456789000000000000987654321"
+static esp_err_t h_stream(httpd_req_t *req)
+{
+    if (!s_aim) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "aim mode off");
+    httpd_resp_set_type(req, "multipart/x-mixed-replace;boundary=" PART_BOUNDARY);
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    char part[128];
+    while (s_aim) {
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (!fb) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+        if (fb->format != PIXFORMAT_JPEG) { esp_camera_fb_return(fb); vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        int n = snprintf(part, sizeof(part), "\r\n--" PART_BOUNDARY "\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+                         (unsigned)fb->len);
+        esp_err_t r = httpd_resp_send_chunk(req, part, n);
+        if (r == ESP_OK) r = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+        esp_camera_fb_return(fb);
+        if (r != ESP_OK) break;
+    }
+    return ESP_OK;
+}
+
+// /aim — включить наведение и показать поток с перекрестием; /aim?off — вернуть игру
+static esp_err_t h_aim(httpd_req_t *req)
+{
+    char q[16] = "";
+    httpd_req_get_url_query_str(req, q, sizeof(q));
+    if (strstr(q, "off")) {
+        s_aim_req = 0;
+        httpd_resp_set_type(req, "text/html");
+        return httpd_resp_sendstr(req, "<meta charset=utf-8><body style='background:#111;color:#ddd;font-family:sans-serif'>"
+                                       "<h2>Наведение выключено — камера снова в игре</h2><a style=color:#8af href=/aim>включить снова</a>");
+    }
+    s_aim_req = 1;
+    static const char page[] =
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+        "<title>Наведение камеры</title><body style='margin:0;background:#111;color:#ddd;font-family:sans-serif'>"
+        "<div style='padding:8px'>Наведение: живое видео, анализ на паузе. "
+        "<a style='color:#fff;background:#a33;padding:4px 10px;text-decoration:none' href='/aim?off'>Готово — вернуть игру</a></div>"
+        "<div style='position:relative;max-width:960px'>"
+        "<img id=v style='width:100%;display:block'>"
+        // перекрестие и зона, где должна быть середина между глаз (ZONE ±30% ширины от центра)
+        "<div style='position:absolute;left:50%;top:0;bottom:0;border-left:1px solid #0f0'></div>"
+        "<div style='position:absolute;top:50%;left:0;right:0;border-top:1px solid #0f0'></div>"
+        "<div style='position:absolute;left:20%;right:20%;top:0;bottom:0;border-left:1px dashed #ff0;border-right:1px dashed #ff0'></div>"
+        "</div><div style='padding:8px;color:#888'>зелёный крест — центр кадра; жёлтые линии — зона, где должно быть лицо</div>"
+        "<script>setTimeout(()=>{v.src='//'+location.hostname+':81/stream'},1500)</script>";
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, page, sizeof(page) - 1);
+}
+
 static void web_start(void)
 {
     // :80 — страница, кадр, OTA
@@ -659,8 +779,21 @@ static void web_start(void)
             { .uri = "/capture", .method = HTTP_GET,  .handler = h_capture },
             { .uri = "/api/status", .method = HTTP_GET, .handler = h_status },
             { .uri = "/ota",     .method = HTTP_POST, .handler = h_ota },
+            { .uri = "/aim",     .method = HTTP_GET,  .handler = h_aim },
         };
         for (size_t i = 0; i < sizeof(u) / sizeof(u[0]); i++) httpd_register_uri_handler(srv, &u[i]);
+    }
+    // :81 — живой поток для наведения (отдельный сервер, чтобы видео не блокировало страницу)
+    httpd_config_t sc = HTTPD_DEFAULT_CONFIG();
+    sc.server_port = 81;
+    sc.ctrl_port = 32769;
+    sc.stack_size = 8192;
+    sc.max_open_sockets = 2;
+    sc.lru_purge_enable = true;
+    httpd_handle_t ss;
+    if (httpd_start(&ss, &sc) == ESP_OK) {
+        httpd_uri_t su = { .uri = "/stream", .method = HTTP_GET, .handler = h_stream };
+        httpd_register_uri_handler(ss, &su);
     }
     ESP_LOGI(TAG, "веб :80");
 }
@@ -744,7 +877,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             {"THR", &s_eye_thr, 1, 99}, {"BLINK", &s_blink_frames, 1, 10}, {"JERK", &s_jerk_max, 1, 255},
             {"CHECK", &s_face_check_ms, 0, 10000}, {"SHIFT", &s_shift_max, 5, 300}, {"BEST", &s_best_ms, 0, 0},
             {"BJERK", &s_blink_jerk, 1, 255}, {"CLK", &s_clk_req, 0, 8}, {"PDMA", &s_pdma_req, 0, 1},
-            {"FLIP", &s_flip_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
+            {"FLIP", &s_flip_req, 0, 1}, {"AIM", &s_aim_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
             {"SPIRAL", &s_spiral_ms, 0, 600000}, {"FINISH", &s_finished, 0, 1}, {"FINMS", &s_finish_ms, 0, 3600000},
         };
         char *sp = strchr(cmd, ' ');
@@ -813,6 +946,7 @@ void app_main(void)
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     xTaskCreatePinnedToCoreWithCaps(eyes_task, "eyes", 4096, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    xTaskCreatePinnedToCoreWithCaps(usbcam_task, "usbcam", 4096, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     wifi_start();
     if (mdns_init() == ESP_OK) {
         mdns_hostname_set(HOSTNAME);
