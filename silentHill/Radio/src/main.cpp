@@ -90,12 +90,12 @@ static const char* T_TV    = "quest/main/room0/info";   // ТВ: "... exit=OPEN 
 #define NOISE_VOLUME      0.9f     // помехи: доля от максимума, не зависит от Spk+/-
 
 // Вызов оператора стуком
-#define CALL_HISS_AMP     900      // шипение во время вызова (из 32768, ~-31 dBFS), умножается на Spk
+#define CALL_HISS_AMP     1800     // шипение во время вызова (из 32768, ~-25 dBFS), умножается на Spk
 #define KNOCK_BLOCK       80       // анализ стука блоками по 5 мс
 // Замеры на стенде (2026-10-27, тестовый скетч): удар — пик +6..+24 dBFS, "ядро" (в пределах 10 дБ от пика) 10–30 мс;
 // голос — пик -7..-2 dBFS, ядро 105–760 мс. Стук = пик >= knockAbs И ядро <= KNOCK_CORE_MS.
 // Записи 2026-10-28 (сырой звук): речь+музыка рядом — пик до -1, взял/поставил корпус — до +9 (одиночные),
-// стук +9..+24 → порог +6. Плюс ритм: 3 удара с ровными промежутками (KNOCK_RHYTHM).
+// стук +9..+24 → порог +6, на стенде аккуратный стук тоже звал → +12. Плюс ритм: 3 удара с ровными промежутками (KNOCK_RHYTHM).
 #define KNOCK_CORE_MS     40       // ядро удара короче этого; длиннее — голос/музыка, сбрасывает серию
 #define KNOCK_LONG_MS     400      // звук длиннее — принудительно закрываем событие и подстраиваем фон
 #define KNOCK_ECHO_MS     250      // отголоски звона корпуса: звук в первые 250 мс после начала удара — тот же удар
@@ -153,7 +153,7 @@ static volatile bool     callActive   = false;  // вызов оператора
 static volatile uint8_t  knockSeq     = 0;      // стуков в текущей серии
 static volatile float    knockBgDb    = -100.0f;
 static float             knockDb      = 20.0f;  // начало удара: громче фона на столько дБ
-static float             knockAbs     = 6.0f;   // пик удара не тише этого, dBFS (NVS "kth", калибруется KNOCKCAL)
+static float             knockAbs     = 12.0f;  // пик удара не тише этого, dBFS (NVS "kth", калибруется KNOCKCAL)
 static volatile uint32_t calUntil     = 0;      // калибровка идёт до этого millis(), 0 = нет
 static volatile uint8_t  calN         = 0;      // ударов записано
 static float             calPeaks[16];
