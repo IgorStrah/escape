@@ -93,12 +93,15 @@ static const char* T_TV    = "quest/main/room0/info";   // ТВ: "... exit=OPEN 
 #define CALL_HISS_AMP     900      // шипение во время вызова (из 32768, ~-31 dBFS), умножается на Spk
 #define KNOCK_BLOCK       80       // анализ стука блоками по 5 мс
 // Замеры на стенде (2026-10-27, тестовый скетч): удар — пик +6..+24 dBFS, "ядро" (в пределах 10 дБ от пика) 10–30 мс;
-// голос — пик -7..-2 dBFS, ядро 105–760 мс. Стук = пик >= knockAbs (0) И ядро <= KNOCK_CORE_MS.
+// голос — пик -7..-2 dBFS, ядро 105–760 мс. Стук = пик >= knockAbs И ядро <= KNOCK_CORE_MS.
+// Записи 2026-10-28 (сырой звук): речь+музыка рядом — пик до -1, взял/поставил корпус — до +9 (одиночные),
+// стук +9..+24 → порог +6. Плюс ритм: 3 удара с ровными промежутками (KNOCK_RHYTHM).
 #define KNOCK_CORE_MS     40       // ядро удара короче этого; длиннее — голос/музыка, сбрасывает серию
 #define KNOCK_LONG_MS     400      // звук длиннее — принудительно закрываем событие и подстраиваем фон
 #define KNOCK_ECHO_MS     250      // отголоски звона корпуса: звук в первые 250 мс после начала удара — тот же удар
 #define KNOCK_EV_BLOCKS   (KNOCK_LONG_MS / 5 + 1)
 #define KNOCK_MAX_GAP_MS  1500     // дальше — серия начинается заново
+#define KNOCK_RHYTHM      0.5f     // промежутки в серии отличаются не больше чем на 50% от большего
 #define KNOCK_CAL_MS      10000    // калибровка: столько слушаем удары
 #define KNOCK_CAL_MARGIN  6.0f     // порог = слабый удар калибровки (20-й процентиль) минус столько дБ
 #define KNOCK_COUNT       3
@@ -150,7 +153,7 @@ static volatile bool     callActive   = false;  // вызов оператора
 static volatile uint8_t  knockSeq     = 0;      // стуков в текущей серии
 static volatile float    knockBgDb    = -100.0f;
 static float             knockDb      = 20.0f;  // начало удара: громче фона на столько дБ
-static float             knockAbs     = 0.0f;   // пик удара не тише этого, dBFS (NVS "kpk", калибруется KNOCKCAL)
+static float             knockAbs     = 6.0f;   // пик удара не тише этого, dBFS (NVS "kth", калибруется KNOCKCAL)
 static volatile uint32_t calUntil     = 0;      // калибровка идёт до этого millis(), 0 = нет
 static volatile uint8_t  calN         = 0;      // ударов записано
 static float             calPeaks[16];
@@ -548,14 +551,14 @@ static void cfgLoad() {
     prefs.getBytes("cfg", &c, sizeof(Cfg));
     if (c.version == CFG_DEFAULTS.version) cfg = c;
   }
-  knockAbs = prefs.getFloat("kpk", knockAbs);     // "kpk": старый порог "kabs" мерился по обрезанному сигналу
+  knockAbs = prefs.getFloat("kth", knockAbs);     // "kth": старый "kpk"=0 стоял вровень с громкой речью
   prefs.end();
 }
 
 static void cfgSave() {
   prefs.begin("radio", false);
   prefs.putBytes("cfg", &cfg, sizeof(Cfg));
-  prefs.putFloat("kpk", knockAbs);
+  prefs.putFloat("kth", knockAbs);
   prefs.end();
 }
 
@@ -712,6 +715,7 @@ void micTask(void* arg) {
   float    kPeak = -100, kAcc = 0;
   float    kEvE[KNOCK_EV_BLOCKS];          // уровни блоков текущего звука — для длины "ядра"
   uint32_t kLastKnock = 0, kHitStart = 0;  // начало последнего удара — от него отсчитываем отголоски
+  uint32_t kPrevGap = 0;                   // промежуток между предыдущими ударами серии — для ритма
 
   for (;;) {
     size_t n = 0;
@@ -775,7 +779,15 @@ void micTask(void* arg) {
               knockSeq = 0;
             } else {
               uint32_t gap = startMs - kLastKnock;
-              knockSeq   = (knockSeq == 0 || gap > KNOCK_MAX_GAP_MS) ? 1 : knockSeq + 1;
+              if (knockSeq == 0 || gap > KNOCK_MAX_GAP_MS) {
+                knockSeq = 1;
+              } else if (knockSeq >= 2 && fabsf((float)gap - kPrevGap) > KNOCK_RHYTHM * max(gap, kPrevGap)) {
+                Serial.printf("[KNOCK] не в ритм (%u / %u мс) — серия с прошлого удара\n", (unsigned)kPrevGap, (unsigned)gap);
+                knockSeq = 2;                                      // прошлый удар + этот — новая серия
+              } else {
+                knockSeq++;
+              }
+              kPrevGap   = gap;
               kLastKnock = startMs;
               kHitStart  = startMs;
               Serial.printf("[KNOCK] %u/%d пик %.0f ядро %u мс фон %.0f\n", (unsigned)knockSeq, KNOCK_COUNT,
