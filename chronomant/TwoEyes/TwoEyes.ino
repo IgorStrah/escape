@@ -26,8 +26,8 @@
 //   SCL   ->   GPIO4   (SCK, общий)
 //   SDA   ->   GPIO6   (MOSI, общий)
 //   DC    ->   GPIO5   (общий)
-//   RES   ->   GPIO3   (общий)
-//   CS    ->   GPIO7 / GPIO10 (какой из них левый — см. FLIP ниже)
+//   RES   ->   GPIO10  (общий)
+//   CS    ->   GPIO7 / GPIO8 (какой из них левый — см. FLIP ниже)
 //   BLK   ->   3V3 или не подключать (подсветка всегда горит)
 // Провод к Рунам (S3), три жилы:
 //   C3 GPIO1 (RX) <- S3 GPIO21 (TX)
@@ -36,22 +36,23 @@
 //   GND — общий
 // EN на этой плате не выведен: зависание лечит сторожевой таймер (loop не вернулся 5 с — перезагрузка),
 // загрузчик — командой B (программно, без ножки GPIO9; ROM слушает GPIO20/21).
-// GPIO2/8/9 — ножки загрузки C3, под экраны их не берём.
+// GPIO2/9 — ножки загрузки C3, не трогаем. GPIO8 (CS) тоже ножка загрузки, но мешает только при GPIO9 = 0;
+// на SuperMini на нём синий светодиод — будет помигивать в такт кадрам.
 #include <Adafruit_Monster_Eyes.h>
 #include "soc/rtc_cntl_reg.h"
 
 #define TFT_SCK   4
 #define TFT_MOSI  6
 #define TFT_DC    5
-#define TFT_RST   3
+#define TFT_RST   10
 // FLIP 1 — если сборку глаз поставят вверх ногами: картинка на 180°, левый/правый экраны меняются местами
-#define FLIP      0
+#define FLIP      1
 #if FLIP
-#define TFT_CS_L  10
+#define TFT_CS_L  8
 #define TFT_CS_R  7
 #else
 #define TFT_CS_L  7
-#define TFT_CS_R  10
+#define TFT_CS_R  8
 #endif
 #define TFT_W     240
 #define TFT_H     240
