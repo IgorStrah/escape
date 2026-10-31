@@ -25,7 +25,11 @@
 #include <Fonts/FreeMonoBold12pt7b.h>
 #include <Fonts/FreeMonoBold24pt7b.h>
 #include "strokes.h"
-#include "comic.h"
+#include "hints.h"
+#include <algorithm>
+#ifdef WITH_BEACONS
+#include <NimBLEDevice.h>
+#endif
 // Сеть, OTA и MQTT только при -DWITH_NET (env esp32-c3/ota); env esp32 - только экран
 #ifdef WITH_NET
 #include <WiFi.h>
@@ -507,26 +511,222 @@ void handwritingScene() {
   display->powerOff();
 }
 
-// Комикс-подсказка: 4 страницы по одной, книжная ориентация (экран повёрнут на 90°).
-// Каждая страница: мягкая очистка, рисование несколькими перьями, пауза.
-int comicPens = 6;
-float inkComic = 80;
+// Подсказки: картинка не пишется пером, а проявляется - вся сразу, сначала редкими
+// точками, потом тонкой линией, потом всё толще. Два слоя: сначала сама сцена,
+// потом поверх неё подсказка. Каждая ступень - одно быстрое обновление экрана (~0.4 с).
 uint8_t bookRotation = 1;        // 1 или 3 - в какую сторону повёрнут экран в книге
-uint32_t pageHoldMs = 3000;      // сколько страница висит перед следующей
+uint32_t pageHoldMs = 3000;      // сколько картинка висит перед следующей (демо)
+uint32_t layerPauseMs = 400;     // пауза между сценой и подсказкой
+
+struct DevelopStep { uint8_t every; uint8_t width; };  // точка через every px, толщина 1-3
+const DevelopStep DEVELOP_BASE[] = {{4, 1}, {1, 1}, {1, 2}, {1, 3}};
+const DevelopStep DEVELOP_TOP[] = {{3, 1}, {1, 1}, {1, 3}};
+
+// Все штрихи слоя одной ступенью проявления
+void inkAll(const int16_t* pts, size_t n, const DevelopStep& st) {
+  for (size_t i = 0; i + 3 < n; i += 2) {
+    if (pts[i] == PEN_UP || pts[i + 2] == PEN_UP) continue;
+    float ax = pts[i], ay = pts[i + 1], dx = pts[i + 2] - ax, dy = pts[i + 3] - ay;
+    int len = max(1, (int)lroundf(hypotf(dx, dy)));
+    for (int t = 0; t <= len; t++) {
+      // Шаг точек привязан к координатам, а не к началу отрезка: на стыках нет сгустков
+      int16_t x = lroundf(ax + dx * t / len), y = lroundf(ay + dy * t / len);
+      if ((x + y) % st.every) continue;
+      if (st.width >= 3) display->fillCircle(x, y, 1, GxEPD_BLACK);
+      else {
+        display->drawPixel(x, y, GxEPD_BLACK);
+        if (st.width == 2) display->drawPixel(x + 1, y, GxEPD_BLACK);
+      }
+    }
+  }
+}
+
+template <size_t N>
+void developLayer(const int16_t* pts, size_t n, const DevelopStep (&steps)[N]) {
+  for (const DevelopStep& st : steps) {
+    inkAll(pts, n, st);
+    display->display(true);
+  }
+}
+
+// Залить белым многоугольники (то, что подсказка закрывает собой, например ладонь)
+void eraseAll(const int16_t* pts, size_t n) {
+  for (size_t from = 0; from < n;) {
+    size_t to = from;
+    while (to < n && pts[to] != PEN_UP) to += 2;
+    int cnt = (to - from) / 2;
+    if (cnt >= 3) {
+      int16_t y0 = INT16_MAX, y1 = INT16_MIN;
+      for (int k = 0; k < cnt; k++) { y0 = min(y0, pts[from + 2 * k + 1]); y1 = max(y1, pts[from + 2 * k + 1]); }
+      int16_t xs[64];
+      for (int16_t y = y0; y <= y1; y++) {   // построчно: точки пересечения с рёбрами, заливка между парами
+        int m = 0;
+        for (int k = 0; k < cnt && m < 64; k++) {
+          int16_t ax = pts[from + 2 * k], ay = pts[from + 2 * k + 1];
+          int j = (k + 1) % cnt;
+          int16_t bx = pts[from + 2 * j], by = pts[from + 2 * j + 1];
+          if ((ay <= y) != (by <= y)) xs[m++] = ax + (int32_t)(y - ay) * (bx - ax) / (by - ay);
+        }
+        std::sort(xs, xs + m);
+        for (int k = 0; k + 1 < m; k += 2) display->drawFastHLine(xs[k], y, xs[k + 1] - xs[k] + 1, GxEPD_WHITE);
+      }
+    }
+    from = to + 2;
+  }
+}
+
+struct Hint {
+  const char* id;            // маячок задания bk:<id>
+  const int16_t* base; size_t nBase;
+  const int16_t* top; size_t nTop;
+  const int16_t* erase; size_t nErase;
+};
+#define HINT(id, NAME) {id, NAME##_BASE, NAME##_BASE_len, NAME##_TOP, NAME##_TOP_len, NAME##_ERASE, NAME##_ERASE_len}
+// У одного маячка может быть несколько картинок подряд - они сменяют друг друга, пока книга рядом
+const Hint HINTS[] = {
+  HINT("lights", HINT_LIGHTS),
+  HINT("scales", HINT_SCALES),
+  HINT("masks", HINT_MASKS),
+  HINT("candlestermo", HINT_CANDLES),
+  HINT("candlestermo", HINT_PELTIER),
+};
+const size_t N_HINTS = sizeof(HINTS) / sizeof(HINTS[0]);
+
+void developHint(const Hint& h) {
+  uint32_t t0 = millis();
+  display->setRotation(bookRotation);
+  clearToWhite();
+  display->setFullWindow();
+  developLayer(h.base, h.nBase, DEVELOP_BASE);
+  uint32_t t1 = millis();
+  delay(layerPauseMs);
+  eraseAll(h.erase, h.nErase);           // уходит на экран вместе с первой ступенью подсказки
+  developLayer(h.top, h.nTop, DEVELOP_TOP);
+  display->powerOff();
+  Serial.printf("  сцена за %lu мс, вся картинка за %lu мс\n", t1 - t0, millis() - t0);
+}
+
+// Демо: все подсказки по очереди; demoLoop - крутить по кругу без остановки ('x' - вкл/выкл).
+// В книге с маячками демо по кругу выключено - картинку выбирает ближайшее задание.
+#ifdef WITH_BEACONS
+bool demoLoop = false;
+#else
+bool demoLoop = true;
+#endif
 
 void comicScene() {
-  Serial.printf("Комикс: %d перьев, чернил %.0f px, поворот %d\n", comicPens, inkComic, bookRotation);
-  display->setRotation(bookRotation);
-  const int16_t* pages[] = {COMIC_P1, COMIC_P2, COMIC_P3, COMIC_P4};
-  const size_t lens[] = {COMIC_P1_len, COMIC_P2_len, COMIC_P3_len, COMIC_P4_len};
-  for (int k = 0; k < 4; k++) {
+  for (size_t k = 0; k < N_HINTS; k++) {
     if (k) delay(pageHoldMs);
-    clearToWhite();
-    Serial.printf("Страница %d\n", k + 1);
-    playMulti(pages[k], lens[k], comicPens, inkComic);
+    Serial.printf("Подсказка %s\n", HINTS[k].id);
+    developHint(HINTS[k]);
   }
-  display->powerOff();
 }
+
+#ifdef WITH_BEACONS
+// ---------- Маячки заданий ----------
+// Платы заданий шлют BLE-маячок с именем bk:<id> (chronomant/lib/BookBeacon) на минимальной
+// мощности - его слышно только вплотную. Логика (см. BookBeaconTest/README.md):
+//   услышала bk:<id> при любом уровне -> подсказка этого задания;
+//   слышно два сразу -> берём более сильный (сглаженный RSSI);
+//   LOST_MS без сигнала -> подсказка гаснет (страница белеет).
+#define MAX_BEACONS 8
+#define LOST_MS     3500
+#define EMA_K       0.3f       // сглаживание ~3 пакета
+uint32_t nextPicMs = 8000;     // у задания с несколькими картинками - через сколько показать следующую
+
+struct Beacon { char id[16]; float ema; uint32_t seenMs; };
+static Beacon beacons[MAX_BEACONS];
+static int nBeacons = 0;
+static portMUX_TYPE beaconMux = portMUX_INITIALIZER_UNLOCKED;
+
+class ScanCb : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* dev) override {
+    std::string name = dev->getName();
+    if (name.rfind("bk:", 0) != 0) return;
+    const char* id = name.c_str() + 3;
+    int rssi = dev->getRSSI();
+    portENTER_CRITICAL(&beaconMux);
+    int i = 0;
+    while (i < nBeacons && strcmp(beacons[i].id, id) != 0) i++;
+    if (i == nBeacons && nBeacons < MAX_BEACONS) {
+      strlcpy(beacons[i].id, id, sizeof(beacons[i].id));
+      beacons[i].seenMs = 0;
+      nBeacons++;
+    }
+    if (i < nBeacons) {
+      Beacon& b = beacons[i];
+      if (millis() - b.seenMs > LOST_MS) b.ema = rssi;   // вернулся после пропажи - с чистого листа
+      b.ema += EMA_K * (rssi - b.ema);
+      b.seenMs = millis();
+    }
+    portEXIT_CRITICAL(&beaconMux);
+  }
+} scanCb;
+
+void beaconsBegin() {
+  NimBLEDevice::init("");
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->setScanCallbacks(&scanCb, true);   // true - каждый пакет, не только первый
+  scan->setActiveScan(false);
+  scan->setInterval(100);
+  scan->setWindow(100);                    // слушаем непрерывно
+  scan->setDuplicateFilter(false);
+  scan->start(0, false, true);             // 0 - без конца
+}
+
+// Ближайшее слышимое задание или "" если рядом ничего
+void nearestTask(char* out, size_t len) {
+  out[0] = 0;
+  float best = -1000;
+  uint32_t now = millis();
+  portENTER_CRITICAL(&beaconMux);
+  for (int i = 0; i < nBeacons; i++)
+    if (now - beacons[i].seenMs < LOST_MS && beacons[i].ema > best) {
+      best = beacons[i].ema;
+      strlcpy(out, beacons[i].id, len);
+    }
+  portEXIT_CRITICAL(&beaconMux);
+}
+
+// Следующая картинка задания id после from (по кругу); -1 если у задания картинок нет
+int nextHintOf(const char* id, int from) {
+  for (size_t k = 1; k <= N_HINTS; k++) {
+    int j = (from + k) % N_HINTS;
+    if (strcmp(HINTS[j].id, id) == 0) return j;
+  }
+  return -1;
+}
+
+void bookLoop() {
+  static char shownTask[16] = "";
+  static int shownHint = -1;
+  static uint32_t shownMs = 0;
+  char task[16];
+  nearestTask(task, sizeof(task));
+
+  if (strcmp(task, shownTask) != 0) {
+    if (task[0]) Serial.printf("Рядом задание %s\n", task);
+    else Serial.println("Рядом ничего - страница белеет");
+    strlcpy(shownTask, task, sizeof(shownTask));
+    shownHint = -1;
+    if (!task[0]) {
+      display->setRotation(bookRotation);
+      clearToWhite();
+      display->powerOff();
+      return;
+    }
+  } else if (!task[0] || shownHint < 0 || millis() - shownMs < nextPicMs) {
+    return;
+  }
+  // Новое задание - его первая картинка; то же задание - следующая, если их несколько
+  int k = nextHintOf(task, shownHint < 0 ? N_HINTS - 1 : shownHint);
+  if (k < 0) { Serial.printf("  для %s картинки нет\n", task); shownHint = -2; return; }
+  if (k == shownHint) { shownMs = millis(); return; }   // картинка одна - уже на экране
+  shownHint = k;
+  developHint(HINTS[k]);
+  shownMs = millis();
+}
+#endif
 
 void applySpiSpeed() {
   display->epd2.selectSPI(SPI, SPISettings(spiHz, MSBFIRST, SPI_MODE0));
@@ -607,7 +807,7 @@ void letterScene() {
 }
 
 void printHelp() {
-  Serial.println("\nКоманды: d - проверка линий, w - белый, b - чёрный, t - тест, a - анимация, h - рукопись, g - комикс, p - число перьев, r - перевернуть книгу, m - режим кадра, c - мягкая/полная очистка, +/- чернил за кадр, s - скорость SPI, l - буквы по одной (скорость режимов)");
+  Serial.println("\nКоманды: d - проверка линий, w - белый, b - чёрный, t - тест, a - анимация, h - рукопись, g - подсказки (проявление), x - подсказки по кругу вкл/выкл, r - перевернуть книгу, m - режим кадра, c - мягкая/полная очистка, +/- чернил за кадр, s - скорость SPI, l - буквы по одной (скорость режимов)");
 }
 
 #ifdef WITH_NET
@@ -703,7 +903,14 @@ void setup() {
   Serial.printf("Свободно в куче: %u, крупнейший блок: %u (теневой буфер %u уже взят в init)\n",
                 ESP.getFreeHeap(), ESP.getMaxAllocHeap(), 920 * 680 / 8);
   applySpiSpeed();
+#ifdef WITH_BEACONS
+  display->setRotation(bookRotation);
+  clearToWhite();          // книга ждёт задание с чистой страницей
+  display->powerOff();
+  beaconsBegin();
+#else
   comicScene();
+#endif
   printHelp();
 }
 
@@ -711,7 +918,15 @@ void loop() {
 #ifdef WITH_NET
   netLoop();
 #endif
-  if (!Serial.available()) { delay(5); return; }
+  if (!Serial.available()) {
+    if (demoLoop) { delay(pageHoldMs); comicScene(); }
+#ifdef WITH_BEACONS
+    else { bookLoop(); delay(50); }
+#else
+    else delay(5);
+#endif
+    return;
+  }
   char c = Serial.read();
   switch (c) {
     case 'd': lineTest(); break;
@@ -722,13 +937,13 @@ void loop() {
     case 'h': handwritingScene(); break;
     case 'g': comicScene(); break;
     case 'l': letterScene(); break;
+    case 'x':
+      demoLoop = !demoLoop;
+      Serial.printf("Подсказки по кругу: %s\n", demoLoop ? "да" : "нет");
+      break;
     case 'r':
       bookRotation = bookRotation == 1 ? 3 : 1;
       Serial.printf("Поворот книги: %d (перезапусти 'g')\n", bookRotation);
-      break;
-    case 'p':
-      comicPens = comicPens % MAX_PENS + 1;
-      Serial.printf("Перьев в комиксе: %d\n", comicPens);
       break;
     case 'c':
       softClear = !softClear;
