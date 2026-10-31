@@ -37,12 +37,20 @@
  */
 
 #include <Arduino.h>
+#include <BookBeacon.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <PubSubClient.h>
 #include <HX711.h>
 #include <math.h>
 #include <Preferences.h>
+#include "esp_ota_ops.h"
+
+// Автооткат OTA: новая прошивка подтверждает себя только после Wi-Fi + MQTT,
+// иначе через ROLLBACK_TIMEOUT_MS откатывается на предыдущую.
+extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+static bool otaPendingVerify = false;
 
 // ============================================================
 // КОНФИГУРАЦИЯ
@@ -372,6 +380,14 @@ void cmdForceDone() {
 // ==================== SETUP ====================
 void setup() {
   Serial.begin(115200);
+  bookBeaconBegin("scales");   // книга-подсказка узнаёт задание по маячку
+
+  esp_ota_img_states_t otaState;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &otaState) == ESP_OK &&
+      otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+    otaPendingVerify = true;
+    Serial.println("[OTA] новая прошивка, ждём Wi-Fi + MQTT для подтверждения");
+  }
   delay(2000);
 
   Serial.println();
@@ -428,4 +444,15 @@ void loop() {
   wifiCheck();
   mqttCheck();
   mqttPublishPeriodic();
+
+  if (otaPendingVerify) {
+    if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
+      esp_ota_mark_app_valid_cancel_rollback();
+      otaPendingVerify = false;
+      Serial.println("[OTA] прошивка подтверждена");
+    } else if (millis() > ROLLBACK_TIMEOUT_MS) {
+      Serial.println("[OTA] нет Wi-Fi/MQTT 5 мин — откат");
+      esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
+  }
 }

@@ -19,6 +19,7 @@
  * Кнопки: New (новая раскладка сейчас), Stop (всё выкл), Start (продолжить игру).
  */
 #include <Arduino.h>
+#include <BookBeacon.h>
 #include <WiFi.h>
 #include <Wire.h>
 #include <ArduinoOTA.h>
@@ -373,6 +374,7 @@ void setup() {
     g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
   }
   Serial.begin(115200);
+  bookBeaconBegin("peltier");   // книга-подсказка узнаёт задание по маячку
   delay(300);
   Serial.println(F("\n=== PELTIER game (chronomage/peltier) ==="));
 

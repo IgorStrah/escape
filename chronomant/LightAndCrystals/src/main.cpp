@@ -39,6 +39,7 @@
  */
 
 #include <Arduino.h>
+#include <BookBeacon.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <Adafruit_NeoPixel.h>
@@ -875,6 +876,7 @@ void setup() {
     g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
   }
   Serial.begin(115200);
+  bookBeaconBegin("lights");   // книга-подсказка узнаёт задание по маячку
   delay(2000);
 
   randomSeed(esp_random());
