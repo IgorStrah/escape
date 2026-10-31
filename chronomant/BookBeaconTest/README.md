@@ -16,7 +16,7 @@
   | id        | плата (папка)      | хаб                         |
   |-----------|--------------------|-----------------------------|
   | `lights`  | LightAndCrystals   | chronomage/roomlight + crystals |
-  | `peltier` | Peltier            | chronomage/peltier          |
+  | `candlestermo` | Peltier (OTA chrono-candlestermo) | chronomage/candlestermo |
   | `masks`   | CandleAndMask      | chronomage/masks + candles  |
   | `scales`  | Scales             | chronomage/scales           |
 

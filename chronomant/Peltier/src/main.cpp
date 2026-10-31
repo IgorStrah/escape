@@ -1,11 +1,11 @@
 /*
- * ПЛАСТИНЫ ПЕЛЬТЬЕ — хрономаг (chronomage/peltier)
+ * ПЛАСТИНЫ ПЕЛЬТЬЕ — хрономаг (chronomage/candlestermo, плата Peltier)
  * ESP32-C3 + PCA9685 (I2C SDA=4, SCL=5, 0x40) → 8× BTS7960. Блок 12 В / 50 А.
- * Wi-Fi weasgley, MQTT quest-hub.local, OTA esp-a31438 / chrono, автооткат.
+ * Wi-Fi weasgley, MQTT quest-hub.local, OTA chrono-candlestermo / chrono, автооткат.
  *
  * Игра:
  *   - каждый круг хаба (quest/chronomage/cycle/start) — новая случайная раскладка:
- *     3 тёплых, 5 холодных. Раскладка → quest/chronomage/peltier/pattern (retained),
+ *     3 тёплых, 5 холодных. Раскладка → quest/chronomage/candlestermo/pattern (retained),
  *     8 символов, позиция 1..8 слева направо, '1' = тёплая. Сканер свечей сравнивает с ней.
  *   - пластина, сменившая сторону: оба канала 0 → BREAK_MS → 100 % на 3 с →
  *     30 % на 5 с → держим: тёплая 7 %, холодная 15 %.
@@ -34,8 +34,8 @@
 extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
 static bool g_ota_pending = false;
 
-#define OTA_HOSTNAME "esp-a31438"
-#define TOPIC_BASE   "quest/chronomage/peltier/"
+#define OTA_HOSTNAME "chrono-candlestermo"
+#define TOPIC_BASE   "quest/chronomage/candlestermo/"
 #define T_CYCLE      "quest/chronomage/cycle/start"
 #define T_LOCK       "quest/chronomage/lock/state"
 
@@ -374,9 +374,9 @@ void setup() {
     g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
   }
   Serial.begin(115200);
-  bookBeaconBegin("peltier");   // книга-подсказка узнаёт задание по маячку
+  bookBeaconBegin("candlestermo");   // книга-подсказка узнаёт задание по маячку
   delay(300);
-  Serial.println(F("\n=== PELTIER game (chronomage/peltier) ==="));
+  Serial.println(F("\n=== PELTIER game (chronomage/candlestermo) ==="));
 
   for (int i = 0; i < N_PLATES; i++) plates[i] = { S_OFF, P_OFF, 0, 0 };
   pcaOk = pcaInit();                                  // первым делом — всё выключено
