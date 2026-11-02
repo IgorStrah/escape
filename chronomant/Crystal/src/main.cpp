@@ -30,7 +30,8 @@
  *           MIN c (абсолютный порог, 100), PERIOD мс (2000), FLOOR % (30),
  *           TOL доля (0.06), SAT степень насыщенности (2), DIFF (90), RAW 0|1
  *           EXP 1 — эксперимент: ровный свет, 4 раза/с пара замеров «горит/погашена»
- *           (строки EXP в порт), EXP 2 — то же при всегда погашенной ленте, EXP 0 — игра
+ *           (строки EXP в порт), EXP 2 — то же при всегда погашенной ленте,
+ *           EXP 3 — лента горит и не гаснет вовсе (только L), EXP 0 — игра
  *   Те же команды — в мониторе порта (115200). N/BRI/COLOR/GAIN/TIME/BRIGHT/DIFF/MIN/PERIOD/FLOOR
  *   помнятся после перезагрузки.
  */
@@ -85,7 +86,7 @@ static int   g_pre    = 0;       // мкс между «погасить лен�
 static int   g_period = 2000;    // мс, цикл пульса; на дне — пауза с замерами
 static int   g_floor  = 30;      // %, нижняя яркость пульса
 static int   g_min    = 100;     // абсолютный порог C: ниже — никогда не источник
-static int   g_exp    = 0;       // эксперимент: 0 — игра, 1 — пары «горит/погашена», 2 — лента всегда погашена
+static int   g_exp    = 0;       // эксперимент: 0 — игра, 1 — пары «горит/погашена», 2 — лента всегда погашена, 3 — горит, не гаснет никогда
 
 // ---- цвет кристалла ----
 static uint8_t  cur[3] = {255, 160, 0};          // что горит сейчас (жёлтый)
@@ -280,11 +281,16 @@ static void expTick() {
   if (millis() - last < 250) return;
   last = millis();
   uint16_t L[4] = {0, 0, 0, 0}, D[4];
-  if (g_exp == 1) { showCur(); delay(2); if (!sampleOne(L)) return; }
-  strip.clear(); strip.show();
-  bool ok = sampleOne(D);
-  showCur();
-  if (!ok) return;
+  if (g_exp == 3) {                                           // без гашения: только L, D = 0
+    if (!sampleOne(L)) return;
+    D[0] = D[1] = D[2] = D[3] = 0;
+  } else {
+    if (g_exp == 1) { showCur(); delay(2); if (!sampleOne(L)) return; }
+    strip.clear(); strip.show();
+    bool ok = sampleOne(D);
+    showCur();
+    if (!ok) return;
+  }
   Serial.printf("EXP %lu L %u,%u,%u,%u D %u,%u,%u,%u\n", (unsigned long)millis(),
                 L[0], L[1], L[2], L[3], D[0], D[1], D[2], D[3]);
 }
@@ -317,14 +323,14 @@ static void handleCmd(String s) {
   else if (k == "BRIGHT" && v > 0)  { g_bright = v; prefs.putFloat("bright", g_bright); }
   else if (k == "TOL"    && v > 0)  g_tol = v;
   else if (k == "PRE"    && v >= 0) g_pre = v;
-  else if (k == "EXP"    && v >= 0) { g_exp = constrain((int)v, 0, 2); showCur(); }
+  else if (k == "EXP"    && v >= 0) { g_exp = constrain((int)v, 0, 3); showCur(); }
   else if (k == "MIN"    && v >= 0) { g_min = v; prefs.putInt("min", g_min); }
   else if (k == "PERIOD" && v >= 300) { g_period = v; prefs.putInt("period", g_period); }
   else if (k == "FLOOR"  && v >= 0) { g_floor = constrain((int)v, 0, 100); prefs.putInt("floor", g_floor); }
   else if (k == "DIFF"   && v >= 0) { g_diff = v; prefs.putInt("diff", g_diff); }
   else if (k == "SAT"    && v > 0)  g_sat = v;
   else if (k == "RAW")              g_raw = v > 0;
-  else { Serial.println(F("? COLOR r g b, BRI, N, GAIN 1|4|16|64, TIME мс, BRIGHT k, MIN c, PERIOD мс, FLOOR %, TOL, SAT, DIFF, RAW 0|1, EXP 0|1|2")); return; }
+  else { Serial.println(F("? COLOR r g b, BRI, N, GAIN 1|4|16|64, TIME мс, BRIGHT k, MIN c, PERIOD мс, FLOOR %, TOL, SAT, DIFF, RAW 0|1, EXP 0|1|2|3")); return; }
   char b[64];
   snprintf(b, sizeof(b), "n%d bri%d g%d t%.1f br%.1f min%d per%d fl%d d%d", g_n, g_bri, g_gain, g_timeMs, g_bright, g_min, g_period, g_floor, g_diff);
   Serial.printf("ok: %s\n", b);
