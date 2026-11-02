@@ -31,7 +31,8 @@
  *           TOL доля (0.06), SAT степень насыщенности (2), DIFF (90), RAW 0|1
  *           EXP 1 — эксперимент: ровный свет, 4 раза/с пара замеров «горит/погашена»
  *           (строки EXP в порт), EXP 2 — то же при всегда погашенной ленте,
- *           EXP 3 — лента горит и не гаснет вовсе (только L), EXP 0 — игра
+ *           EXP 3 — лента горит и не гаснет вовсе (только L), EXP 0 — игра;
+ *           строки EXP идут и в порт, и в quest/chronomage/crystal/exp
  *   Те же команды — в мониторе порта (115200). N/BRI/COLOR/GAIN/TIME/BRIGHT/DIFF/MIN/PERIOD/FLOOR
  *   помнятся после перезагрузки.
  */
@@ -291,8 +292,11 @@ static void expTick() {
     showCur();
     if (!ok) return;
   }
-  Serial.printf("EXP %lu L %u,%u,%u,%u D %u,%u,%u,%u\n", (unsigned long)millis(),
-                L[0], L[1], L[2], L[3], D[0], D[1], D[2], D[3]);
+  char line[80];
+  snprintf(line, sizeof(line), "EXP %lu L %u,%u,%u,%u D %u,%u,%u,%u", (unsigned long)millis(),
+           L[0], L[1], L[2], L[3], D[0], D[1], D[2], D[3]);
+  Serial.println(line);
+  mqtt.publish(TOPIC_BASE "exp", line);                       // то же по сети — эксперимент без USB
 }
 
 static String infoLine() {
