@@ -2,13 +2,13 @@
  * КРИСТАЛЛ — хрономаг. ESP32-C3 SuperMini / PlatformIO (framework = arduino)
  * Датчик цвета APDS-9960 (GY-9960) + WS2812 внутри кристалла.
  *
- * Кристалл светится своим цветом. Раз в 200 мс лента гаснет, датчик делает
- * один замер (~8 мс) и лента загорается снова — свой свет в замер не попадает.
- * Замер «источник», если он ярче фона в BRIGHT раз (фон — медленное, ~10 с,
- * среднее по всем замерам: постоянный свет комнаты в него уходит). 5 источников подряд с похожим цветом (доли R/G/B отличаются
- * меньше TOL) — цвет принят: кристалл раз в 100 мс сдвигается на 5% к нему
- * (полный переход 2 с). Новый принятый цвет посреди перехода — переход
- * начинается заново от текущего.
+ * Кристалл светится своим цветом и пульсирует: FLOOR% → 100% → FLOOR%, цикл PERIOD
+ * (2 с). На дне каждого цикла лента гаснет ПОЛНОСТЬЮ (~50 мс — иначе датчик видит
+ * её саму), датчик делает 5 замеров подряд, лента загорается снова.
+ * Замер «источник», если C ≥ MIN и C ≥ фон × BRIGHT (фон — медленное, ~10 с,
+ * среднее по всем замерам: постоянный свет комнаты в него уходит). Все 5 замеров
+ * паузы — источник похожего цвета (доли R/G/B отличаются меньше TOL) — цвет принят:
+ * кристалл раз в 100 мс сдвигается на 5% к нему (переход 2 с), пульс не прерывается.
  *
  * Фильтр 1: принятый цвет отличается от текущего (|ΔR|+|ΔG|+|ΔB|) меньше DIFF —
  * не перекрашиваемся (иначе кристалл бесконечно «доползает» до своего же цвета).
@@ -27,8 +27,9 @@
  *   color — "R,G,B" текущий принятый цвет (retained) — для базы
  *   cmd   — COLOR r g b (задать цвет сразу), BRI 0..255, N число диодов,
  *           GAIN 1|4|16|64, TIME мс, BRIGHT k (во сколько раз ярче фона),
+ *           MIN c (абсолютный порог, 100), PERIOD мс (2000), FLOOR % (30),
  *           TOL доля (0.06), SAT степень насыщенности (2), DIFF (90), RAW 0|1
- *   Те же команды — в мониторе порта (115200). N/BRI/COLOR/GAIN/TIME/BRIGHT/DIFF
+ *   Те же команды — в мониторе порта (115200). N/BRI/COLOR/GAIN/TIME/BRIGHT/DIFF/MIN/PERIOD/FLOOR
  *   помнятся после перезагрузки.
  */
 #include <Arduino.h>
@@ -58,10 +59,10 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define LED_PIN     3
 #define MAX_LEDS    60
 
-#define MEASURE_MS  200      // раз в сколько гасим ленту и меряем
+#define FRAME_MS    20       // кадр пульса
 #define FADE_MS     100      // шаг перехода
 #define FADE_STEPS  20       // по 5% — 20 шагов
-#define NEED_SAME   5        // похожих замеров подряд
+#define NEED_SAME   5        // замеров за одну паузу — все должны быть похожи
 #define GATE_PIN    6        // фильтр 2: событие на пине кристалла — ЗАРЕЗЕРВИРОВАН, пока не читается
 
 PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
@@ -79,6 +80,9 @@ static float g_sat    = 2.0;     // >1 — цвет ленты насыщенн�
 static int   g_diff   = 90;      // фильтр 1: новый цвет принимается, если |ΔR|+|ΔG|+|ΔB| ≥ DIFF
 static bool  g_raw    = false;
 static int   g_pre    = 0;       // мкс между «погасить ленту» и началом замера
+static int   g_period = 2000;    // мс, цикл пульса; на дне — пауза с замерами
+static int   g_floor  = 30;      // %, нижняя яркость пульса
+static int   g_min    = 100;     // абсолютный порог C: ниже — никогда не источник
 
 // ---- цвет кристалла ----
 static uint8_t  cur[3] = {255, 160, 0};          // что горит сейчас (жёлтый)
@@ -91,9 +95,7 @@ static bool     g_apdsOk = false;
 static uint8_t  g_apdsId = 0;
 static uint16_t r_, g_, b_, c_;
 static float    bg = 0;                          // фон по C
-static int      same = 0;                        // похожих источников подряд
-static float    acc[3];                          // сумма долей R/G/B этой серии
-static float    ref[3];                          // доли первого замера серии
+static int      same = 0;                        // сколько замеров последней паузы — похожий источник
 static const char* g_name = "-";                 // как назвали последний источник
 static String   pendingCmd;
 
@@ -125,17 +127,21 @@ static bool apdsInit() {
 }
 
 // ---------- лента ----------
+// Пульс: дно (g_floor %) в начале каждого цикла g_period, вершина (100%) посередине
+static float pulseLevel() {
+  float ph = (millis() % (uint32_t)g_period) / (float)g_period;
+  return (g_floor + (100 - g_floor) * (0.5f - 0.5f * cosf(2 * PI * ph))) / 100.0f;
+}
+
 static void showCur() {
-  uint32_t col = strip.Color(cur[0], cur[1], cur[2]);
+  float k = g_bri / 255.0f * pulseLevel();
+  uint32_t col = strip.Color(cur[0] * k, cur[1] * k, cur[2] * k);
   for (int i = 0; i < MAX_LEDS; i++) strip.setPixelColor(i, i < g_n ? col : 0);
-  strip.setBrightness(g_bri);
   strip.show();
 }
 
-// Один замер в темноте: лента гаснет → цикл накопления → лента горит снова
-static bool measureDark() {
-  strip.clear(); strip.show();
-  if (g_pre) delayMicroseconds(g_pre);                       // лента гаснет не мгновенно
+// Один замер (лента уже погашена): цикл накопления → C, R, G, B
+static bool sampleOne(uint16_t out[4]) {
   apdsWrite(0x80, 0x03);                                      // PON | AEN — цикл пошёл
   uint32_t t0 = millis(), lim = (uint32_t)g_timeMs + 15;
   uint8_t st = 0, d[8];
@@ -147,11 +153,20 @@ static bool measureDark() {
     delay(1);
   }
   apdsWrite(0x80, 0x01);
-  showCur();
   if (!ok) return false;
-  c_ = d[0] | d[1] << 8; r_ = d[2] | d[3] << 8;
-  g_ = d[4] | d[5] << 8; b_ = d[6] | d[7] << 8;
+  for (int i = 0; i < 4; i++) out[i] = d[2 * i] | d[2 * i + 1] << 8;
   return true;
+}
+
+// Пауза на дне пульса: лента гаснет полностью, NEED_SAME замеров подряд (~50 мс), лента горит снова
+static uint16_t smp[NEED_SAME][4];                            // C, R, G, B
+static bool measureBurst() {
+  strip.clear(); strip.show();
+  if (g_pre) delayMicroseconds(g_pre);
+  bool ok = true;
+  for (int i = 0; i < NEED_SAME && ok; i++) ok = sampleOne(smp[i]);
+  showCur();
+  return ok;
 }
 
 // Фильтр 2 для ленты базы: «событие на пине кристалла». Какое — ещё не придумано,
@@ -215,32 +230,41 @@ static void toLed(const float f[3], uint8_t out[3]) {
   for (int i = 0; i < 3; i++) out[i] = mx > 0 ? (uint8_t)lroundf(255 * powf(f[i] / mx, g_sat)) : 0;
 }
 
-static void onSample() {
-  float sum = (float)r_ + g_ + b_;
-  bool src = sum > 0 && c_ > 20 && c_ > bg * g_bright;
-  // фон — медленно (~10 с) по ВСЕМ замерам: постоянный свет комнаты им становится,
-  // а фонарь, поднесённый на 1–2 с, остаётся ярче фона
-  bg = bg <= 0 ? c_ : bg * 0.98f + c_ * 0.02f;
-  if (!src) { same = 0; return; }
-  float f[3] = {r_ / sum, g_ / sum, b_ / sum};
-  g_name = nameOf(f);
-  bool like = same > 0;
-  for (int i = 0; i < 3 && like; i++) like = fabsf(f[i] - ref[i]) < g_tol;
-  if (!like) { same = 0; memcpy(ref, f, sizeof(ref)); acc[0] = acc[1] = acc[2] = 0; }
-  for (int i = 0; i < 3; i++) acc[i] += f[i];
-  if (++same >= NEED_SAME) {
-    float avg[3] = {acc[0] / same, acc[1] / same, acc[2] / same};
-    uint8_t to[3]; toLed(avg, to);
-    const uint8_t* dest = fadeStep < FADE_STEPS ? target : cur;     // куда кристалл уже идёт
-    int d = colorDiff(to, dest);
-    if (d < g_diff) {                            // фильтр 1: тот же цвет — не перекрашиваемся
-      if (g_raw) Serial.printf("[CRYSTAL] %s %u,%u,%u — почти как сейчас (Δ%d < %d), пропуск\n",
-                               nameOf(avg), to[0], to[1], to[2], d, g_diff);
-    } else {
-      Serial.printf("[CRYSTAL] принят %s → %u,%u,%u (Δ%d)\n", nameOf(avg), to[0], to[1], to[2], d);
-      startFade(to);
-    }
-    same = 0;                                       // следующий цвет — снова 5 замеров
+static void onBurst() {
+  c_ = smp[NEED_SAME - 1][0]; r_ = smp[NEED_SAME - 1][1];
+  g_ = smp[NEED_SAME - 1][2]; b_ = smp[NEED_SAME - 1][3];
+  float thr = max((float)g_min, bg * g_bright);
+  float mean = 0, avg[3] = {0, 0, 0}, ref[3] = {0, 0, 0};
+  same = 0;
+  for (int i = 0; i < NEED_SAME; i++) {
+    uint16_t c = smp[i][0];
+    float sum = (float)smp[i][1] + smp[i][2] + smp[i][3];
+    mean += c / (float)NEED_SAME;
+    if (c < thr || sum <= 0) continue;                        // не источник
+    float f[3] = {smp[i][1] / sum, smp[i][2] / sum, smp[i][3] / sum};
+    if (same == 0) memcpy(ref, f, sizeof(ref));
+    bool like = true;
+    for (int j = 0; j < 3; j++) like &= fabsf(f[j] - ref[j]) < g_tol;
+    if (!like) continue;
+    same++;
+    for (int j = 0; j < 3; j++) avg[j] += f[j];
+  }
+  // фон — медленно (~10 с = 5 пауз) по всем замерам: постоянный свет комнаты им становится,
+  // а фонарь, поднесённый на 1–2 с, остаётся ярче фона. Сравнение — с фоном ДО этой паузы.
+  bg = bg <= 0 ? mean : bg * 0.8f + mean * 0.2f;
+  if (same == 0) { g_name = "-"; return; }
+  for (int j = 0; j < 3; j++) avg[j] /= same;
+  g_name = nameOf(avg);
+  if (same < NEED_SAME) return;                               // не все 5 похожи — не принимаем
+  uint8_t to[3]; toLed(avg, to);
+  const uint8_t* dest = fadeStep < FADE_STEPS ? target : cur; // куда кристалл уже идёт
+  int d = colorDiff(to, dest);
+  if (d < g_diff) {                                           // фильтр 1: тот же цвет — не перекрашиваемся
+    if (g_raw) Serial.printf("[CRYSTAL] %s %u,%u,%u — почти как сейчас (Δ%d < %d), пропуск\n",
+                             g_name, to[0], to[1], to[2], d, g_diff);
+  } else {
+    Serial.printf("[CRYSTAL] принят %s → %u,%u,%u (Δ%d)\n", g_name, to[0], to[1], to[2], d);
+    startFade(to);
   }
 }
 
@@ -272,12 +296,15 @@ static void handleCmd(String s) {
   else if (k == "BRIGHT" && v > 0)  { g_bright = v; prefs.putFloat("bright", g_bright); }
   else if (k == "TOL"    && v > 0)  g_tol = v;
   else if (k == "PRE"    && v >= 0) g_pre = v;
+  else if (k == "MIN"    && v >= 0) { g_min = v; prefs.putInt("min", g_min); }
+  else if (k == "PERIOD" && v >= 300) { g_period = v; prefs.putInt("period", g_period); }
+  else if (k == "FLOOR"  && v >= 0) { g_floor = constrain((int)v, 0, 100); prefs.putInt("floor", g_floor); }
   else if (k == "DIFF"   && v >= 0) { g_diff = v; prefs.putInt("diff", g_diff); }
   else if (k == "SAT"    && v > 0)  g_sat = v;
   else if (k == "RAW")              g_raw = v > 0;
-  else { Serial.println(F("? COLOR r g b, BRI, N, GAIN 1|4|16|64, TIME мс, BRIGHT k, TOL, SAT, DIFF, RAW 0|1")); return; }
+  else { Serial.println(F("? COLOR r g b, BRI, N, GAIN 1|4|16|64, TIME мс, BRIGHT k, MIN c, PERIOD мс, FLOOR %, TOL, SAT, DIFF, RAW 0|1")); return; }
   char b[64];
-  snprintf(b, sizeof(b), "n%d bri%d g%d t%.0f br%.1f tol%.2f sat%.1f d%d", g_n, g_bri, g_gain, g_timeMs, g_bright, g_tol, g_sat, g_diff);
+  snprintf(b, sizeof(b), "n%d bri%d g%d t%.1f br%.1f min%d per%d fl%d d%d", g_n, g_bri, g_gain, g_timeMs, g_bright, g_min, g_period, g_floor, g_diff);
   Serial.printf("ok: %s\n", b);
   mqtt.publish(TOPIC_BASE "info", b);
 }
@@ -331,6 +358,9 @@ void setup() {
   g_timeMs = prefs.getFloat("time", g_timeMs);
   g_bright = prefs.getFloat("bright", g_bright);
   g_diff   = prefs.getInt("diff", g_diff);
+  g_min    = prefs.getInt("min", g_min);
+  g_period = prefs.getInt("period", g_period);
+  g_floor  = prefs.getInt("floor", g_floor);
   prefs.getBytes("cur", cur, 3);
 
   strip.begin();
@@ -379,19 +409,29 @@ void loop() {
   if (pendingCmd.length()) { String c = pendingCmd; pendingCmd = ""; handleCmd(c); }
   if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
 
-  static uint32_t lastMeas = 0;
-  if (millis() - lastMeas >= (g_apdsOk ? MEASURE_MS : 3000)) {
-    lastMeas = millis();
-    if (!g_apdsOk) {
+  // каждый новый цикл пульса — его дно: пауза с замерами
+  static uint32_t lastCycle = 0, lastRetry = 0, lastFrame = 0;
+  uint32_t cycle = millis() / (uint32_t)g_period;
+  if (!g_apdsOk) {
+    if (millis() - lastRetry >= 3000) {
+      lastRetry = millis();
       if ((g_apdsOk = apdsInit())) Serial.printf("[APDS] появился, ID 0x%02X\n", g_apdsId);
-    } else if (measureDark()) {
-      onSample();
-      if (g_raw) Serial.printf("r%u g%u b%u c%u bg%.0f %s %d\n", r_, g_, b_, c_, bg, g_name, same);
+    }
+  } else if (cycle != lastCycle) {
+    lastCycle = cycle;
+    if (measureBurst()) {
+      onBurst();
+      if (g_raw) {
+        Serial.printf("[burst] bg%.0f thr%.0f:", bg, max((float)g_min, bg * g_bright));
+        for (int i = 0; i < NEED_SAME; i++) Serial.printf(" c%u(%u/%u/%u)", smp[i][0], smp[i][1], smp[i][2], smp[i][3]);
+        Serial.printf(" → %s %d/%d\n", g_name, same, NEED_SAME);
+      }
     } else {
       g_apdsOk = false;
       Serial.println(F("[APDS] пропал с шины"));
     }
   }
+  if (millis() - lastFrame >= FRAME_MS) { lastFrame = millis(); showCur(); }
   fadeTick();
   if (g_pubPending && gateEvent()) publishColor();
 
