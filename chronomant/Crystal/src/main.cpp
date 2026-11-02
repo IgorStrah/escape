@@ -2,7 +2,9 @@
  * КРИСТАЛЛ — хрономаг. ESP32-C3 SuperMini / PlatformIO (framework = arduino)
  * Датчик цвета APDS-9960 (GY-9960) + WS2812 внутри кристалла.
  *
- * Кристалл светится своим цветом и пульсирует: FLOOR% → 100% → FLOOR%, цикл PERIOD
+ * Снят со стенда (пока всегда; пин «на стенде» — потом, сейчас команда STAND 0|1) —
+ * горит тусклым дежурным белым DIM% (2%). На стенде:
+ * кристалл светится своим цветом и пульсирует: FLOOR% → 100% → FLOOR%, цикл PERIOD
  * (2 с). На дне каждого цикла лента гаснет ПОЛНОСТЬЮ (~50 мс — иначе датчик видит
  * её саму), датчик делает 5 замеров подряд, лента загорается снова.
  * Замер «источник», если C ≥ MIN и C ≥ фон × BRIGHT (фон — медленное, ~10 с,
@@ -29,6 +31,7 @@
  *           GAIN 1|4|16|64, TIME мс, BRIGHT k (во сколько раз ярче фона),
  *           MIN c (абсолютный порог, 100), PERIOD мс (2000), FLOOR % (30),
  *           TOL доля (0.06), SAT степень насыщенности (2), DIFF (90), RAW 0|1
+ *           STAND 0|1 (снят / на стенде), DIM % (дежурный белый, 2),
  *           EXP 1 — эксперимент: ровный свет, 4 раза/с пара замеров «горит/погашена»
  *           (строки EXP в порт), EXP 2 — то же при всегда погашенной ленте,
  *           EXP 3 — лента горит и не гаснет вовсе (только L), EXP 0 — игра;
@@ -87,6 +90,8 @@ static int   g_pre    = 0;       // мкс между «погасить лен�
 static int   g_period = 2000;    // мс, цикл пульса; на дне — пауза с замерами
 static int   g_floor  = 30;      // %, нижняя яркость пульса
 static int   g_min    = 100;     // абсолютный порог C: ниже — никогда не источник
+static bool  g_stand  = false;   // кристалл на стенде (пин — потом; пока команда STAND)
+static int   g_dim    = 2;       // %, дежурный белый, когда снят со стенда
 static int   g_exp    = 0;       // эксперимент: 0 — игра, 1 — пары «горит/погашена», 2 — лента всегда погашена, 3 — горит, не гаснет никогда
 
 // ---- цвет кристалла ----
@@ -141,6 +146,12 @@ static float pulseLevel() {
 
 static void showCur() {
   if (g_exp == 2) { strip.clear(); strip.show(); return; }
+  if (!g_stand) {                                             // снят со стенда — тусклый дежурный белый
+    uint8_t w = 255 * g_dim / 100;
+    for (int i = 0; i < MAX_LEDS; i++) strip.setPixelColor(i, i < g_n ? strip.Color(w, w, w) : 0);
+    strip.show();
+    return;
+  }
   float k = g_bri / 255.0f * pulseLevel();
   uint32_t col = strip.Color(cur[0] * k, cur[1] * k, cur[2] * k);
   for (int i = 0; i < MAX_LEDS; i++) strip.setPixelColor(i, i < g_n ? col : 0);
@@ -297,6 +308,15 @@ static void expTick() {
            L[0], L[1], L[2], L[3], D[0], D[1], D[2], D[3]);
   Serial.println(line);
   mqtt.publish(TOPIC_BASE "exp", line);                       // то же по сети — эксперимент без USB
+  // живой показ в хабе: что видит датчик (при горящей ленте; в EXP 2 — при погашенной)
+  const uint16_t* m = g_exp == 2 ? D : L;
+  float sum = (float)m[1] + m[2] + m[3];
+  if (sum > 0) {
+    float f[3] = {m[1] / sum, m[2] / sum, m[3] / sum};
+    char info[64];
+    snprintf(info, sizeof(info), "LIVE c%u R%.0f G%.0f B%.0f %s", m[0], f[0] * 100, f[1] * 100, f[2] * 100, nameOf(f));
+    mqtt.publish(TOPIC_BASE "info", info);
+  }
 }
 
 static String infoLine() {
@@ -327,6 +347,8 @@ static void handleCmd(String s) {
   else if (k == "BRIGHT" && v > 0)  { g_bright = v; prefs.putFloat("bright", g_bright); }
   else if (k == "TOL"    && v > 0)  g_tol = v;
   else if (k == "PRE"    && v >= 0) g_pre = v;
+  else if (k == "STAND"  && v >= 0) { g_stand = v > 0; showCur(); }
+  else if (k == "DIM"    && v >= 0) { g_dim = constrain((int)v, 0, 100); prefs.putInt("dim", g_dim); showCur(); }
   else if (k == "EXP"    && v >= 0) { g_exp = constrain((int)v, 0, 3); showCur(); }
   else if (k == "MIN"    && v >= 0) { g_min = v; prefs.putInt("min", g_min); }
   else if (k == "PERIOD" && v >= 300) { g_period = v; prefs.putInt("period", g_period); }
@@ -393,6 +415,7 @@ void setup() {
   g_min    = prefs.getInt("min", g_min);
   g_period = prefs.getInt("period", g_period);
   g_floor  = prefs.getInt("floor", g_floor);
+  g_dim    = prefs.getInt("dim", g_dim);
   prefs.getBytes("cur", cur, 3);
 
   strip.begin();
@@ -473,7 +496,7 @@ void loop() {
   if (millis() - lastPub >= 1000) {
     lastPub = millis();
     mqtt.publish(TOPIC_BASE "state", (cur[0] | cur[1] | cur[2]) ? "ON" : "OFF");
-    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+    if (!g_exp) mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
   }
   if (millis() - lastRssi >= 5000) {
     lastRssi = millis();
