@@ -69,7 +69,7 @@ Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 Preferences prefs;
 
 // ---- настройки ----
-static int   g_n      = 12;      // диодов в кристалле
+static int   g_n      = 11;      // диодов в кристалле
 static int   g_bri    = 180;
 static int   g_gain   = 16;
 static float g_timeMs = 11;      // время накопления (≈ сколько лента тёмная)
