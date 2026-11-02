@@ -10,8 +10,10 @@
  * (полный переход 2 с). Новый принятый цвет посреди перехода — переход
  * начинается заново от текущего.
  *
- * Потом будет база: оптодатчик «кристалл на месте» + отрезки ленты по 20
- * диодов, цвет она берёт из хаба — для неё публикуется color (retained).
+ * Фильтр 1: принятый цвет отличается от текущего (|ΔR|+|ΔG|+|ΔB|) меньше DIFF —
+ * не перекрашиваемся (иначе кристалл бесконечно «доползает» до своего же цвета).
+ * Фильтр 2: цвет уходит базе (CrystalBase, лента 5 × 1 м) только по событию на
+ * пине кристалла GATE_PIN — событие ещё не придумано, gateEvent() пока всегда true.
  *
  * Подключение:
  *   GY-9960: VCC → 3V3 (только 3.3 В!), GND, SDA → GPIO4, SCL → GPIO5, INT/VL — нет
@@ -25,8 +27,8 @@
  *   color — "R,G,B" текущий принятый цвет (retained) — для базы
  *   cmd   — COLOR r g b (задать цвет сразу), BRI 0..255, N число диодов,
  *           GAIN 1|4|16|64, TIME мс, BRIGHT k (во сколько раз ярче фона),
- *           TOL доля (0.06), SAT степень насыщенности (2), RAW 0|1
- *   Те же команды — в мониторе порта (115200). N/BRI/COLOR/GAIN/TIME/BRIGHT
+ *           TOL доля (0.06), SAT степень насыщенности (2), DIFF (90), RAW 0|1
+ *   Те же команды — в мониторе порта (115200). N/BRI/COLOR/GAIN/TIME/BRIGHT/DIFF
  *   помнятся после перезагрузки.
  */
 #include <Arduino.h>
@@ -60,6 +62,7 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define FADE_MS     100      // шаг перехода
 #define FADE_STEPS  20       // по 5% — 20 шагов
 #define NEED_SAME   5        // похожих замеров подряд
+#define GATE_PIN    6        // фильтр 2: событие на пине кристалла — ЗАРЕЗЕРВИРОВАН, пока не читается
 
 PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
 Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
@@ -73,6 +76,7 @@ static float g_timeMs = 11;      // время накопления (≈ ско�
 static float g_bright = 2.0;     // источник ярче фона во столько раз
 static float g_tol    = 0.06;    // допуск по долям R/G/B
 static float g_sat    = 2.0;     // >1 — цвет ленты насыщеннее, чем «мутный» замер
+static int   g_diff   = 90;      // фильтр 1: новый цвет принимается, если |ΔR|+|ΔG|+|ΔB| ≥ DIFF
 static bool  g_raw    = false;
 
 // ---- цвет кристалла ----
@@ -148,6 +152,24 @@ static bool measureDark() {
   return true;
 }
 
+// Фильтр 2 для ленты базы: «событие на пине кристалла». Какое — ещё не придумано,
+// поэтому пока всегда «да». Цвет уходит базе, только когда здесь true.
+static bool gateEvent() {
+  return true;
+}
+static bool g_pubPending = false;               // цвет готов, ждёт gateEvent()
+
+static void publishColor() {
+  char b[16]; snprintf(b, sizeof(b), "%u,%u,%u", cur[0], cur[1], cur[2]);
+  mqtt.publish(TOPIC_BASE "color", b, 0, true);
+  g_pubPending = false;
+  Serial.printf("[CRYSTAL] базе ушёл цвет %s\n", b);
+}
+
+static int colorDiff(const uint8_t a[3], const uint8_t b[3]) {
+  return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]);
+}
+
 static void startFade(const uint8_t to[3]) {
   if (fadeStep >= FADE_STEPS && !memcmp(to, cur, 3)) return;   // уже этот цвет
   memcpy(from, cur, 3); memcpy(target, to, 3);
@@ -161,10 +183,9 @@ static void fadeTick() {
   for (int i = 0; i < 3; i++) cur[i] = from[i] + (target[i] - from[i]) * fadeStep / FADE_STEPS;
   showCur();
   if (fadeStep == FADE_STEPS) {
-    char b[16]; snprintf(b, sizeof(b), "%u,%u,%u", cur[0], cur[1], cur[2]);
-    mqtt.publish(TOPIC_BASE "color", b, 0, true);
     prefs.putBytes("cur", cur, 3);
-    Serial.printf("[CRYSTAL] стал %s\n", b);
+    Serial.printf("[CRYSTAL] стал %u,%u,%u\n", cur[0], cur[1], cur[2]);
+    g_pubPending = true;                         // базе — когда сработает gateEvent()
   }
 }
 
@@ -209,8 +230,15 @@ static void onSample() {
   if (++same >= NEED_SAME) {
     float avg[3] = {acc[0] / same, acc[1] / same, acc[2] / same};
     uint8_t to[3]; toLed(avg, to);
-    Serial.printf("[CRYSTAL] принят %s → %u,%u,%u\n", nameOf(avg), to[0], to[1], to[2]);
-    startFade(to);
+    const uint8_t* dest = fadeStep < FADE_STEPS ? target : cur;     // куда кристалл уже идёт
+    int d = colorDiff(to, dest);
+    if (d < g_diff) {                            // фильтр 1: тот же цвет — не перекрашиваемся
+      if (g_raw) Serial.printf("[CRYSTAL] %s %u,%u,%u — почти как сейчас (Δ%d < %d), пропуск\n",
+                               nameOf(avg), to[0], to[1], to[2], d, g_diff);
+    } else {
+      Serial.printf("[CRYSTAL] принят %s → %u,%u,%u (Δ%d)\n", nameOf(avg), to[0], to[1], to[2], d);
+      startFade(to);
+    }
     same = 0;                                       // следующий цвет — снова 5 замеров
   }
 }
@@ -234,8 +262,7 @@ static void handleCmd(String s) {
     uint8_t to[3] = {(uint8_t)constrain(r, 0, 255), (uint8_t)constrain(g, 0, 255), (uint8_t)constrain(b, 0, 255)};
     fadeStep = FADE_STEPS; memcpy(cur, to, 3); showCur();
     prefs.putBytes("cur", cur, 3);
-    char c[16]; snprintf(c, sizeof(c), "%u,%u,%u", cur[0], cur[1], cur[2]);
-    mqtt.publish(TOPIC_BASE "color", c, 0, true);
+    publishColor();                              // ручной цвет — базе сразу, без фильтров
   }
   else if (k == "BRI"    && v >= 0) { g_bri = constrain((int)v, 0, 255); prefs.putInt("bri", g_bri); showCur(); }
   else if (k == "N"      && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); showCur(); }
@@ -243,11 +270,12 @@ static void handleCmd(String s) {
   else if (k == "TIME"   && v > 0)  { g_timeMs = v; prefs.putFloat("time", g_timeMs); applySensor(); }
   else if (k == "BRIGHT" && v > 0)  { g_bright = v; prefs.putFloat("bright", g_bright); }
   else if (k == "TOL"    && v > 0)  g_tol = v;
+  else if (k == "DIFF"   && v >= 0) { g_diff = v; prefs.putInt("diff", g_diff); }
   else if (k == "SAT"    && v > 0)  g_sat = v;
   else if (k == "RAW")              g_raw = v > 0;
-  else { Serial.println(F("? COLOR r g b, BRI, N, GAIN 1|4|16|64, TIME мс, BRIGHT k, TOL, SAT, RAW 0|1")); return; }
+  else { Serial.println(F("? COLOR r g b, BRI, N, GAIN 1|4|16|64, TIME мс, BRIGHT k, TOL, SAT, DIFF, RAW 0|1")); return; }
   char b[64];
-  snprintf(b, sizeof(b), "n%d bri%d gain%d t%.0f br%.1f tol%.2f sat%.1f", g_n, g_bri, g_gain, g_timeMs, g_bright, g_tol, g_sat);
+  snprintf(b, sizeof(b), "n%d bri%d g%d t%.0f br%.1f tol%.2f sat%.1f d%d", g_n, g_bri, g_gain, g_timeMs, g_bright, g_tol, g_sat, g_diff);
   Serial.printf("ok: %s\n", b);
   mqtt.publish(TOPIC_BASE "info", b);
 }
@@ -300,6 +328,7 @@ void setup() {
   g_gain   = prefs.getInt("gain", g_gain);
   g_timeMs = prefs.getFloat("time", g_timeMs);
   g_bright = prefs.getFloat("bright", g_bright);
+  g_diff   = prefs.getInt("diff", g_diff);
   prefs.getBytes("cur", cur, 3);
 
   strip.begin();
@@ -362,6 +391,7 @@ void loop() {
     }
   }
   fadeTick();
+  if (g_pubPending && gateEvent()) publishColor();
 
   static uint32_t lastPub = 0, lastRssi = 0;
   if (millis() - lastPub >= 1000) {
