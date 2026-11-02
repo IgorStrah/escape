@@ -3,9 +3,9 @@
  * Датчик цвета APDS-9960 (GY-9960) + WS2812 внутри кристалла.
  *
  * Кристалл светится своим цветом. Раз в 200 мс лента гаснет, датчик делает
- * один замер (~15 мс) и лента загорается снова — свой свет в замер не попадает.
- * Замер «источник», если он ярче фона в BRIGHT раз (фон — среднее по замерам
- * без источника). 5 источников подряд с похожим цветом (доли R/G/B отличаются
+ * один замер (~8 мс) и лента загорается снова — свой свет в замер не попадает.
+ * Замер «источник», если он ярче фона в BRIGHT раз (фон — медленное, ~10 с,
+ * среднее по всем замерам: постоянный свет комнаты в него уходит). 5 источников подряд с похожим цветом (доли R/G/B отличаются
  * меньше TOL) — цвет принят: кристалл раз в 100 мс сдвигается на 5% к нему
  * (полный переход 2 с). Новый принятый цвет посреди перехода — переход
  * начинается заново от текущего.
@@ -69,15 +69,16 @@ Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 Preferences prefs;
 
 // ---- настройки ----
-static int   g_n      = 11;      // диодов в кристалле
+static int   g_n      = 24;      // диодов в кристалле
 static int   g_bri    = 180;
-static int   g_gain   = 16;
-static float g_timeMs = 11;      // время накопления (≈ сколько лента тёмная)
+static int   g_gain   = 64;
+static float g_timeMs = 5.6;     // время накопления (≈ сколько лента тёмная, + ~2.4 мс старт)
 static float g_bright = 2.0;     // источник ярче фона во столько раз
 static float g_tol    = 0.06;    // допуск по долям R/G/B
 static float g_sat    = 2.0;     // >1 — цвет ленты насыщеннее, чем «мутный» замер
 static int   g_diff   = 90;      // фильтр 1: новый цвет принимается, если |ΔR|+|ΔG|+|ΔB| ≥ DIFF
 static bool  g_raw    = false;
+static int   g_pre    = 0;       // мкс между «погасить ленту» и началом замера
 
 // ---- цвет кристалла ----
 static uint8_t  cur[3] = {255, 160, 0};          // что горит сейчас (жёлтый)
@@ -134,6 +135,7 @@ static void showCur() {
 // Один замер в темноте: лента гаснет → цикл накопления → лента горит снова
 static bool measureDark() {
   strip.clear(); strip.show();
+  if (g_pre) delayMicroseconds(g_pre);                       // лента гаснет не мгновенно
   apdsWrite(0x80, 0x03);                                      // PON | AEN — цикл пошёл
   uint32_t t0 = millis(), lim = (uint32_t)g_timeMs + 15;
   uint8_t st = 0, d[8];
@@ -216,11 +218,10 @@ static void toLed(const float f[3], uint8_t out[3]) {
 static void onSample() {
   float sum = (float)r_ + g_ + b_;
   bool src = sum > 0 && c_ > 20 && c_ > bg * g_bright;
-  if (!src) {
-    bg = bg <= 0 ? c_ : bg * 0.9f + c_ * 0.1f;      // фон — только по замерам без источника
-    same = 0;
-    return;
-  }
+  // фон — медленно (~10 с) по ВСЕМ замерам: постоянный свет комнаты им становится,
+  // а фонарь, поднесённый на 1–2 с, остаётся ярче фона
+  bg = bg <= 0 ? c_ : bg * 0.98f + c_ * 0.02f;
+  if (!src) { same = 0; return; }
   float f[3] = {r_ / sum, g_ / sum, b_ / sum};
   g_name = nameOf(f);
   bool like = same > 0;
@@ -270,6 +271,7 @@ static void handleCmd(String s) {
   else if (k == "TIME"   && v > 0)  { g_timeMs = v; prefs.putFloat("time", g_timeMs); applySensor(); }
   else if (k == "BRIGHT" && v > 0)  { g_bright = v; prefs.putFloat("bright", g_bright); }
   else if (k == "TOL"    && v > 0)  g_tol = v;
+  else if (k == "PRE"    && v >= 0) g_pre = v;
   else if (k == "DIFF"   && v >= 0) { g_diff = v; prefs.putInt("diff", g_diff); }
   else if (k == "SAT"    && v > 0)  g_sat = v;
   else if (k == "RAW")              g_raw = v > 0;
