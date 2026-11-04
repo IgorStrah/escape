@@ -17,6 +17,11 @@
  * Фильтр 2: цвет уходит базе (CrystalBase, лента 5 × 1 м) только по событию на
  * пине кристалла GATE_PIN — событие ещё не придумано, gateEvent() пока всегда true.
  *
+ * Пока датчик не отвечает — лента НЕ горит (видно снаружи, что с датчиком беда).
+ * Проверка проводов без разборки (diag в хаб, раз в 30 с, пока датчика нет):
+ * какие пины подтянуты к 3,3 В + поиск 0x39 на всех парах свободных пинов;
+ * нашёлся на других пинах — работаем на них и запоминаем.
+ *
  * Подключение:
  *   GY-9960: VCC → 3V3 (только 3.3 В!), GND, SDA → GPIO4, SCL → GPIO5, INT/VL — нет
  *   WS2812:  DIN → GPIO3, питание 5 В, земля общая с C3
@@ -61,7 +66,7 @@ static const char*    WIFI_PASS     = "weasgley123";
 static const char*    HUB_HOST      = "quest-hub.local";
 static const uint16_t HUB_MQTT_PORT = 1883;
 
-#define I2C_SDA     4
+#define I2C_SDA     4        // по умолчанию; если датчик найдётся на других пинах — запомним их
 #define I2C_SCL     5
 #define LED_PIN     3
 #define MAX_LEDS    60
@@ -102,6 +107,8 @@ static uint32_t lastFade = 0;
 
 // ---- замеры ----
 static bool     g_apdsOk = false;
+static int      g_sda = I2C_SDA, g_scl = I2C_SCL;
+static String   g_diag = "проверка...";                 // что нашла проверка проводов
 static uint8_t  g_apdsId = 0;
 static uint16_t r_, g_, b_, c_;
 static float    bg = 0;                          // фон по C
@@ -145,7 +152,7 @@ static float pulseLevel() {
 }
 
 static void showCur() {
-  if (g_exp == 2) { strip.clear(); strip.show(); return; }
+  if (!g_apdsOk || g_exp == 2) { strip.clear(); strip.show(); return; }
   if (!g_stand) {                                             // снят со стенда — тусклый дежурный белый
     uint8_t w = 255 * g_dim / 100;
     for (int i = 0; i < MAX_LEDS; i++) strip.setPixelColor(i, i < g_n ? strip.Color(w, w, w) : 0);
@@ -319,8 +326,47 @@ static void expTick() {
   }
 }
 
+// ---------- проверка проводов датчика (корпус не разобрать — всё видно из хаба) ----------
+// 1) какие пины подтянуты к 3,3 В снаружи: у GY-9960 на SDA/SCL свои подтяжки, значит,
+//    подтянутые пины = туда пришли SDA/SCL и на модуль есть питание; ни одного — нет питания/земли.
+// 2) ищем 0x39 на всех парах свободных пинов: вдруг SDA/SCL перепутаны или не на тех ножках.
+static const int DIAG_PINS[] = {0, 1, 2, 4, 5, 6, 7, 10};   // GPIO3 — лента, 8/9 — загрузочные, 20/21 — антенна
+static void i2cDiag() {
+  const int N = sizeof(DIAG_PINS) / sizeof(DIAG_PINS[0]);
+  Wire.end();
+  String up;
+  for (int i = 0; i < N; i++) {
+    pinMode(DIAG_PINS[i], INPUT_PULLDOWN);
+    delay(2);
+    if (digitalRead(DIAG_PINS[i])) up += " G" + String(DIAG_PINS[i]);  // тянем вниз, а там 1 — снаружи подтяжка
+    pinMode(DIAG_PINS[i], INPUT);
+  }
+  int fs = -1, fc = -1;
+  for (int i = 0; i < N && fs < 0; i++)
+    for (int j = 0; j < N && fs < 0; j++) {
+      if (i == j) continue;
+      Wire.begin(DIAG_PINS[i], DIAG_PINS[j], 100000);
+      Wire.beginTransmission(APDS_ADDR);
+      if (Wire.endTransmission() == 0) { fs = DIAG_PINS[i]; fc = DIAG_PINS[j]; }
+      Wire.end();
+    }
+  if (fs >= 0) {
+    g_diag = "APDS на SDA" + String(fs) + " SCL" + String(fc);
+    if (fs != g_sda || fc != g_scl) {
+      g_sda = fs; g_scl = fc;
+      prefs.putInt("sda", g_sda); prefs.putInt("scl", g_scl);
+      g_diag += " (не те пины — перешёл на них)";
+    }
+  } else {
+    g_diag = "NO APDS. подтяжки:" + (up.length() ? up : String(" нет — нет питания/GND модуля"));
+  }
+  Serial.printf("[diag] %s\n", g_diag.c_str());
+  mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
+  Wire.begin(g_sda, g_scl);
+}
+
 static String infoLine() {
-  if (!g_apdsOk) return "APDS NOT FOUND (SDA4 SCL5)";
+  if (!g_apdsOk) return g_diag.substring(0, 60);
   char b[64];
   snprintf(b, sizeof(b), "%s %u,%u,%u c%u bg%.0f %d/%d", g_name, cur[0], cur[1], cur[2], c_, bg, same, NEED_SAME);
   return b;
@@ -421,8 +467,12 @@ void setup() {
   strip.begin();
   showCur();
 
-  Wire.begin(I2C_SDA, I2C_SCL);
+  g_sda = prefs.getInt("sda", g_sda);
+  g_scl = prefs.getInt("scl", g_scl);
+  Wire.begin(g_sda, g_scl);
   g_apdsOk = apdsInit();
+  if (!g_apdsOk) { i2cDiag(); g_apdsOk = apdsInit(); }
+  else g_diag = "APDS на SDA" + String(g_sda) + " SCL" + String(g_scl) + ", ID 0x" + String(g_apdsId, HEX);
   if (g_apdsOk) Serial.printf("[APDS] OK 0x39, ID 0x%02X\n", g_apdsId);
   else          Serial.println(F("[APDS] НЕ НАЙДЕН — SDA4/SCL5, питание 3.3 В"));
 
@@ -445,6 +495,7 @@ void setup() {
     Serial.println(F("[MQTT] connected"));
     char b[16]; snprintf(b, sizeof(b), "%u,%u,%u", cur[0], cur[1], cur[2]);
     mqtt.publish(TOPIC_BASE "color", b, 0, true);
+    mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
     mqtt.publish(TOPIC_BASE "buttons",
       "Yellow:" TOPIC_BASE "cmd:COLOR 255 160 0|"
       "Off:"    TOPIC_BASE "cmd:COLOR 0 0 0|"
@@ -468,9 +519,15 @@ void loop() {
   static uint32_t lastCycle = 0, lastRetry = 0, lastFrame = 0;
   uint32_t cycle = millis() / (uint32_t)g_period;
   if (!g_apdsOk) {
+    static uint32_t lastDiag = 0;
     if (millis() - lastRetry >= 3000) {
       lastRetry = millis();
-      if ((g_apdsOk = apdsInit())) Serial.printf("[APDS] появился, ID 0x%02X\n", g_apdsId);
+      if (millis() - lastDiag >= 30000) { lastDiag = millis(); i2cDiag(); }   // полная проверка — раз в 30 с
+      if ((g_apdsOk = apdsInit())) {
+        g_diag = "APDS на SDA" + String(g_sda) + " SCL" + String(g_scl) + ", ID 0x" + String(g_apdsId, HEX);
+        Serial.printf("[APDS] появился: %s\n", g_diag.c_str());
+        mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
+      }
     }
   } else if (g_exp) {
     expTick();
