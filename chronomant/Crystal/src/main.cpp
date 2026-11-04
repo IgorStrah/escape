@@ -19,7 +19,7 @@
  *
  * Пока датчик не отвечает — лента НЕ горит (видно снаружи, что с датчиком беда).
  * Проверка проводов без разборки (diag в хаб, раз в 30 с, пока датчика нет):
- * какие пины подтянуты к 3,3 В + поиск 0x39 на всех парах свободных пинов;
+ * какие пины подтянуты к 3,3 В, какие прижаты к земле + поиск 0x39 на всех парах свободных пинов;
  * нашёлся на других пинах — работаем на них и запоминаем.
  *
  * Подключение:
@@ -330,15 +330,18 @@ static void expTick() {
 // 1) какие пины подтянуты к 3,3 В снаружи: у GY-9960 на SDA/SCL свои подтяжки, значит,
 //    подтянутые пины = туда пришли SDA/SCL и на модуль есть питание; ни одного — нет питания/земли.
 // 2) ищем 0x39 на всех парах свободных пинов: вдруг SDA/SCL перепутаны или не на тех ножках.
-static const int DIAG_PINS[] = {0, 1, 2, 4, 5, 6, 7, 10};   // GPIO3 — лента, 8/9 — загрузочные, 20/21 — антенна
+static const int DIAG_PINS[] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 20, 21};  // всё, кроме GPIO3 (лента) и 18/19 (USB)
 static void i2cDiag() {
   const int N = sizeof(DIAG_PINS) / sizeof(DIAG_PINS[0]);
   Wire.end();
-  String up;
+  String up, low;
   for (int i = 0; i < N; i++) {
     pinMode(DIAG_PINS[i], INPUT_PULLDOWN);
     delay(2);
     if (digitalRead(DIAG_PINS[i])) up += " G" + String(DIAG_PINS[i]);  // тянем вниз, а там 1 — снаружи подтяжка
+    pinMode(DIAG_PINS[i], INPUT_PULLUP);
+    delay(2);
+    if (!digitalRead(DIAG_PINS[i])) low += " G" + String(DIAG_PINS[i]); // тянем вверх, а там 0 — прижат к земле
     pinMode(DIAG_PINS[i], INPUT);
   }
   int fs = -1, fc = -1;
@@ -358,7 +361,7 @@ static void i2cDiag() {
       g_diag += " (не те пины — перешёл на них)";
     }
   } else {
-    g_diag = "NO APDS. подтяжки:" + (up.length() ? up : String(" нет — нет питания/GND модуля"));
+    g_diag = "NO APDS. up:" + (up.length() ? up : String(" нет")) + " | к земле:" + (low.length() ? low : String(" нет"));
   }
   Serial.printf("[diag] %s\n", g_diag.c_str());
   mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
