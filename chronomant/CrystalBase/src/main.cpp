@@ -38,7 +38,7 @@ static bool g_ota_pending = false;
 
 #define OTA_HOSTNAME "chrono-crbase"
 #define TOPIC_BASE   "quest/chronomage/crbase/"
-#define T_CRYSTAL    "quest/chronomage/crystal/color"
+#define T_CRYSTAL    "quest/chronomage/seed/color"     // цвет, который поймало семя
 
 static const char*    WIFI_SSID     = "weasgley";
 static const char*    WIFI_PASS     = "weasgley123";

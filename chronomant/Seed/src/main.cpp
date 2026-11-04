@@ -1,0 +1,507 @@
+/*
+ * СЕМЯ — хрономаг (бывший «кристалл»). ESP32-C3 SuperMini / PlatformIO (framework = arduino)
+ * Датчик цвета APDS-9960 (клон GY-9960, ID 0x9E) + адресная лента MW1838EA внутри.
+ *
+ * ПРИ ВКЛЮЧЕНИИ — самопроверка: 1) Wi-Fi  2) хаб (MQTT)  3) датчик цвета.
+ *   Что-то не прошло — 3 раза мигает красным и уходит в глубокий сон на 30 с,
+ *   просыпается и проверяет снова (по кругу). Что именно не прошло — в порт и,
+ *   если хаб есть, в quest/chronomage/seed/diag.
+ *   Всё прошло — 15 с горит белым и плавно гаснет. Дальше темно и ждёт команду
+ *   с хаба STANDBY.
+ * STANDBY — тусклый дежурный белый (DIM %, 2) и ловит цвет. Лента не гаснет: свой
+ *   свет в датчик почти не попадает (замер: ~4 из ~290 единиц).
+ *   Замер «источник», если C ≥ MIN и C ≥ фон × BRIGHT (фон — медленное, ~10 с, среднее
+ *   по всем замерам: постоянный свет комнаты в него уходит). 5 замеров подряд — похожий
+ *   источник (доли R/G/B отличаются меньше TOL) — цвет принят.
+ *   Фильтр 1: цвет отличается от текущего меньше DIFF (|ΔR|+|ΔG|+|ΔB|) — не перекрашиваемся.
+ *   Принятый цвет — семя раз в 100 мс сдвигается к нему на 5% (переход 2 с).
+ *   Фильтр 2: цвет уходит платформе (quest/chronomage/seed/color, retained) только по
+ *   событию на пине GATE_PIN — событие не придумано, gateEvent() пока всегда true.
+ * В работе: датчик пропал или нет Wi-Fi/хаба дольше 60 с — так же 3 красных и сон 30 с.
+ *
+ * Подключение:
+ *   GY-9960: VCC → 3V3 (только 3.3 В!), GND, SDA → GPIO4, SCL → GPIO5, INT/VL — нет
+ *   лента MW1838EA (24 шт): DIN → GPIO3, 5 В, земля общая. ВНИМАНИЕ: на этой ленте DIN и
+ *   DOUT подписаны наоборот.
+ *   GPIO20/21 не трогаем — рядом антенна. GPIO2/8/9 — загрузочные.
+ *
+ * Хаб: quest/chronomage/seed/
+ *   state — ON, когда семя светится;  color — "R,G,B" (retained) — для платформы
+ *   info  — "STANDBY BLUE 0,40,255 c1200 bg300 3/5" или "LIVE c R% G% B% имя" (LIVE 1)
+ *   diag  — итог самопроверки / проверки проводов (retained)
+ *   cmd   — STANDBY (дежурный свет + ловит цвет), OFF (темно, ждёт), COLOR r g b,
+ *           DIM %, BRI 0..255, N диодов, GAIN 1|4|16|64, TIME мс, MIN c, BRIGHT k,
+ *           TOL, SAT, DIFF, LIVE 0|1 (живые показания в info 4 раза/с), DIAG (проверка проводов)
+ *   N/BRI/DIM/GAIN/TIME/MIN/BRIGHT/DIFF помнятся после перезагрузки.
+ */
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <PicoMQTT.h>
+#include <Preferences.h>
+#include <Adafruit_NeoPixel.h>
+#include "esp_ota_ops.h"
+#include "esp_sleep.h"
+
+// ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
+// Семя спит между проверками, millis() каждый раз с нуля — поэтому считаем неудачные
+// пробуждения новой прошивки в RTC-памяти: 10 подряд (~5 мин) — откат на предыдущую.
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+#define ROLLBACK_FAILS      10
+extern "C" bool verifyRollbackLater() { return true; }
+static bool g_ota_pending = false;
+RTC_DATA_ATTR static int rtcPendingFails = 0;
+
+#define OTA_HOSTNAME "chrono-seed"
+#define TOPIC_BASE   "quest/chronomage/seed/"
+
+static const char*    WIFI_SSID     = "weasgley";
+static const char*    WIFI_PASS     = "weasgley123";
+static const char*    HUB_HOST      = "quest-hub.local";
+static const uint16_t HUB_MQTT_PORT = 1883;
+
+#define I2C_SDA     4
+#define I2C_SCL     5
+#define LED_PIN     3
+#define MAX_LEDS    60
+#define GATE_PIN    6        // фильтр 2: событие на пине — ЗАРЕЗЕРВИРОВАН, пока не читается
+
+#define WIFI_WAIT_MS   15000
+#define HUB_WAIT_MS    10000
+#define SLEEP_S        30
+#define HELLO_MS       15000 // белый после удачной проверки
+#define HELLO_FADE_MS  3000
+#define SAMPLE_MS      150   // замер
+#define FADE_MS        100   // шаг перехода цвета
+#define FADE_STEPS     20    // по 5%
+#define NEED_SAME      5     // похожих источников подряд
+#define LOST_MS        60000 // в работе: нет Wi-Fi/хаба столько — ошибка
+
+PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
+Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+Preferences prefs;
+
+// ---- настройки ----
+static int   g_n      = 24;
+static int   g_bri    = 180;
+static int   g_dim    = 2;       // %, дежурный белый
+static int   g_gain   = 16;
+static float g_timeMs = 25;      // 25 мс — усредняет мерцание ламп 100 Гц
+static int   g_min    = 100;     // абсолютный порог C
+static float g_bright = 2.0;     // источник ярче фона во столько раз
+static float g_tol    = 0.06;
+static float g_sat    = 2.0;
+static int   g_diff   = 90;
+static bool  g_live   = false;
+
+// ---- состояние ----
+enum State { S_HELLO, S_WAIT, S_STANDBY };
+static State    g_state = S_HELLO;
+static uint32_t g_stateT0 = 0;
+static bool     g_hasColor = false;                  // поймал цвет (иначе — дежурный белый)
+static uint8_t  cur[3], from[3], target[3];
+static int      fadeStep = FADE_STEPS;
+static uint32_t lastFade = 0;
+static bool     g_pubPending = false;
+
+// ---- датчик ----
+static bool     g_apdsOk = false;
+static uint8_t  g_apdsId = 0;
+static uint16_t c_, r_, g_, b_;
+static float    bg = 0;
+static int      same = 0;
+static float    acc[3], ref[3];
+static const char* g_name = "-";
+static String   g_diag = "-";
+static String   pendingCmd;
+
+// ---------- лента ----------
+static void fillRGB(uint8_t r, uint8_t g, uint8_t b) {
+  for (int i = 0; i < MAX_LEDS; i++) strip.setPixelColor(i, i < g_n ? strip.Color(r, g, b) : 0);
+  strip.show();
+}
+
+static void showState() {
+  if (g_state == S_WAIT) { fillRGB(0, 0, 0); return; }
+  if (g_state == S_HELLO) {                                   // 15 с белый, потом плавно в ноль
+    uint32_t t = millis() - g_stateT0;
+    float k = t < HELLO_MS ? 1.0f : max(0.0f, 1.0f - (t - HELLO_MS) / (float)HELLO_FADE_MS);
+    uint8_t w = g_bri * k;
+    fillRGB(w, w, w);
+    return;
+  }
+  if (!g_hasColor) { uint8_t w = 255 * g_dim / 100; fillRGB(w, w, w); return; }
+  float k = g_bri / 255.0f;
+  fillRGB(cur[0] * k, cur[1] * k, cur[2] * k);
+}
+
+static void blinkRed3() {
+  for (int i = 0; i < 3; i++) {
+    fillRGB(180, 0, 0); delay(300);
+    fillRGB(0, 0, 0);   delay(300);
+  }
+}
+
+// ---------- APDS-9960 по регистрам (клон с ID 0x9E — библиотеки не принимают) ----------
+#define APDS_ADDR 0x39
+static bool apdsWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(APDS_ADDR); Wire.write(reg); Wire.write(v);
+  return Wire.endTransmission() == 0;
+}
+static bool apdsRead(uint8_t reg, uint8_t* buf, uint8_t n) {
+  Wire.beginTransmission(APDS_ADDR); Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)APDS_ADDR, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+static void applySensor() {
+  int ag = g_gain >= 64 ? 3 : g_gain >= 16 ? 2 : g_gain >= 4 ? 1 : 0;
+  apdsWrite(0x81, constrain(256 - (int)lroundf(g_timeMs / 2.78f), 0, 255));  // ATIME
+  apdsWrite(0x8F, ag);                                                        // CONTROL: AGAIN
+}
+static bool apdsInit() {
+  uint8_t id;
+  if (!apdsRead(0x92, &id, 1)) return false;
+  g_apdsId = id;
+  applySensor();
+  apdsWrite(0x80, 0x03);                                      // PON | AEN — мерит непрерывно
+  return true;
+}
+// Последний готовый замер; false — датчик не ответил
+static bool apdsSample() {
+  uint8_t st, d[8];
+  if (!apdsRead(0x93, &st, 1)) return false;
+  if (!(st & 0x01)) return true;                              // новый ещё не готов — оставляем старый
+  if (!apdsRead(0x94, d, 8)) return false;
+  c_ = d[0] | d[1] << 8; r_ = d[2] | d[3] << 8;
+  g_ = d[4] | d[5] << 8; b_ = d[6] | d[7] << 8;
+  return true;
+}
+
+// Проверка проводов: какие пины подтянуты к 3,3 В снаружи (подтяжки модуля на SDA/SCL),
+// какие прижаты к земле; датчик ищем на всех парах пинов
+static const int DIAG_PINS[] = {0, 1, 2, 4, 5, 6, 7, 10};    // GPIO3 — лента, 8/9 — загрузочные, 20/21 — антенна
+static String wireDiag() {
+  const int N = sizeof(DIAG_PINS) / sizeof(DIAG_PINS[0]);
+  Wire.end();
+  String up, low;
+  for (int i = 0; i < N; i++) {
+    pinMode(DIAG_PINS[i], INPUT_PULLDOWN); delay(2);
+    if (digitalRead(DIAG_PINS[i])) up += " G" + String(DIAG_PINS[i]);
+    pinMode(DIAG_PINS[i], INPUT_PULLUP); delay(2);
+    if (!digitalRead(DIAG_PINS[i])) low += " G" + String(DIAG_PINS[i]);
+    pinMode(DIAG_PINS[i], INPUT);
+  }
+  String found;
+  for (int i = 0; i < N && !found.length(); i++)
+    for (int j = 0; j < N && !found.length(); j++) {
+      if (i == j) continue;
+      Wire.begin(DIAG_PINS[i], DIAG_PINS[j], 100000);
+      Wire.beginTransmission(APDS_ADDR);
+      if (Wire.endTransmission() == 0) found = " APDS на SDA" + String(DIAG_PINS[i]) + " SCL" + String(DIAG_PINS[j]) + "!";
+      Wire.end();
+    }
+  Wire.begin(I2C_SDA, I2C_SCL);
+  return "up:" + (up.length() ? up : String(" нет")) + " | к земле:" + (low.length() ? low : String(" нет")) + found;
+}
+
+// ---------- сеть ----------
+static void wifiBegin() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+// Ошибка: 3 красных, гасим всё и спим 30 с. Новая OTA-прошивка, которая не может
+// пройти проверку 10 пробуждений подряд, — откатывается.
+static void failAndSleep(const String& why) {
+  g_diag = "FAIL: " + why;
+  Serial.printf("[SEED] %s — 3 красных и сон %d с\n", g_diag.c_str(), SLEEP_S);
+  if (mqtt.connected()) { mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true); mqtt.loop(); delay(100); }
+  blinkRed3();
+  fillRGB(0, 0, 0);
+  if (g_ota_pending && ++rtcPendingFails >= ROLLBACK_FAILS) {
+    Serial.println(F("[OTA] новая прошивка 10 раз не прошла проверку — ОТКАТ"));
+    delay(200);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+  Serial.flush();
+  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_S * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+static void ota_confirm_or_rollback() {
+  if (!g_ota_pending) return;
+  if (WiFi.status() == WL_CONNECTED && mqtt.connected() && g_apdsOk) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    g_ota_pending = false; rtcPendingFails = 0;
+    Serial.println("[OTA] сеть, хаб и датчик есть — прошивка ПОДТВЕРЖДЕНА");
+  } else if (millis() > ROLLBACK_TIMEOUT_MS) {
+    Serial.println("[OTA] 5 мин без сети/хаба — ОТКАТ на предыдущую прошивку");
+    delay(200);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
+static void publishColor() {
+  char b[16];
+  if (g_hasColor) snprintf(b, sizeof(b), "%u,%u,%u", cur[0], cur[1], cur[2]);
+  else            snprintf(b, sizeof(b), "0,0,0");
+  mqtt.publish(TOPIC_BASE "color", b, 0, true);
+  g_pubPending = false;
+  Serial.printf("[SEED] платформе ушёл цвет %s\n", b);
+}
+
+// Фильтр 2: «событие на пине семени». Какое — ещё не придумано, пока всегда «да».
+static bool gateEvent() { return true; }
+
+// ---------- цвет ----------
+static const char* nameOf(const float f[3]) {
+  float mx = max(f[0], max(f[1], f[2])), mn = min(f[0], min(f[1], f[2]));
+  if (mx <= 0 || (mx - mn) / mx < 0.15f) return "WHITE";
+  float h;
+  if (mx == f[0])      h = 60 * fmodf((f[1] - f[2]) / (mx - mn), 6);
+  else if (mx == f[1]) h = 60 * ((f[2] - f[0]) / (mx - mn) + 2);
+  else                 h = 60 * ((f[0] - f[1]) / (mx - mn) + 4);
+  if (h < 0) h += 360;
+  if (h < 20 || h >= 330) return "RED";
+  if (h < 45)  return "ORANGE";
+  if (h < 70)  return "YELLOW";
+  if (h < 160) return "GREEN";
+  if (h < 200) return "CYAN";
+  if (h < 260) return "BLUE";
+  return "PURPLE";
+}
+
+static void toLed(const float f[3], uint8_t out[3]) {      // доли → цвет ленты, слабые каналы прижаты
+  float mx = max(f[0], max(f[1], f[2]));
+  for (int i = 0; i < 3; i++) out[i] = mx > 0 ? (uint8_t)lroundf(255 * powf(f[i] / mx, g_sat)) : 0;
+}
+
+static int colorDiff(const uint8_t a[3], const uint8_t b[3]) {
+  return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]);
+}
+
+static void startFade(const uint8_t to[3]) {
+  if (!g_hasColor) {                                          // с дежурного белого — от него
+    uint8_t w = 255 * g_dim / 100 * 255 / max(g_bri, 1);
+    cur[0] = cur[1] = cur[2] = min(255, (int)w);
+    g_hasColor = true;
+  }
+  memcpy(from, cur, 3); memcpy(target, to, 3);
+  fadeStep = 0; lastFade = millis();
+}
+
+static void fadeTick() {
+  if (fadeStep >= FADE_STEPS || millis() - lastFade < FADE_MS) return;
+  lastFade = millis();
+  fadeStep++;
+  for (int i = 0; i < 3; i++) cur[i] = from[i] + (target[i] - from[i]) * fadeStep / FADE_STEPS;
+  showState();
+  if (fadeStep == FADE_STEPS) {
+    Serial.printf("[SEED] стал %u,%u,%u\n", cur[0], cur[1], cur[2]);
+    g_pubPending = true;                                      // платформе — по gateEvent()
+  }
+}
+
+static void onSample() {
+  float sum = (float)r_ + g_ + b_;
+  bool src = sum > 0 && c_ >= g_min && c_ >= bg * g_bright;  // сравнение — с фоном ДО этого замера
+  bg = bg <= 0 ? c_ : bg * 0.985f + c_ * 0.015f;             // ~10 с при замере раз в 150 мс
+  if (!src) { same = 0; return; }
+  float f[3] = {r_ / sum, g_ / sum, b_ / sum};
+  g_name = nameOf(f);
+  bool like = same > 0;
+  for (int i = 0; i < 3 && like; i++) like = fabsf(f[i] - ref[i]) < g_tol;
+  if (!like) { same = 0; memcpy(ref, f, sizeof(ref)); acc[0] = acc[1] = acc[2] = 0; }
+  for (int i = 0; i < 3; i++) acc[i] += f[i];
+  if (++same < NEED_SAME) return;
+  float avg[3] = {acc[0] / same, acc[1] / same, acc[2] / same};
+  same = 0;
+  uint8_t to[3]; toLed(avg, to);
+  if (g_hasColor) {
+    const uint8_t* dest = fadeStep < FADE_STEPS ? target : cur;
+    int d = colorDiff(to, dest);
+    if (d < g_diff) return;                                   // фильтр 1: тот же цвет
+  }
+  Serial.printf("[SEED] принят %s → %u,%u,%u\n", nameOf(avg), to[0], to[1], to[2]);
+  startFade(to);
+}
+
+static String infoLine() {
+  char b[64];
+  if (g_live) {
+    float sum = (float)r_ + g_ + b_;
+    float f[3] = {sum ? r_ / sum : 0, sum ? g_ / sum : 0, sum ? b_ / sum : 0};
+    snprintf(b, sizeof(b), "LIVE c%u R%.0f G%.0f B%.0f %s", c_, f[0] * 100, f[1] * 100, f[2] * 100, nameOf(f));
+  } else {
+    const char* st = g_state == S_HELLO ? "HELLO" : g_state == S_WAIT ? "WAIT" : "STANDBY";
+    if (g_hasColor) snprintf(b, sizeof(b), "%s %s %u,%u,%u c%u bg%.0f %d/%d", st, g_name, cur[0], cur[1], cur[2], c_, bg, same, NEED_SAME);
+    else            snprintf(b, sizeof(b), "%s white%d%% c%u bg%.0f %d/%d", st, g_dim, c_, bg, same, NEED_SAME);
+  }
+  return b;
+}
+
+static void handleCmd(String s) {
+  s.trim(); s.toUpperCase();
+  int sp = s.indexOf(' ');
+  String k = sp < 0 ? s : s.substring(0, sp);
+  String a = sp < 0 ? "" : s.substring(sp + 1);
+  float v = a.length() ? a.toFloat() : -1;
+  if (k == "STANDBY") {                                       // дежурный свет, ловим цвет с нуля
+    g_state = S_STANDBY; g_hasColor = false; fadeStep = FADE_STEPS; same = 0;
+    g_pubPending = true;
+  }
+  else if (k == "OFF") { g_state = S_WAIT; g_hasColor = false; fadeStep = FADE_STEPS; g_pubPending = true; }
+  else if (k == "COLOR") {
+    int r, g, b;
+    if (sscanf(a.c_str(), "%d %d %d", &r, &g, &b) != 3 && sscanf(a.c_str(), "%d,%d,%d", &r, &g, &b) != 3) return;
+    g_state = S_STANDBY; g_hasColor = true; fadeStep = FADE_STEPS;
+    cur[0] = constrain(r, 0, 255); cur[1] = constrain(g, 0, 255); cur[2] = constrain(b, 0, 255);
+    publishColor();                                           // ручной цвет — платформе сразу
+  }
+  else if (k == "DIM"    && v >= 0) { g_dim = constrain((int)v, 0, 100); prefs.putInt("dim", g_dim); }
+  else if (k == "BRI"    && v >= 0) { g_bri = constrain((int)v, 0, 255); prefs.putInt("bri", g_bri); }
+  else if (k == "N"      && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); }
+  else if (k == "GAIN"   && v > 0)  { g_gain = v;   prefs.putInt("gain", g_gain); applySensor(); }
+  else if (k == "TIME"   && v > 0)  { g_timeMs = v; prefs.putFloat("time", g_timeMs); applySensor(); }
+  else if (k == "MIN"    && v >= 0) { g_min = v;    prefs.putInt("min", g_min); }
+  else if (k == "BRIGHT" && v > 0)  { g_bright = v; prefs.putFloat("bright", g_bright); }
+  else if (k == "DIFF"   && v >= 0) { g_diff = v;   prefs.putInt("diff", g_diff); }
+  else if (k == "TOL"    && v > 0)  g_tol = v;
+  else if (k == "SAT"    && v > 0)  g_sat = v;
+  else if (k == "LIVE")             g_live = v > 0;
+  else if (k == "DIAG") {
+    g_diag = wireDiag(); g_apdsOk = apdsInit();
+    mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
+    Serial.printf("[diag] %s\n", g_diag.c_str());
+  }
+  else { Serial.println(F("? STANDBY, OFF, COLOR r g b, DIM, BRI, N, GAIN, TIME, MIN, BRIGHT, DIFF, TOL, SAT, LIVE 0|1, DIAG")); return; }
+  showState();
+  char b[64];
+  snprintf(b, sizeof(b), "n%d bri%d dim%d g%d t%.0f min%d br%.1f d%d", g_n, g_bri, g_dim, g_gain, g_timeMs, g_min, g_bright, g_diff);
+  Serial.printf("ok %s: %s\n", k.c_str(), b);
+}
+
+// ---------- самопроверка ----------
+void setup() {
+  {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
+  }
+  if (!g_ota_pending) rtcPendingFails = 0;
+  Serial.begin(115200);
+  delay(300);
+  Serial.printf("\n=== СЕМЯ (Seed) — проснулось: %s ===\n",
+                esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER ? "после сна" : "включение");
+
+  prefs.begin("seed", false);
+  g_n      = prefs.getInt("n", g_n);
+  g_bri    = prefs.getInt("bri", g_bri);
+  g_dim    = prefs.getInt("dim", g_dim);
+  g_gain   = prefs.getInt("gain", g_gain);
+  g_timeMs = prefs.getFloat("time", g_timeMs);
+  g_min    = prefs.getInt("min", g_min);
+  g_bright = prefs.getFloat("bright", g_bright);
+  g_diff   = prefs.getInt("diff", g_diff);
+
+  strip.begin();
+  fillRGB(0, 0, 0);
+
+  // 3) датчик — сразу, это быстро
+  Wire.begin(I2C_SDA, I2C_SCL);
+  g_apdsOk = apdsInit();
+  if (g_apdsOk) Serial.printf("[check] датчик OK, ID 0x%02X\n", g_apdsId);
+
+  // 1) Wi-Fi
+  wifiBegin();
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < WIFI_WAIT_MS) delay(100);
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  Serial.printf("[check] Wi-Fi %s %s rssi %d\n", wifiOk ? "OK" : "НЕТ", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+
+  // 2) хаб
+  bool hubOk = false;
+  if (wifiOk) {
+    mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
+    mqtt.begin();
+    t0 = millis();
+    while (!mqtt.connected() && millis() - t0 < HUB_WAIT_MS) { mqtt.loop(); delay(20); }
+    hubOk = mqtt.connected();
+    Serial.printf("[check] хаб %s\n", hubOk ? "OK" : "НЕТ");
+  }
+
+  if (!wifiOk || !hubOk || !g_apdsOk) {
+    String why;
+    if (!wifiOk)   why += "нет Wi-Fi ";
+    if (!hubOk)    why += "нет хаба ";
+    if (!g_apdsOk) why += "нет датчика (" + wireDiag() + ")";
+    failAndSleep(why);                                        // не возвращается
+  }
+
+  g_diag = "OK: Wi-Fi " + String(WiFi.RSSI()) + " dBm, хаб, датчик ID 0x" + String(g_apdsId, HEX);
+  Serial.printf("[SEED] %s — белый 15 с\n", g_diag.c_str());
+  mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
+  mqtt.publish(TOPIC_BASE "color", "0,0,0", 0, true);
+  mqtt.publish(TOPIC_BASE "buttons",
+    "Standby:" TOPIC_BASE "cmd:STANDBY|"
+    "Off:"     TOPIC_BASE "cmd:OFF|"
+    "Live:"    TOPIC_BASE "cmd:LIVE 1|"
+    "Diag:"    TOPIC_BASE "cmd:DIAG", 0, true);
+
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword("chrono");
+  ArduinoOTA.onStart([]()  { strip.clear(); strip.show(); Serial.println(F("[OTA] start")); });
+  ArduinoOTA.onEnd([]()    { Serial.println(F("\n[OTA] done")); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", e); });
+  ArduinoOTA.begin();
+
+  g_state = S_HELLO; g_stateT0 = millis();
+}
+
+void loop() {
+  ArduinoOTA.handle();
+  ota_confirm_or_rollback();
+  mqtt.loop();
+
+  // в работе: нет Wi-Fi/хаба дольше минуты — ошибка, сон, на пробуждении — полная проверка
+  static uint32_t downSince = 0;
+  if (WiFi.status() == WL_CONNECTED && mqtt.connected()) downSince = 0;
+  else if (!downSince) downSince = millis();
+  else if (millis() - downSince > LOST_MS) failAndSleep("пропала сеть/хаб в работе");
+
+  if (pendingCmd.length()) { String c = pendingCmd; pendingCmd = ""; handleCmd(c); }
+  if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
+
+  if (g_state == S_HELLO && millis() - g_stateT0 > HELLO_MS + HELLO_FADE_MS) {
+    g_state = S_WAIT;
+    Serial.println(F("[SEED] погасло, жду STANDBY с хаба"));
+  }
+
+  static uint32_t lastSample = 0, lastFrame = 0;
+  if (millis() - lastSample >= SAMPLE_MS) {
+    lastSample = millis();
+    if (!apdsSample()) failAndSleep("датчик пропал в работе (" + wireDiag() + ")");
+    if (g_state == S_STANDBY) onSample();
+  }
+  fadeTick();
+  if (g_pubPending && gateEvent()) publishColor();
+  if (millis() - lastFrame >= 20) { lastFrame = millis(); if (fadeStep >= FADE_STEPS) showState(); }
+
+  static uint32_t lastPub = 0, lastRssi = 0;
+  if (millis() - lastPub >= (g_live ? 250 : 1000)) {
+    lastPub = millis();
+    bool lit = g_state == S_HELLO || g_state == S_STANDBY;
+    mqtt.publish(TOPIC_BASE "state", lit ? "ON" : "OFF");
+    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+  }
+  if (millis() - lastRssi >= 5000) {
+    lastRssi = millis();
+    mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str());
+  }
+  delay(2);
+}
