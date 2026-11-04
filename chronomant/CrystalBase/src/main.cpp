@@ -8,20 +8,31 @@
  * 255, свой период 3..5 с и своя фаза. Цвет 0,0,0 (кристалл погашен) — лента гаснет.
  * Фильтры «когда менять цвет» стоят в кристалле — сюда приходит уже решённое.
  *
+ * СЕМЯ НА МЕСТЕ — по току беспроводной зарядки: шунт R (3 Ом) в минусе зарядки, напряжение
+ * на нём меряет АЦП (GPIO1, через 10 кОм + 10 мкФ). Заряд идёт (ток > ON мА 0,3 с) —
+ * семя стоит; ток < OFF мА 1 с — сняли. В AUTO лента горит цветом семени, только пока
+ * семя стоит. Состояние — quest/chronomage/crbase/seed (ON/OFF, retained).
+ * Калибровка: CAL EMPTY (зарядка пустая, 5 с), CAL SEED (семя заряжается, 5 с) —
+ * пороги ON/OFF считаются сами и запоминаются.
+ *
  * Подключение:
  *   DATA ленты → резистор 100–330 Ом → GPIO3 (провод ≤ 30–50 см)
  *   БП 24 В ≥ 3 А на ленту, GND БП соединить с GND C3
  *   3,3 В на DATA без сдвига уровня — на грани порога WS2811. Глючит — инвертирующий
  *   сдвиг на BSS138/2N7000 с подтяжкой к 5 В (тогда в прошивке нужен инверсный вывод).
  *   GPIO20/21 не трогаем — рядом антенна. GPIO2/8/9 — загрузочные.
+ *   Шунт: БП(−) ── 3 Ом ── GND зарядки; точка «GND зарядки» → 10 кОм → GPIO1, 10 мкФ на GND ESP.
+ *   GND ESP — только к минусу БП ДО шунта, иначе ток зарядки пойдёт в обход.
  *
  * Хаб: quest/chronomage/crbase/
  *   info  — "CRYSTAL 0,40,255 GRB 50px" / "WORK" / "TEST R"
  *   state — ON, когда лента горит
  *   cmd   — AUTO (цвет кристалла), WORK (рабочий свет, белый), OFF,
  *           TEST (по кругу R, G, B на всю ленту — узнать порядок цветов),
- *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей (50), SEG пикселей в отрезке (10)
- *   ORDER/N/SEG помнятся после перезагрузки. Режим после старта — AUTO.
+ *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей (50), SEG пикселей в отрезке (10),
+ *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO
+ *           (запомнить смещение АЦП: зарядка пустая или выключена)
+ *   ORDER/N/SEG/ON/OFF/R/ZERO помнятся после перезагрузки. Режим после старта — AUTO.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -52,6 +63,12 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define PULSE_LO    200
 #define PULSE_HI    250
 #define FRAME_MS    20
+#define SHUNT_PIN   1            // АЦП: напряжение на шунте
+#define ADC_EVERY   10           // мс между отсчётами
+#define AVG_N       20           // отсчётов в среднем (0,2 с)
+#define ON_HOLD_MS  300
+#define OFF_HOLD_MS 1000
+#define CAL_MS      5000
 
 PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
 Adafruit_NeoPixel strip(MAX_PIX, LED_PIN, NEO_GRB + NEO_KHZ800);
@@ -60,6 +77,21 @@ Preferences prefs;
 static int    g_n   = 50;        // пикселей
 static int    g_seg = 10;        // пикселей в отрезке (1 м)
 static String g_order = "GRB";
+
+// ---- семя на месте (ток зарядки) ----
+static float  g_rShunt = 3.0;    // Ом
+static float  g_onMa   = 40;     // выше — заряд идёт
+static float  g_offMa  = 15;     // ниже — сняли
+static float  g_zeroMv = 0;      // смещение АЦП
+static float  g_ma     = 0;      // ток, среднее за 0,2 с
+static float  g_maPeak = 0;      // максимум за секунду (для LIVE)
+static bool   g_seed   = false;  // семя стоит
+static bool   g_live   = false;
+// калибровка
+static int    g_calKind = 0;     // 0 — нет, 1 — EMPTY, 2 — SEED
+static uint32_t g_calT0 = 0;
+static float  g_calMin, g_calMax, g_calSum; static int g_calCnt;
+static float  g_emptyMax = -1, g_seedMin = -1;
 
 enum Mode { M_AUTO, M_WORK, M_OFF, M_TEST };
 static Mode g_mode = M_AUTO;
@@ -91,7 +123,7 @@ static void setTarget(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 static void applyMode() {
-  if (g_mode == M_AUTO) setTarget(crystal[0], crystal[1], crystal[2]);
+  if (g_mode == M_AUTO) { if (g_seed) setTarget(crystal[0], crystal[1], crystal[2]); else setTarget(0, 0, 0); }
   if (g_mode == M_WORK) setTarget(255, 255, 255);
   if (g_mode == M_OFF)  setTarget(0, 0, 0);
 }
@@ -124,13 +156,68 @@ static bool lit() {
   return g_mode == M_TEST || cur[0] + cur[1] + cur[2] > 1 || target[0] + target[1] + target[2] > 0;
 }
 
+// ---------- ток зарядки ----------
+static void calFinish() {
+  float avg = g_calCnt ? g_calSum / g_calCnt : 0;
+  char b[64];
+  snprintf(b, sizeof(b), "CAL %s: %.0f..%.0f мА, ср %.0f", g_calKind == 1 ? "EMPTY" : "SEED", g_calMin, g_calMax, avg);
+  if (g_calKind == 1) g_emptyMax = g_calMax; else g_seedMin = g_calMin;
+  Serial.println(b); mqtt.publish(TOPIC_BASE "cal", b, 0, true);
+  g_calKind = 0;
+  if (g_emptyMax >= 0 && g_seedMin >= 0) {
+    if (g_seedMin > g_emptyMax * 1.5f + 5) {                  // есть зазор — пороги в нём
+      g_onMa  = g_emptyMax + (g_seedMin - g_emptyMax) * 0.5f;
+      g_offMa = g_emptyMax + (g_seedMin - g_emptyMax) * 0.2f;
+      prefs.putFloat("on", g_onMa); prefs.putFloat("off", g_offMa);
+      snprintf(b, sizeof(b), "CAL OK: ON %.0f мА, OFF %.0f мА (пусто ≤%.0f, заряд ≥%.0f)", g_onMa, g_offMa, g_emptyMax, g_seedMin);
+    } else {
+      snprintf(b, sizeof(b), "CAL ПЛОХО: пусто до %.0f мА, заряд от %.0f — не разделить", g_emptyMax, g_seedMin);
+    }
+    Serial.println(b); mqtt.publish(TOPIC_BASE "cal", b, 0, true);
+  }
+}
+
+static void shuntTick() {
+  static uint32_t last = 0, aboveSince = 0, belowSince = 0, peakT = 0;
+  static float sum = 0; static int n = 0;
+  if (millis() - last < ADC_EVERY) return;
+  last = millis();
+  sum += analogReadMilliVolts(SHUNT_PIN);
+  if (++n < AVG_N) return;
+  float mv = sum / n - g_zeroMv;
+  sum = 0; n = 0;
+  g_ma = max(0.0f, mv / g_rShunt);
+  if (millis() - peakT > 1000) { peakT = millis(); g_maPeak = 0; }
+  g_maPeak = max(g_maPeak, g_ma);
+
+  if (g_calKind) {
+    g_calMin = min(g_calMin, g_ma); g_calMax = max(g_calMax, g_ma); g_calSum += g_ma; g_calCnt++;
+    if (millis() - g_calT0 >= CAL_MS) calFinish();
+  }
+
+  bool was = g_seed;
+  if (g_ma > g_onMa)  { belowSince = 0; if (!aboveSince) aboveSince = millis(); if (millis() - aboveSince >= ON_HOLD_MS)  g_seed = true; }
+  else                aboveSince = 0;
+  if (g_ma < g_offMa) { if (!belowSince) belowSince = millis(); if (millis() - belowSince >= OFF_HOLD_MS) g_seed = false; }
+  else                belowSince = 0;
+  if (g_seed != was) {
+    Serial.printf("[BASE] семя %s (%.0f мА)\n", g_seed ? "ПОСТАВИЛИ" : "СНЯЛИ", g_ma);
+    mqtt.publish(TOPIC_BASE "seed", g_seed ? "ON" : "OFF", 0, true);
+    if (g_mode == M_AUTO) applyMode();
+  }
+}
+
 static String infoLine() {
   char b[64];
+  if (g_live) {
+    snprintf(b, sizeof(b), "LIVE %.0f мА (пик %.0f) ON>%.0f OFF<%.0f семя %s", g_ma, g_maPeak, g_onMa, g_offMa, g_seed ? "ДА" : "нет");
+    return b;
+  }
   if (g_mode == M_TEST)      snprintf(b, sizeof(b), "TEST %c %s %dpx", "RGB"[(millis() / 2000) % 3], g_order.c_str(), g_n);
   else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %s %dpx", g_order.c_str(), g_n);
   else if (g_mode == M_OFF)  snprintf(b, sizeof(b), "OFF");
-  else snprintf(b, sizeof(b), "CRYSTAL %u,%u,%u %s %dx%d", crystal[0], crystal[1], crystal[2], g_order.c_str(),
-                (g_n + g_seg - 1) / g_seg, g_seg);
+  else snprintf(b, sizeof(b), "SEED %s %u,%u,%u %.0fmA %s %dx%d", g_seed ? "ON" : "off", crystal[0], crystal[1], crystal[2],
+                g_ma, g_order.c_str(), (g_n + g_seg - 1) / g_seg, g_seg);
   return b;
 }
 
@@ -149,7 +236,7 @@ static void handleCmd(String s) {
   String a = sp < 0 ? "" : s.substring(sp + 1);
   if      (k == "AUTO") { g_mode = M_AUTO; applyMode(); }
   else if (k == "WORK") { g_mode = M_WORK; applyMode(); }
-  else if (k == "OFF")  { g_mode = M_OFF;  applyMode(); }
+  else if (k == "OFF" && !a.length()) { g_mode = M_OFF; applyMode(); }
   else if (k == "TEST") { g_mode = M_TEST; }
   else if (k == "ORDER" && a.length() == 3) {
     g_order = a; prefs.putString("order", g_order);
@@ -157,7 +244,22 @@ static void handleCmd(String s) {
   }
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
   else if (k == "SEG" && a.toInt() > 0) { g_seg = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("seg", g_seg); }
-  else { Serial.println(F("? AUTO, WORK, OFF, TEST, ORDER GRB|RGB|BRG|RBG|GBR|BGR, N, SEG")); return; }
+  else if (k == "LIVE")                 g_live = a.toInt() > 0;
+  else if (k == "CAL" && (a == "EMPTY" || a == "SEED")) {
+    g_calKind = a == "EMPTY" ? 1 : 2; g_calT0 = millis();
+    g_calMin = 1e9; g_calMax = 0; g_calSum = 0; g_calCnt = 0;
+    mqtt.publish(TOPIC_BASE "cal", ("CAL " + a + ": меряю 5 с...").c_str(), 0, true);
+  }
+  else if (k == "ON"  && a.toFloat() > 0)  { g_onMa = a.toFloat();   prefs.putFloat("on", g_onMa); }
+  else if (k == "OFF" && a.length())       { g_offMa = a.toFloat();  prefs.putFloat("off", g_offMa); }
+  else if (k == "R"   && a.toFloat() > 0)  { g_rShunt = a.toFloat(); prefs.putFloat("r", g_rShunt); }
+  else if (k == "ZERO") {                                     // смещение АЦП — при пустой зарядке
+    float sum = 0;
+    for (int i = 0; i < 100; i++) { sum += analogReadMilliVolts(SHUNT_PIN); delay(5); }
+    g_zeroMv = sum / 100; prefs.putFloat("zero", g_zeroMv);
+    Serial.printf("[BASE] ноль АЦП %.1f мВ\n", g_zeroMv);
+  }
+  else { Serial.println(F("? AUTO, WORK, OFF, TEST, ORDER, N, SEG, LIVE 0|1, CAL EMPTY|SEED, ON мА, OFF мА, R Ом, ZERO")); return; }
   Serial.printf("ok: %s\n", infoLine().c_str());
   mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
 }
@@ -208,6 +310,11 @@ void setup() {
   g_n     = prefs.getInt("n", g_n);
   g_seg   = prefs.getInt("seg", g_seg);
   g_order = prefs.getString("order", g_order);
+  g_onMa   = prefs.getFloat("on", g_onMa);
+  g_offMa  = prefs.getFloat("off", g_offMa);
+  g_rShunt = prefs.getFloat("r", g_rShunt);
+  g_zeroMv = prefs.getFloat("zero", g_zeroMv);
+  analogSetPinAttenuation(SHUNT_PIN, ADC_6db);             // 0..~1,3 В: 3 Ом × 300 мА = 0,9 В
 
   randomSeed(esp_random());
   for (int s = 0; s < MAX_SEG; s++) {
@@ -238,11 +345,15 @@ void setup() {
   mqtt.subscribe(T_CRYSTAL, [](const char* t, const char* p) { pendingColor = p; });
   mqtt.connected_callback = []() {
     Serial.println(F("[MQTT] connected"));
+    mqtt.publish(TOPIC_BASE "seed", g_seed ? "ON" : "OFF", 0, true);
     mqtt.publish(TOPIC_BASE "buttons",
       "Auto:"  TOPIC_BASE "cmd:AUTO|"
       "Work:"  TOPIC_BASE "cmd:WORK|"
       "Off:"   TOPIC_BASE "cmd:OFF|"
       "Test:"  TOPIC_BASE "cmd:TEST|"
+      "Live:"  TOPIC_BASE "cmd:LIVE 1|"
+      "Cal empty:" TOPIC_BASE "cmd:CAL EMPTY|"
+      "Cal seed:"  TOPIC_BASE "cmd:CAL SEED|"
       "GRB:"   TOPIC_BASE "cmd:ORDER GRB|"
       "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
       "BRG:"   TOPIC_BASE "cmd:ORDER BRG", 0, true);
@@ -260,11 +371,12 @@ void loop() {
   if (pendingColor.length()) { String c = pendingColor; pendingColor = ""; onCrystal(c); }
   if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
 
+  shuntTick();
   static uint32_t lastFrame = 0;
   if (millis() - lastFrame >= FRAME_MS) { lastFrame = millis(); frame(); }
 
   static uint32_t lastPub = 0, lastRssi = 0;
-  if (millis() - lastPub >= 1000) {
+  if (millis() - lastPub >= (g_live ? 250 : 1000)) {
     lastPub = millis();
     mqtt.publish(TOPIC_BASE "state", lit() ? "ON" : "OFF");
     mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
