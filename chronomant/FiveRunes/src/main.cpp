@@ -381,6 +381,15 @@ static void spinFor(float v, uint32_t ms) {
   }
 }
 
+static String teachInfo();
+static int  g_shown_rune = -1;                // на какой руне стоит стрелка (-1 — неизвестно)
+// Стрелка в середину сектора руны k (сначала строка на хаб — стрелка едет несколько секунд)
+static void showRune(int k) {
+  mqtt.publish(TOPIC_BASE "info", teachInfo().c_str());
+  g_mode = M_RAW;
+  g_shown_rune = goAngle(bnd(k) + wrap360(bnd(k + 1) - bnd(k)) / 2) ? k : -1;
+}
+
 static void gameRound(int k);
 static void gameTest() { gameRound(-1); }
 static void tour() {
@@ -574,6 +583,10 @@ static void nfcPoll() {
     char now[24] = "";
     if (nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &len, 500))
       for (int i = 0, k = 0; i < len && i < 7; i++) k += snprintf(now + k, sizeof(now) - k, "%02X", uid[i]);
+    // одиночный пропуск чтения — не «убрали»: иначе следом та же карта приходит как новая
+    static uint8_t misses[8];
+    if (!now[0] && g_card[ch][0] && ++misses[ch] < 3) continue;
+    if (now[0]) misses[ch] = 0;
     if (strcmp(now, g_card[ch])) {
       if (now[0]) { Serial.printf("[nfc] канал %d: карта %s\n", ch, now); onCard(ch, now); }
       else        Serial.printf("[nfc] канал %d: карту убрали (%s)\n", ch, g_card[ch]);
@@ -588,6 +601,10 @@ static void nfcPoll() {
 static int  g_teach_rune = 0;                 // какую руну сейчас учим
 static char g_last_uid[24] = "";              // последняя приложенная карта (hex без двоеточий)
 static int  g_last_ch = -1;                   // на каком канале её прочитали
+static uint32_t g_other_ms = 0;               // когда считыватель последний раз видел ДРУГУЮ карту (соседние в поле)
+static char g_warn[40] = "";                  // отказ записи — показываем на хабе вместо карты
+static bool g_check = false;                  // режим проверки: положили выученную карту — стрелка едет к её руне
+static void showRune(int k);
 
 static int cardRune(const char *uid) {        // -1 — карта не выучена
   Preferences p; p.begin("cards", true);
@@ -611,22 +628,42 @@ static String teachInfo() {
   if (g_last_uid[0]) {
     int r = cardRune(g_last_uid);
     char rs[4]; snprintf(rs, sizeof(rs), r < 0 ? "?" : "%d", r);
-    snprintf(b, sizeof(b), "руна %d | %s к%d → %s | карт %d%s", g_teach_rune, g_last_uid, g_last_ch, rs, n, tail);
+    char head[24];
+    if (g_check) snprintf(head, sizeof(head), "проверка");
+    else         snprintf(head, sizeof(head), "руна %d", g_teach_rune);
+    if (g_warn[0]) snprintf(b, sizeof(b), "%s | %s! | карт %d%s", head, g_warn, n, tail);
+    else snprintf(b, sizeof(b), "%s | %s к%d → %s | карт %d%s", head, g_last_uid, g_last_ch, rs, n, tail);
+  } else if (g_check) {
+    snprintf(b, sizeof(b), "проверка | положи карту | карт %d%s", n, tail);
   } else {
     snprintf(b, sizeof(b), "руна %d | приложи карту | карт %d%s", g_teach_rune, n, tail);
   }
   return b;
 }
 static void onCard(int ch, const char *uid) {   // приложили карту на канале ch, uid — hex подряд
+  if (g_last_uid[0] && strcmp(uid, g_last_uid)) g_other_ms = millis();
+  g_warn[0] = 0;
   snprintf(g_last_uid, sizeof(g_last_uid), "%s", uid);
   g_last_ch = ch;
   int r = cardRune(g_last_uid);
   Serial.printf("[teach] карта %s на канале %d: %s%d\n", g_last_uid, ch, r < 0 ? "не выучена, учим руну " : "руна ", r < 0 ? g_teach_rune : r);
   mqtt.publish(TOPIC_BASE "card", (String(ch) + " " + g_last_uid + " " + r).c_str());
   mqtt.publish(TOPIC_BASE "info", teachInfo().c_str());
+  if (g_check && r >= 0 && r != g_shown_rune) showRune(r);   // уже стоит на ней — не крутим заново
 }
 static void teachSave() {
-  if (!g_last_uid[0]) { Serial.println(F("[teach] сначала приложи карту")); return; }
+  // пишем только карту, которая лежит на считывателе сейчас, и только если рядом не мелькали другие
+  if (g_last_ch < 0 || strcmp(g_card[g_last_ch], g_last_uid)) {
+    snprintf(g_warn, sizeof(g_warn), "нет карты");
+    Serial.println(F("[teach] карты на считывателе нет — не записал"));
+    return;
+  }
+  if (millis() - g_other_ms < 2000) {
+    snprintf(g_warn, sizeof(g_warn), "неск. карт рядом");
+    Serial.println(F("[teach] за 2 с считыватель видел разные карты — убери лишние, не записал"));
+    return;
+  }
+  g_warn[0] = 0;
   Preferences p; p.begin("cards", false);
   p.putChar(g_last_uid, g_teach_rune);
   p.end();
@@ -638,6 +675,12 @@ static void teachForget() {
   p.remove(g_last_uid);
   p.end();
   Serial.printf("[teach] карта %s забыта\n", g_last_uid);
+}
+static void teachClear() {
+  Preferences p; p.begin("cards", false);
+  p.clear();
+  p.end();
+  Serial.println(F("[teach] все карты стёрты"));
 }
 static void teachList() {
   nvs_iterator_t it = nullptr;
@@ -746,6 +789,8 @@ static void command(String s) {
   int sp = s.indexOf(' ');
   String c = sp < 0 ? s : s.substring(0, sp);
   float v = sp < 0 ? 0 : s.substring(sp + 1).toFloat();
+  for (const char *m : {"p", "stop", "s", "crawl", "tick", "cal", "demo", "edge", "game", "tour", "home", "go", "gob", "j"})
+    if (c == m) g_shown_rune = -1;               // стрелку двигают руками — где она, уже неизвестно
   if      (c == "scan")  scanI2C();
   else if (c == "find")  findI2C();
   else if (c == "p")     { g_mode = M_RAW; servoUs((int)v); }
@@ -759,9 +804,15 @@ static void command(String s) {
   else if (c == "log")   g_log = (int)v;
   else if (c == "mux")   muxTest();
   else if (c == "nfc")   nfcFind();
-  else if (c == "next")  { g_teach_rune = (g_teach_rune + 1) % SECTORS; Serial.printf("[teach] учим руну %d\n", g_teach_rune); }
-  else if (c == "prev")  { g_teach_rune = (g_teach_rune + SECTORS - 1) % SECTORS; Serial.printf("[teach] учим руну %d\n", g_teach_rune); }
-  else if (c == "rune")  { g_teach_rune = constrain((int)v, 0, SECTORS - 1); Serial.printf("[teach] учим руну %d\n", g_teach_rune); }
+  else if (c == "next" || c == "prev" || c == "rune") {   // выбрать руну для обучения — стрелка показывает её
+    g_check = false;
+    g_teach_rune = c == "next" ? (g_teach_rune + 1) % SECTORS : c == "prev" ? (g_teach_rune + SECTORS - 1) % SECTORS
+                 : constrain((int)v, 0, SECTORS - 1);
+    Serial.printf("[teach] учим руну %d\n", g_teach_rune);
+    showRune(g_teach_rune);
+  }
+  else if (c == "check") { g_check = (int)v; Serial.printf("[teach] %s\n", g_check ? "проверка" : "обучение"); }
+  else if (c == "clear") teachClear();
   else if (c == "save")  teachSave();
   else if (c == "forget") teachForget();
   else if (c == "cards?") teachList();
@@ -789,8 +840,8 @@ static void command(String s) {
     if (k >= 0 && k < SECTORS) { g_bnd[k] = wrap360(g_angle + d); calSave(); Serial.printf("[mark] граница %d = %.1f°\n", k, g_bnd[k]); }
   }
   else if (c == "tdeg")  { g_tick_deg = v; calSave(); }
-  else Serial.println(F("команды: scan, p <мкс>, s <°/с>, stop, cal, tab, crawl <с/сектор>, tick <с/сектор>, lvl 0|1, log 0|1, nfc, cards 0|1, i2c, next, prev, rune N, save, forget, cards?"));
-  if (c == "next" || c == "prev" || c == "rune" || c == "save" || c == "forget")
+  else Serial.println(F("команды: scan, p <мкс>, s <°/с>, stop, cal, tab, crawl <с/сектор>, tick <с/сектор>, lvl 0|1, log 0|1, nfc, cards 0|1, i2c, next, prev, rune N, save, forget, cards?, check 0|1, clear"));
+  if (c == "next" || c == "prev" || c == "rune" || c == "save" || c == "forget" || c == "check" || c == "clear")
     mqtt.publish(TOPIC_BASE "info", teachInfo().c_str());
   if (c == "s" || c == "crawl")
     Serial.printf("[ok] цель %.2f °/с → импульс %d мкс%s\n", g_target, g_us, g_calibrated ? "" : " (нет калибровки — сначала cal)");
@@ -845,7 +896,9 @@ static void netBegin() {
       "Пред. руна:" TOPIC_BASE "cmd:prev|"
       "След. руна:" TOPIC_BASE "cmd:next|"
       "Записать:"   TOPIC_BASE "cmd:save|"
-      "Забыть:"     TOPIC_BASE "cmd:forget", 0, true);
+      "Забыть:"     TOPIC_BASE "cmd:forget|"
+      "Проверка:"   TOPIC_BASE "cmd:check 1|"
+      "Обучение:"   TOPIC_BASE "cmd:check 0", 0, true);
     mqtt.publish(TOPIC_BASE "info", teachInfo().c_str());
   };
   mqtt.begin();
