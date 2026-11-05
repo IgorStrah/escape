@@ -51,6 +51,20 @@ extern "C" void vision_yuv_half(const uint8_t *yuv, int w, int h, uint8_t *rgb56
     }
 }
 
+// Полный кадр YUV422 → RGB565LE того же размера (каждой паре пикселей — свои Y, общие U/V)
+extern "C" void vision_yuv_full(const uint8_t *yuv, int w, int h, uint8_t *rgb565)
+{
+    uint16_t *o = (uint16_t *)rgb565;
+    const uint8_t *s = yuv;
+    for (int i = 0; i < w * h; i += 2, s += 4) {
+        int r, g, b;
+        yuv_rgb(s[0], s[1], s[3], &r, &g, &b);
+        *o++ = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        yuv_rgb(s[2], s[1], s[3], &r, &g, &b);
+        *o++ = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+}
+
 extern "C" int vision_zone_diff(const uint8_t *yuv, int w, int h, int cx, int cy, int zw, int zh,
                                 uint8_t *prev, int prev_size, int *prev_ok)
 {

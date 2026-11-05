@@ -18,6 +18,8 @@ typedef struct {
 void vision_init(void);
 // Кадр камеры YUV422 (Y0 U Y1 V) w×h → уменьшенный вдвое RGB565LE (w/2 × h/2) для поиска лица.
 void vision_yuv_half(const uint8_t *yuv, int w, int h, uint8_t *rgb565);
+// То же без уменьшения (w × h) — лицо ищется по полному кадру: точнее, но дольше.
+void vision_yuv_full(const uint8_t *yuv, int w, int h, uint8_t *rgb565);
 // Рывок/моргание: насколько изменилась картинка в зоне (cx, cy, zw×zh) с прошлого раза — средняя
 // разница яркости 0..255 без учёта общего сдвига яркости (автоэкспозиция). prev — Y зоны с прошлого
 // раза (prev_size байт), *prev_ok = 0 — сравнивать не с чем (вернёт 0 и запомнит).

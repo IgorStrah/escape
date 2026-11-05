@@ -9,17 +9,21 @@
 //   POST /ota?pw=chrono   — прошивка по воздуху (тело = .bin), автооткат
 //   USB-порт              — строка "RUNES ..." 5 раз в секунду
 //
-// Логика — см. «Взгляд» ниже. Лицо и точки глаз — ESP-DL human_face_detect, открыт ли глаз — OCEC.
+// Логика: лицо в кадре — глаза следят за ним; захват — лицо по центру (ZONE), не дальше MINEYE и держится LOCK мс;
+// срыв — лицо сдвинулось от места захвата больше SHIFT % межглазья или пропало. Глаза людей не проверяем
+// (открыт ли глаз, моргание — было нестабильно). Лицо и точки глаз — ESP-DL human_face_detect.
 //
 // MQTT: quest/noblink/room1/{state,info,rssi,gaze}; cmd "ИМЯ число":
 //   LOCK мс, ZONE %, MINEYE px, THR % (глаз открыт), BLINK кадры, JERK 0..255, CHECK мс (лицо в захвате, 0 — каждый кадр),
 //   SHIFT % межглазья, BJERK 0..255 (рывок для моргания), BEST 0, CLK 0..7 / 8 штатно, PDMA 0/1,
-//   FLIP 0/1 (камера на 180°), MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
+//   FLIP 0/1 (камера на 180°), GMX 0/1, FULL 0/1 (лицо по полному кадру / по копии вдвое меньше), MLOOK мс, MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
 //   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
 //
-// Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO20, S3 GPIO14 (RX) ← C3 GPIO21, GND.
+// Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO1, S3 GPIO14 (RX) ← C3 GPIO0, GND.
 //   Руны → глаза 10 раз в секунду "S N|M|F|L|D <0..100>": ничего / движение / лицо / захват ≥ SPIRAL мс / финиш,
-//   число — прогресс захвата до спирали (зрачок сужается); "R" — сброс финиша.
+//   число — прогресс захвата до спирали (зрачок растёт); "R" — сброс финиша;
+//   "G x y" (-100..100) — куда смотреть: на лицо, пока оно видно, иначе на центр движения (не старше MLOOK мс);
+//   GMX 1 — по горизонтали зеркально.
 //   глаза → Руны раз в секунду "E <режим> <к/с> <память>" — живы. Тишина 5 с — "dead" в хаб.
 //   В хабе глаза — отдельное устройство quest/eyes/room1/{state,info}; cmd: N|M|F|L|D (этап вручную), AUTO, R (сброс финиша).
 #include <string.h>
@@ -113,17 +117,19 @@ static volatile int   s_blink_frames = 2;     // столько кадров п�
 static volatile int   s_blink_jerk   = 8;     // моргание: рывок в обеих зонах не меньше этого + хотя бы один глаз закрыт
 static volatile int   s_jerk_max     = 15;    // дёрнулся: изменение картинки в зоне глаза за кадр, 0..255 (в покое 2–8)
 static volatile int   s_face_check_ms = 0;    // в захвате искать лицо раз в столько мс (0 — каждый кадр)
+static volatile int   s_face_full    = 1;     // FULL 1: лицо ищем по полному кадру 640x480, 0 — по копии 320x240
 static volatile int   s_shift_max    = 40;    // при проверке глаза уехали из зон дальше, % межглазья → срыв
 // камера (применяет gaze_task между кадрами)
 static volatile int   s_clk_req      = -1;    // CLK n: делитель частоты (0..7, меньше — быстрее), 8 — штатно
 static volatile int   s_clk_div      = 5;     // текущий делитель (-1 — как поставил драйвер, ~6 к/с)
 static volatile int   s_pdma_req     = -1;    // PDMA 0/1: камера пишет кадры прямо в PSRAM
 static volatile int   s_pdma         = 1;     // без неё камера не успевает уже на CLK 3
-static volatile int   s_flip         = 1;     // камера стоит вверх ногами: картинка на 180°
+static volatile int   s_flip         = 0;     // FLIP 1 — камера стоит вверх ногами: картинка на 180°
 static volatile int   s_flip_req     = -1;    // FLIP 0/1
 // глаза-декорация
 static volatile int   s_motion_min   = 20;    // движение: изменилось столько ‰ кадра (сетка 80x60)
-static volatile int   s_motion_hold  = 10000; // после последнего движения глаза ещё столько мс открыты
+static volatile int   s_motion_hold  = 7000;  // после последнего движения глаза ещё столько мс открыты: MLOOK смотрят
+                                              // туда, где оно было, остальное — куда попало, потом закрываются
 static volatile int   s_spiral_ms    = 5000;  // захват держится столько — глаза в спираль
 static volatile int   s_finish_ms    = 0;     // захват держится столько — финиш (0 — только командой FINISH)
 static volatile int   s_finished     = 0;     // финиш: глаза демона, пока не сбросят
@@ -131,7 +137,11 @@ static volatile char  s_eyes_manual  = 0;     // этап глаз вручну�
 static volatile int   s_eyes_reset   = 0;     // отправить глазам "R"
 static volatile int   s_eyes_swap    = 0;     // ESWAP 1: ножки TX/RX к глазам наоборот (если провода перепутаны)
 static volatile char  s_eyes_stage   = 'N';   // что сейчас шлём глазам
-static volatile int   s_eyes_prog    = 0;     // прогресс захвата до спирали 0..100 — у глаз сужается зрачок
+static volatile int   s_look_x = 0, s_look_y = 0;   // где лицо для глаз, -100..100
+static volatile int   s_look_mx      = 1;
+static volatile int   s_mlook_x = 0, s_mlook_y = 0;   // центр движения для глаз, -100..100
+static volatile int   s_mlook_ms     = 2000;  // MLOOK: лица нет — глаза смотрят на движение, пока оно было не раньше, мс     // GMX 1: по горизонтали зеркально (глаза смотрят на человека)
+static volatile int   s_eyes_prog    = 0;     // прогресс захвата до спирали 0..100 — у глаз растёт зрачок
 static volatile int   s_motion       = 0;     // ‰ кадра изменилось за кадр
 static volatile int64_t s_motion_us  = 0;     // когда последний раз было движение
 static volatile int64_t s_face_us    = 0;     // когда последний раз видели лицо
@@ -306,10 +316,11 @@ static void set_zones(const vision_face_t *f, float d)
 }
 
 // Движение в кадре: сетка 80x60 яркостей (каждый 8-й пиксель), доля точек, изменившихся сильнее 20
-// с прошлого кадра (общий сдвиг яркости — автоэкспозиция — не считаем), в ‰.
+// с прошлого кадра (общий сдвиг яркости — автоэкспозиция — не считаем), в ‰; *cx, *cy — центр изменившихся
+// точек, -100..100 от центра кадра (глаза смотрят туда, если лица нет).
 #define MOT_W 80
 #define MOT_H 60
-static int motion_permille(const uint8_t *yuv, uint8_t *cur, uint8_t *prev, bool *ok)
+static int motion_permille(const uint8_t *yuv, uint8_t *cur, uint8_t *prev, bool *ok, int *cx, int *cy)
 {
     int sc = 0, sp = 0;
     for (int y = 0; y < MOT_H; y++)
@@ -320,9 +331,11 @@ static int motion_permille(const uint8_t *yuv, uint8_t *cur, uint8_t *prev, bool
         }
     int r = 0;
     if (*ok) {
-        int dm = (sc - sp) / (MOT_W * MOT_H), cnt = 0;
-        for (int i = 0; i < MOT_W * MOT_H; i++) if (abs(cur[i] - prev[i] - dm) > 20) cnt++;
+        int dm = (sc - sp) / (MOT_W * MOT_H), cnt = 0, sx = 0, sy = 0;
+        for (int i = 0; i < MOT_W * MOT_H; i++)
+            if (abs(cur[i] - prev[i] - dm) > 20) { cnt++; sx += i % MOT_W; sy += i / MOT_W; }
         r = cnt * 1000 / (MOT_W * MOT_H);
+        if (cnt) { *cx = (sx * 2 / cnt - MOT_W) * 100 / MOT_W; *cy = (sy * 2 / cnt - MOT_H) * 100 / MOT_H; }
     }
     memcpy(prev, cur, MOT_W * MOT_H);
     *ok = true;
@@ -356,6 +369,14 @@ static void eyes_task(void *arg)
         char out[16];
         int k = snprintf(out, sizeof(out), "S %c %d\n", s_eyes_stage, s_eyes_prog);
         uart_write_bytes(EYES_UART, out, k);
+        int64_t tn = esp_timer_get_time();
+        if (s_face_us && tn - s_face_us < 500000) {                       // лицо видно — следят за лицом
+            k = snprintf(out, sizeof(out), "G %d %d\n", s_look_x, s_look_y);
+            uart_write_bytes(EYES_UART, out, k);
+        } else if (s_motion_us && tn - s_motion_us < s_mlook_ms * 1000LL) {   // иначе — за движением
+            k = snprintf(out, sizeof(out), "G %d %d\n", s_mlook_x, s_mlook_y);
+            uart_write_bytes(EYES_UART, out, k);
+        }
         uint8_t b[64];
         int r = uart_read_bytes(EYES_UART, b, sizeof(b), pdMS_TO_TICKS(100));
         for (int i = 0; i < r; i++) {
@@ -445,7 +466,7 @@ static void aim_apply(int on)
 
 static void gaze_task(void *arg)
 {
-    uint8_t *rgb  = heap_caps_aligned_alloc(16, AN_W * AN_H * 2, MALLOC_CAP_SPIRAM);
+    uint8_t *rgb  = heap_caps_aligned_alloc(16, CAM_W * CAM_H * 2, MALLOC_CAP_SPIRAM);   // FULL 1 — полный кадр
     uint8_t *prev = heap_caps_malloc(2 * ZONE_PREV, MALLOC_CAP_SPIRAM);
     uint8_t *mot  = heap_caps_malloc(2 * MOT_W * MOT_H, MALLOC_CAP_SPIRAM);   // сетка движения: текущая + прошлая
     if (!rgb || !prev || !mot) { ESP_LOGE(TAG, "нет памяти под анализ"); vTaskDelete(NULL); }
@@ -454,7 +475,7 @@ static void gaze_task(void *arg)
     measure_capture();
 
     int64_t good_since = 0, face_seen = 0, lock_start = 0, break_start = 0, next_check = 0, last_log = 0;
-    int     closed = 0, frames = 0, stalls = 0, prev_ok[2] = {0, 0};
+    int     frames = 0, stalls = 0;
     bool    face_missing = false;
     int64_t fps_t0 = esp_timer_get_time();
 
@@ -481,18 +502,30 @@ static void gaze_task(void *arg)
         }
         const uint8_t *yuv = fb->buf;
         int64_t t0 = esp_timer_get_time(), now = t0;
-        s_motion = motion_permille(yuv, mot, mot + MOT_W * MOT_H, &mot_ok);
-        if (s_motion >= s_motion_min) s_motion_us = now;
+        int mcx = 0, mcy = 0;
+        s_motion = motion_permille(yuv, mot, mot + MOT_W * MOT_H, &mot_ok, &mcx, &mcy);
+        if (s_motion >= s_motion_min) {
+            if (now - s_motion_us > s_mlook_ms * 1000LL) { s_mlook_x = s_look_mx ? -mcx : mcx; s_mlook_y = mcy; }
+            else {                                      // сглаживаем: центр движения скачет от кадра к кадру
+                s_mlook_x = (s_mlook_x + (s_look_mx ? -mcx : mcx)) / 2;
+                s_mlook_y = (s_mlook_y + mcy) / 2;
+            }
+            s_motion_us = now;
+        }
 
         // лицо: в ожидании — каждый кадр, в захвате — раз в s_face_check_ms (и подряд, пока не найдётся)
         int has = -1;                                   // -1 — не искали
         vision_face_t f;
         int64_t t1 = t0;
         if (s_gaze != G_LOCK || now >= next_check || face_missing) {
-            vision_yuv_half(yuv, CAM_W, CAM_H, rgb);
+            int full = s_face_full;
+            if (full) vision_yuv_full(yuv, CAM_W, CAM_H, rgb);
+            else      vision_yuv_half(yuv, CAM_W, CAM_H, rgb);
             t1 = esp_timer_get_time();
-            has = vision_face(rgb, AN_W, AN_H, &f);
-            if (has) {                                  // координаты копии → координаты полного кадра
+            has = full ? vision_face(rgb, CAM_W, CAM_H, &f) : vision_face(rgb, AN_W, AN_H, &f);
+            if (has && full) {
+                s_face = f; face_seen = now; s_face_us = now;
+            } else if (has) {                           // координаты копии → координаты полного кадра
                 f.x *= 2; f.y *= 2; f.w *= 2; f.h *= 2; f.nose_x *= 2; f.nose_y *= 2;
                 for (int i = 0; i < 2; i++) { f.eye_x[i] *= 2; f.eye_y[i] *= 2; }
                 s_face = f; face_seen = now; s_face_us = now;
@@ -502,7 +535,6 @@ static void gaze_task(void *arg)
         int64_t t2 = esp_timer_get_time();
 
         const char *why = NULL;                         // NULL — всё хорошо
-        int closed_both = 0;
         if (s_gaze != G_LOCK) {
             if (has == 1) {
                 float ex = f.eye_x[1] - f.eye_x[0], ey = f.eye_y[1] - f.eye_y[0];
@@ -511,7 +543,6 @@ static void gaze_task(void *arg)
                 set_zones(&f, d);
                 if      (d < s_min_eye_d)                                 why = "too far";
                 else if (fabsf(mx - CAM_W / 2) > CAM_W * s_zone / 100)    why = "not centered";
-                else if (!check_eyes(yuv, &closed_both))                  why = "eyes closed";
             } else {
                 why = "no face";
             }
@@ -522,26 +553,21 @@ static void gaze_task(void *arg)
                 next_check = now + s_face_check_ms * 1000LL;
                 float mx = (f.eye_x[0] + f.eye_x[1]) * 0.5f, my = (f.eye_y[0] + f.eye_y[1]) * 0.5f;
                 float zx = (s_eye_x[0] + s_eye_x[1]) * 0.5f, zy = (s_eye_y[0] + s_eye_y[1]) * 0.5f;
-                float shift = hypotf(mx - zx, my - zy);
+                float shift = hypotf(mx - zx, my - zy);   // от места, где лицо поймали (зоны не двигаем)
                 if (shift > s_eye_d * s_shift_max / 100.0f) why = "moved";
-                else if (shift > s_eye_d * 0.1f) {      // дрейф — зоны за лицом, размер прежний; дрожание
-                    for (int i = 0; i < 2; i++) { s_eye_x[i] = f.eye_x[i]; s_eye_y[i] = f.eye_y[i]; }
-                    prev_ok[0] = prev_ok[1] = 0;        // детектора (меньше 10% межглазья) зоны не двигает —
-                }                                       // иначе рывок не с чем сравнить
             } else if (has == 0) {
                 face_missing = true;
                 if ((now - face_seen) / 1000 > FACE_LOST_MS) why = "left";
             }
-            for (int i = 0; i < 2; i++)
-                s_jerk[i] = vision_zone_diff(yuv, CAM_W, CAM_H, s_eye_x[i], s_eye_y[i], s_eye_w, s_eye_h,
-                                             prev + i * ZONE_PREV, ZONE_PREV, &prev_ok[i]);
-            int both_open = check_eyes(yuv, &closed_both);
-            bool moved_both = prev_ok[0] && prev_ok[1] && s_jerk[0] >= s_blink_jerk && s_jerk[1] >= s_blink_jerk;
-            if (closed_both) closed++; else closed = 0;
-            bool blink = (moved_both && !both_open) || closed >= s_blink_frames;
-            if (blink) s_blinks++;
-            if      (!why && blink)                                               why = "blink";
-            else if (!why && (s_jerk[0] > s_jerk_max || s_jerk[1] > s_jerk_max))  why = "jerk";
+            s_jerk[0] = s_jerk[1] = 0;
+        }
+        // куда смотреть глазам: середина между глаз лица, -100..100 (GMX 1 — зеркально: человек слева в кадре
+        // стоит справа от глаз, если смотреть на них)
+        if (has == 1) {
+            float mx = (f.eye_x[0] + f.eye_x[1]) * 0.5f, my = (f.eye_y[0] + f.eye_y[1]) * 0.5f;
+            int gx = (int)((mx - CAM_W / 2) * 200 / CAM_W), gy = (int)((my - CAM_H / 2) * 200 / CAM_H);
+            s_look_x = s_look_mx ? -gx : gx;
+            s_look_y = gy;
         }
         int64_t t3 = esp_timer_get_time();
         esp_camera_fb_return(fb);
@@ -558,8 +584,6 @@ static void gaze_task(void *arg)
                     lock_start = now;
                     next_check = now + s_face_check_ms * 1000LL;
                     face_missing = false;
-                    prev_ok[0] = prev_ok[1] = 0;
-                    closed = 0;
                     s_lock_total_ms = 0;
                     set_gaze(G_LOCK, "locked");
                 }
@@ -877,7 +901,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             {"THR", &s_eye_thr, 1, 99}, {"BLINK", &s_blink_frames, 1, 10}, {"JERK", &s_jerk_max, 1, 255},
             {"CHECK", &s_face_check_ms, 0, 10000}, {"SHIFT", &s_shift_max, 5, 300}, {"BEST", &s_best_ms, 0, 0},
             {"BJERK", &s_blink_jerk, 1, 255}, {"CLK", &s_clk_req, 0, 8}, {"PDMA", &s_pdma_req, 0, 1},
-            {"FLIP", &s_flip_req, 0, 1}, {"AIM", &s_aim_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
+            {"FLIP", &s_flip_req, 0, 1}, {"AIM", &s_aim_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"GMX", &s_look_mx, 0, 1}, {"FULL", &s_face_full, 0, 1}, {"MLOOK", &s_mlook_ms, 0, 60000}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
             {"SPIRAL", &s_spiral_ms, 0, 600000}, {"FINISH", &s_finished, 0, 1}, {"FINMS", &s_finish_ms, 0, 3600000},
         };
         char *sp = strchr(cmd, ' ');

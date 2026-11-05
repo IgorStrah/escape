@@ -6,7 +6,7 @@
 //   N ничего              — SLEEP:  веки закрыты = чёрный экран
 //   M движение            — SEARCH: обычный глаз (hazel) открыт, часто водит взглядом — ищет
 //   F лицо найдено        — STARE:  обычный глаз перестал искать, взгляд в центре — уставился;
-//                                   зрачок во весь глаз и сужается до точки по ходу захвата ("S F <0..100>")
+//                                   зрачок из точки растёт во весь глаз по ходу захвата ("S F <0..100>")
 //   L захват держится 5 с — SPIRAL: спираль (doom-spiral), взгляд в центре, не моргает, крутится
 //   D финиш               — DEMON:  глаз демона (огонь, щелевой зрачок), рыщет взглядом.
 //                                   «Навсегда» держат Руны (шлют D, пока финиш не сбросят) — тут не запоминаем.
@@ -15,6 +15,7 @@
 //
 // Связь с Рунами — провод, UART0 C3, 115200 8N1:
 //   Руны → глаза: "S N|M|F|L|D [прогресс захвата 0..100]\n" ~10 раз в секунду; "R\n" — сброс финиша. Нет строк 3 с — считаем N.
+//   "G x y\n" (-100..100) — где лицо, пока камера его видит: глаза следят (поиск, уставился, спираль).
 //                 "B\n" — перезагрузиться в загрузчик ROM (он слушает только GPIO20/21 — по нашему проводу прошить уже нельзя).
 //   глаза → Руны: "E <режим> <к/с> <свободно байт>\n" раз в секунду — «живы».
 //   Те же команды принимаются по USB (Serial) — для проверки без Рун.
@@ -60,6 +61,7 @@
 #define LINK_RX   1             // UART0 переназначен на GPIO1/0 (20/21 — у антенны)
 #define LINK_TX   0
 #define LINK_LOST_MS 3000       // от Рун нет строк — считаем «ничего»
+#define LOOK_LOST_MS 700        // "G" не приходит — лицо пропало, глаза снова сами по себе
 
 Eyes_ESPLCD display(EYES_ESPLCD_GC9A01A, TFT_W, TFT_H, TFT_SCK, TFT_MOSI,
                     TFT_CS_L, TFT_DC, TFT_RST, TFT_CS_R);
@@ -70,9 +72,13 @@ static const char *MODE_NAME[] = { "sleep", "search", "stare", "spiral", "demon"
 static Mode mode = SLEEP;
 static const char *loaded = "hazel";    // какой набор сейчас в памяти
 static char state = 'N';                // последнее состояние от Рун
-static int  progress = 0;               // прогресс захвата 0..100 — зрачок сужается
+static int  progress = 0;               // прогресс захвата 0..100 — зрачок растёт
 static float pupilNow = 1;              // зрачок в STARE (плавно догоняет цель)
 static uint32_t lastLine = 0;
+static float lookX = 0, lookY = 0;      // где лицо по камере, -1..1
+static float gazeX = 0, gazeY = 0;      // куда смотрим сейчас (плавно догоняет)
+static uint32_t lastLook = 0;           // когда пришла последняя "G"
+static bool following = false;
 
 // Плавно прикрыть/открыть веки: from→to за ms, с отрисовкой
 static void lids(float from, float to, uint32_t ms) {
@@ -104,16 +110,17 @@ static void useSet(const char *set) {
 static void setMode(Mode m) {
   if (m == mode) return;
   const char *set = m == SPIRAL ? "doom-spiral" : m == DEMON ? "demon" : "hazel";
-  // веки закрываем, только если глаза открыты и нужен другой набор (поиск ↔ уставился — без моргания)
-  bool reload = m == SLEEP || mode == SLEEP || strcmp(set, loaded);
+  // веки — только засыпая/просыпаясь; смена набора (глаз ↔ спираль ↔ демон) без век: пока грузится
+  // новый (~2–3 с), на экранах застывает последний кадр
+  bool reload = m == SLEEP || mode == SLEEP;
   if (reload && mode != SLEEP) lids(0, 1, 300);
   mode = m;
   Serial.printf("режим %s\n", MODE_NAME[m]);
   if (m == SLEEP) { eyes.setBlink(1); return; }   // так и держим закрытыми
   useSet(set);
-  if (m == STARE) {                      // зрачок — индикатор захвата: от «во весь глаз» до точки
-    eyes.setPupilRange(0.03, 0.85);
-    pupilNow = eyes.pupil();
+  if (m == STARE) {                      // зрачок — индикатор захвата: от точки до «во весь глаз»
+    eyes.setPupilRange(0.10, 0.95);
+    pupilNow = 0;
   } else if (m == SEARCH) {              // обычная «живая» реакция зрачка
     eyes.setPupilRange(0.12, 0.35);
     eyes.releasePupil();
@@ -136,7 +143,7 @@ static void setMode(Mode m) {
   }
 }
 
-// Строка от Рун (или с USB): "S N|M|F|D", "R"
+// Строка от Рун (или с USB): "S N|M|F|L|D", "G x y", "R"
 static void command(const char *s) {
   lastLine = millis();
   if (s[0] == 'S' && s[1] == ' ' && s[2] && strchr("NMFLD", s[2])) {
@@ -147,6 +154,14 @@ static void command(const char *s) {
     Serial.flush();
     REG_WRITE(RTC_CNTL_OPTION1_REG, RTC_CNTL_FORCE_DOWNLOAD_BOOT);
     esp_restart();
+  } else if (s[0] == 'G' && s[1] == ' ') {   // "G x y" — лицо видно, следим
+    int x, y;
+    if (sscanf(s + 2, "%d %d", &x, &y) == 2) {
+      lookX = constrain(x, -100, 100) / 100.0f;
+      lookY = constrain(y, -100, 100) / 100.0f;
+      if (millis() - lastLook > LOOK_LOST_MS) { gazeX = lookX; gazeY = lookY; }   // только появилось — сразу туда
+      lastLook = millis();
+    }
   } else if (s[0] == 'R') {              // сброс финиша: следом Руны уже шлют не D
     state = 'N';
   }
@@ -193,8 +208,21 @@ void loop() {
   if (millis() - lastLine > LINK_LOST_MS) state = 'N';
 
   setMode(state == 'D' ? DEMON : state == 'L' ? SPIRAL : state == 'F' ? STARE : state == 'M' ? SEARCH : SLEEP);
+  // камера шлёт цель (лицо или движение) — следим (кроме сна и демона)
+  bool follow = (mode == SEARCH || mode == STARE || mode == SPIRAL) && millis() - lastLook < LOOK_LOST_MS;
+  if (follow) {
+    gazeX += (lookX - gazeX) * 0.3f;
+    gazeY += (lookY - gazeY) * 0.3f;
+    eyes.setAutoGaze(false);
+    eyes.setGaze(gazeX, gazeY);
+    following = true;
+  } else if (following) {                // цель пропала: поиск — смотрит куда попало, пока камера не усыпит; уставился/спираль — в центр
+    following = false;
+    if (mode == STARE || mode == SPIRAL) eyes.setGaze(0, 0);
+    else { eyes.releaseGaze(); eyes.setAutoGaze(true); }
+  }
   if (mode == STARE) {
-    pupilNow += (1.0f - progress / 100.0f - pupilNow) * 0.15f;   // плавно, строки приходят 10 раз в секунду
+    pupilNow += (progress / 100.0f - pupilNow) * 0.15f;   // плавно, строки приходят 10 раз в секунду
     eyes.setPupil(pupilNow);
   }
 
