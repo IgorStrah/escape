@@ -423,8 +423,9 @@ void loop() {
   if (millis() - lastPub >= (g_live ? 250 : 1000)) {
     lastPub = millis();
     mqtt.publish(TOPIC_BASE "state", g_lvl > 0 ? "ON" : "OFF");
-    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
-    if (g_live) Serial.println(infoLine());
+    String l = infoLine();                            // один раз: пик обнуляется
+    mqtt.publish(TOPIC_BASE "info", l.c_str());
+    if (g_live) Serial.println(l);
   }
   if (millis() - lastRssi >= 5000) {
     lastRssi = millis();
