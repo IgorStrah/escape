@@ -17,9 +17,13 @@
  * всю ширину (24 бита → 16 без запаса сверху срезано не будет). pk в info — пик в dBFS,
  * pk0 / CLIP — упёрлись в потолок. YIN от громкости не зависит, только от формы.
  *
- * Нота засчитана: громче порога, частота держится в пределах ±TOL полутона HOLD мс
- * (короткие провалы до 150 мс прощаются). Диапазоны по частоте основного тона:
- *   < B1 Гц — RED,  B1..B2 — GREEN,  B2..B3 — BLUE,  ≥ B3 — WHITE   (160/260/400)
+ * Рассчитано на фальшивящих: нота засчитана, если за HOLD мс голос (громче порога) был
+ * в одном диапазоне в MAJ % кадров — плавать внутри диапазона можно сколько угодно.
+ * Цвет фиксируется в момент засчитывания и держится, пока поют (не скачет у границы).
+ * Провалы голоса до 300 мс прощаются. Диапазоны голоса поделены на 4 примерно равные
+ * части по слуху (лог. шкала 90..600 Гц), по частоте основного тона:
+ *   < B1 Гц — RED,  B1..B2 — GREEN,  B2..B3 — BLUE,  ≥ B3 — WHITE   (140/220/350)
+ * Каждый диапазон — ~8 полутонов: промахнуться на пару нот не страшно.
  * Цвет загорается за 0,3 с и горит, пока нота тянется; голос пропал на RELEASE мс —
  * гаснет за 1 с.
  *
@@ -29,14 +33,14 @@
  *   GPIO20/21 не трогаем — рядом антенна. GPIO2/8/9 — загрузочные. 18/19 — USB.
  *
  * Хаб: quest/chronomage/voice/
- *   info  — "AUTO 220Hz A3 r1200/g240 q.06 pk-14 h0.6 >BLUE" (LIVE 1 — 4 раза в с):
- *           r — громкость, g — текущий порог, q — чистота тона, pk — пик dBFS, h — держит, с
+ *   info  — "AUTO 220Hz A3 r1200/g240 q.06 pk-14 BLUE72% >BLUE" (LIVE 1 — 4 раза в с):
+ *           r — громкость, g — текущий порог, q — чистота тона, pk — пик dBFS, BLUE72% — кто лидирует и с каким %
  *   color — RED|GREEN|BLUE|WHITE|OFF — что горит сейчас (при каждой смене)
  *   state — ON, когда лента горит
  *   cmd   — AUTO (по голосу), FORCE RED|GREEN|BLUE|WHITE|OFF (принудительно),
- *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, TOL полутонов, RELEASE мс,
+ *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, MAJ %, RELEASE мс,
  *           BRI 0..255, N диодов, ORDER GRBW|RGBW|..., LIVE 0|1
- *   BANDS/GATE/SNR/CLEAR/HOLD/TOL/RELEASE/BRI/N/ORDER помнятся после перезагрузки.
+ *   BANDS/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/BRI/N/ORDER помнятся после перезагрузки.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -73,7 +77,9 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define FMAX      1000
 #define TAU_MIN   (RATE / FMAX)  // 8
 #define TAU_MAX   (RATE / FMIN)  // 114
-#define GAP_MS    150            // провал внутри ноты, который прощаем
+#define YIN_DIP   0.15f          // классический порог YIN для первого провала
+#define GAP_MS    300            // провал голоса, после которого — новая попытка
+#define RING      64             // до 2 с истории (кадр 32 мс)
 #define FADE_IN   300
 #define FADE_OUT  1000
 
@@ -83,12 +89,12 @@ I2SClass i2s;
 Preferences prefs;
 
 // ---- настройки ----
-static float  g_b1 = 160, g_b2 = 260, g_b3 = 400;   // границы диапазонов, Гц
+static float  g_b1 = 140, g_b2 = 220, g_b3 = 350;   // границы диапазонов, Гц
 static int    g_gate = 80;                           // мин. порог громкости (RMS отсчётов)
 static float  g_snr = 3;                             // голос громче фона во столько раз
-static float  g_clear = 0.15;                        // YIN: тон чище этого (0..1)
+static float  g_clear = 0.25;                        // YIN: тон чище этого (0..1)
 static int    g_hold = 800;                          // мс держать ноту
-static float  g_tol = 1.0;                           // ± полутонов
+static int    g_maj = 60;                            // % кадров за HOLD в одном диапазоне
 static int    g_release = 500;
 static int    g_bri = 200;
 static int    g_n = 50;
@@ -117,6 +123,11 @@ static uint32_t g_clipT = 0;                         // когда послед�
 static float    g_ref = 0;                           // частота текущей ноты
 static uint32_t g_noteT0 = 0, g_lastVoice = 0;
 static bool     g_locked = false;
+static Col      g_lockCol = C_OFF;                   // цвет засчитанной ноты — держим до тишины
+static uint8_t  ringB[RING];                         // диапазон по кадрам (0 — нет тона)
+static float    ringF[RING];
+static int      ringN = 0, ringI = 0;
+static int      g_topPct = 0;                        // % лидирующего диапазона (для info)
 static String   pendingCmd;
 
 static neoPixelType orderType(const String& o) {
@@ -163,17 +174,17 @@ static float yin(const int16_t* x) {
     dn[tau] = run > 0 ? (float)d[tau] * tau / run : 1;
   }
   for (int tau = TAU_MIN; tau < TAU_MAX; tau++) {
-    if (dn[tau] < g_clear) {
+    if (dn[tau] < YIN_DIP) {
       while (tau + 1 < TAU_MAX && dn[tau + 1] < dn[tau]) tau++;
       best = tau;
       break;
     }
   }
-  if (best < 0) {                                     // чистота = лучший провал
-    float m = 1;
-    for (int tau = TAU_MIN; tau <= TAU_MAX; tau++) m = min(m, dn[tau]);
+  if (best < 0) {                                     // нет чёткого провала — берём самый
+    float m = 1;                                      // глубокий, если голос не слишком «грязный»
+    for (int tau = TAU_MIN; tau < TAU_MAX; tau++) if (dn[tau] < m) { m = dn[tau]; best = tau; }
     g_clar = m;
-    return 0;
+    if (m >= g_clear) return 0;
   }
   g_clar = dn[best];
   // уточнение параболой
@@ -213,19 +224,36 @@ static void micTick() {
     memmove(buf, buf + WIN / 2, sizeof(int16_t) * (WIN / 2));
     bufN = WIN / 2;
 
+    // Фальшивят — не беда: не требуем одну ноту, а голосуем. За последние HOLD мс
+    // считаем, в какой диапазон попал каждый кадр; диапазон, набравший MAJ % кадров
+    // с тоном, и есть цвет. Скачки на октаву и плавание у границы просто проигрывают.
     uint32_t now = millis();
     if (g_pitch > 0) {
-      bool same = g_ref > 0 && fabsf(12 * log2f(g_pitch / g_ref)) <= g_tol;
-      if (!same || now - g_lastVoice > GAP_MS) {      // новая нота
-        g_ref = g_pitch; g_noteT0 = now; g_locked = false;
-      } else {
-        g_ref = g_ref * 0.8f + g_pitch * 0.2f;        // плавно следим
-      }
+      if (now - g_lastVoice > GAP_MS && !g_locked) { ringN = 0; g_noteT0 = now; }  // новая попытка
       g_lastVoice = now;
-      if (!g_locked && now - g_noteT0 >= (uint32_t)g_hold) {
-        g_locked = true;
-        Serial.printf("[VOICE] нота %.0f Гц %s → %s\n", g_ref, noteName(g_ref), COL_NAME[bandOf(g_ref)]);
-      }
+    }
+    if (now - g_lastVoice <= GAP_MS || g_locked) {
+      ringB[ringI] = g_pitch > 0 ? bandOf(g_pitch) : 0;
+      ringF[ringI] = g_pitch;
+      ringI = (ringI + 1) % RING;
+      if (ringN < RING) ringN++;
+    }
+    int k = constrain(g_hold / 32, 4, RING);          // кадров в окне HOLD
+    int cnt[5] = {0}; float sum[5] = {0};
+    int m = min(ringN, k);
+    for (int j = 1; j <= m; j++) {
+      int i = (ringI - j + RING) % RING;
+      cnt[ringB[i]]++; sum[ringB[i]] += ringF[i];
+    }
+    int voiced = m - cnt[0], top = 1;
+    for (int c = 2; c <= 4; c++) if (cnt[c] > cnt[top]) top = c;
+    g_topPct = voiced ? cnt[top] * 100 / voiced : 0;
+    if (cnt[top]) g_ref = sum[top] / cnt[top];
+    if (!g_locked && m >= k && voiced * 100 >= m * 60 && g_topPct >= g_maj) {
+      g_locked = true;
+      g_lockCol = (Col)top;
+      Serial.printf("[VOICE] засчитано: %.0f Гц %s, %d%% в диапазоне → %s\n",
+                    g_ref, noteName(g_ref), g_topPct, COL_NAME[top]);
     }
   }
 }
@@ -244,7 +272,7 @@ static void lightTick() {
   if (g_force) on = g_col != C_OFF;
   else {
     if (g_locked && now - g_lastVoice > (uint32_t)g_release) g_locked = false;  // голос пропал
-    if (g_locked) setCol(bandOf(g_ref));
+    if (g_locked) setCol(g_lockCol);
     on = g_locked;
   }
   float dt = (now - g_lvlT) / 1000.0f;
@@ -261,14 +289,13 @@ static void lightTick() {
 
 static String infoLine() {
   char b[64];
-  uint32_t held = g_pitch > 0 && g_ref > 0 ? millis() - g_noteT0 : 0;
   int gate = max((float)g_gate, g_floor * g_snr);
   int pk = g_peak > 0 ? (int)lroundf(20 * log10f(g_peak / 32767.0f)) : -99;
   g_peak = 0;
   bool clip = millis() - g_clipT < 1000 && g_clipT;
-  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d h%.1f >%s", g_force ? "FORCE" : "AUTO",
+  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d %s%d%% >%s", g_force ? "FORCE" : "AUTO",
            g_pitch, noteName(g_pitch), g_rms, gate, g_clar, clip ? "CLIP" : "pk", pk,
-           held / 1000.0f, COL_NAME[g_col]);
+           COL_NAME[g_topPct ? bandOf(g_ref) : C_OFF], g_topPct, COL_NAME[g_col]);
   return b;
 }
 
@@ -294,16 +321,16 @@ static void handleCmd(String s) {
   else if (k == "SNR"     && v >= 1) { g_snr = v;     prefs.putFloat("snr", g_snr); }
   else if (k == "CLEAR"   && v > 0 && v < 1) { g_clear = v; prefs.putFloat("clear", g_clear); }
   else if (k == "HOLD"    && v >= 0) { g_hold = v;    prefs.putInt("hold", g_hold); }
-  else if (k == "TOL"     && v > 0)  { g_tol = v;     prefs.putFloat("tol", g_tol); }
+  else if (k == "MAJ"     && v > 0 && v <= 100) { g_maj = v; prefs.putInt("maj", g_maj); }
   else if (k == "RELEASE" && v >= 0) { g_release = v; prefs.putInt("rel", g_release); }
   else if (k == "BRI"     && v >= 0) { g_bri = constrain((int)v, 0, 255); prefs.putInt("bri", g_bri); }
   else if (k == "N"       && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); }
   else if (k == "ORDER"   && a.length() == 4) { g_order = a; prefs.putString("order", g_order); strip.updateType(orderType(g_order)); }
   else if (k == "LIVE")              g_live = v > 0;
-  else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, TOL, RELEASE, BRI, N, ORDER, LIVE 0|1")); return; }
+  else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, MAJ, RELEASE, BRI, N, ORDER, LIVE 0|1")); return; }
   char b[110];
-  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d tol%.1f rel%d bri%d n%d %s",
-           g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_tol, g_release, g_bri, g_n, g_order.c_str());
+  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d maj%d rel%d bri%d n%d %s",
+           g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_maj, g_release, g_bri, g_n, g_order.c_str());
   Serial.printf("ok: %s\n", b);
   mqtt.publish(TOPIC_BASE "info", b);
 }
@@ -359,7 +386,7 @@ void setup() {
   g_clear   = prefs.getFloat("clear", g_clear);
   g_floor   = g_gate;
   g_hold    = prefs.getInt("hold", g_hold);
-  g_tol     = prefs.getFloat("tol", g_tol);
+  g_maj     = prefs.getInt("maj", g_maj);
   g_release = prefs.getInt("rel", g_release);
   g_bri     = prefs.getInt("bri", g_bri);
   g_n       = prefs.getInt("n", g_n);
