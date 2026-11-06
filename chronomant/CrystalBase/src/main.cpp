@@ -10,8 +10,9 @@
  *
  * СЕМЯ НА МЕСТЕ — по току беспроводной зарядки: шунт R (3 Ом) в минусе зарядки, напряжение
  * на нём меряет АЦП (GPIO1, через 10 кОм + 10 мкФ). Заряд идёт (ток > ON мА 0,3 с) —
- * семя стоит; ток < OFF мА 1 с — сняли. В AUTO лента горит цветом семени, только пока
- * семя стоит. Состояние — quest/chronomage/crbase/seed (ON/OFF, retained).
+ * семя стоит; ток < OFF мА 1 с — сняли. В AUTO лента горит цветом семени, пока семя
+ * стоит; сняли — тем же цветом на LOW % (3, символически). Цвет семя шлёт один раз,
+ * когда его ставят на зарядку. Состояние — quest/chronomage/crbase/seed (ON/OFF, retained).
  * Калибровка: CAL EMPTY (зарядка пустая, 5 с), CAL SEED (семя заряжается, 5 с) —
  * пороги ON/OFF считаются сами и запоминаются.
  *
@@ -30,7 +31,8 @@
  *   cmd   — AUTO (цвет кристалла), WORK (рабочий свет, белый), OFF,
  *           TEST (по кругу R, G, B на всю ленту — узнать порядок цветов),
  *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей (50), SEG пикселей в отрезке (10),
- *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO
+ *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
+ *           LOW % (сколько цвета оставить, когда семя сняли)
  *           (запомнить смещение АЦП: зарядка пустая или выключена)
  *   ORDER/N/SEG/ON/OFF/R/ZERO помнятся после перезагрузки. Режим после старта — AUTO.
  */
@@ -99,6 +101,7 @@ static Mode g_mode = M_AUTO;
 // цвет: плавно от from к target
 static float    cur[3], from[3];
 static uint8_t  target[3];
+static int      g_low = 3;       // % цвета, когда семя сняли («весь свет» не гаснет совсем)
 static uint8_t  crystal[3];      // последнее, что прислал кристалл
 static uint32_t fadeT0 = 0;
 
@@ -123,7 +126,10 @@ static void setTarget(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 static void applyMode() {
-  if (g_mode == M_AUTO) { if (g_seed) setTarget(crystal[0], crystal[1], crystal[2]); else setTarget(0, 0, 0); }
+  if (g_mode == M_AUTO) {                       // семя стоит — цвет; сняли — символически LOW %
+    float k = g_seed ? 1.0f : g_low / 100.0f;
+    setTarget(crystal[0] * k, crystal[1] * k, crystal[2] * k);
+  }
   if (g_mode == M_WORK) setTarget(255, 255, 255);
   if (g_mode == M_OFF)  setTarget(0, 0, 0);
 }
@@ -245,6 +251,7 @@ static void handleCmd(String s) {
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
   else if (k == "SEG" && a.toInt() > 0) { g_seg = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("seg", g_seg); }
   else if (k == "LIVE")                 g_live = a.toInt() > 0;
+  else if (k == "LOW" && a.length())    { g_low = constrain(a.toInt(), 0, 100); prefs.putInt("low", g_low); if (g_mode == M_AUTO) applyMode(); }
   else if (k == "CAL" && (a == "EMPTY" || a == "SEED")) {
     g_calKind = a == "EMPTY" ? 1 : 2; g_calT0 = millis();
     g_calMin = 1e9; g_calMax = 0; g_calSum = 0; g_calCnt = 0;
@@ -308,6 +315,7 @@ void setup() {
 
   prefs.begin("crbase", false);
   g_n     = prefs.getInt("n", g_n);
+  g_low   = prefs.getInt("low", g_low);
   g_seg   = prefs.getInt("seg", g_seg);
   g_order = prefs.getString("order", g_order);
   g_onMa   = prefs.getFloat("on", g_onMa);

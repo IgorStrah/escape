@@ -15,8 +15,11 @@
  *   источник (доли R/G/B отличаются меньше TOL) — цвет принят.
  *   Фильтр 1: цвет отличается от текущего меньше DIFF (|ΔR|+|ΔG|+|ΔB|) — не перекрашиваемся.
  *   Принятый цвет — семя раз в 100 мс сдвигается к нему на 5% (переход 2 с).
- *   Фильтр 2: цвет уходит платформе (quest/chronomage/seed/color, retained) только по
- *   событию на пине GATE_PIN — событие не придумано, gateEvent() пока всегда true.
+ *   Фильтр 2: цвет уходит платформе (quest/chronomage/seed/color, retained) только когда
+ *   семя на зарядке (quest/chronomage/crbase/seed ON) — один раз при постановке.
+ * НА ЗАРЯДКЕ: ноты не ловит; с цветом — мягко пульсирует 60..100 % волной по диодам и
+ *   чуть переливается в соседние оттенки (белый — только пульс); без цвета — дежурный.
+ *   STANDBY/OFF (сброс) — платформе 0,0,0 сразу.
  *
  * РЕЖИМ VOICE (по умолчанию) — цвет даёт «тон» (VoiceLight, quest/chronomage/voice/color):
  *   светильник засчитал ноту → семя гаснет на всё время ноты и меряет датчиком (каждые
@@ -131,6 +134,11 @@ static uint8_t  cur[3], from[3], target[3];
 static int      fadeStep = FADE_STEPS;
 static uint32_t lastFade = 0;
 static bool     g_pubPending = false;
+static bool     g_onCharger = false;                 // платформа: quest/chronomage/crbase/seed ON
+static String   g_voiceNow = "";                     // последнее, что сказал светильник
+#define PULSE_S     3.0f                             // период пульса на зарядке
+#define PULSE_LO    0.6f                             // 60..100 % яркости
+#define SHIMMER     0.10f                            // перелив в соседние каналы ±10 %
 
 // ---- датчик ----
 static bool     g_apdsOk = false;
@@ -173,7 +181,23 @@ static void showState() {
   }
   if (!g_hasColor) { uint8_t w = 255 * g_dim / 100; fillRGB(w, w, w); return; }
   float k = g_bri / 255.0f;
-  fillRGB(cur[0] * k, cur[1] * k, cur[2] * k);
+  if (!g_onCharger || fadeStep < FADE_STEPS) { fillRGB(cur[0] * k, cur[1] * k, cur[2] * k); return; }
+  // на зарядке: мягкий пульс волной по диодам + лёгкий перелив в соседние каналы
+  float t = millis() / 1000.0f;
+  bool white = min(cur[0], min(cur[1], cur[2])) > 128;
+  for (int i = 0; i < MAX_LEDS; i++) {
+    if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
+    float ph = 2 * PI * i / max(g_n, 1);
+    float lvl = PULSE_LO + (1 - PULSE_LO) * (0.5f + 0.5f * sinf(2 * PI * t / PULSE_S + ph));
+    float c[3] = {(float)cur[0], (float)cur[1], (float)cur[2]};
+    if (!white) {
+      float sh = SHIMMER * 255 * sinf(2 * PI * t / (PULSE_S * 1.7f) + 2 * ph);
+      int mc = c[0] >= c[1] && c[0] >= c[2] ? 0 : c[1] >= c[2] ? 1 : 2;
+      c[(mc + (sh > 0 ? 1 : 2)) % 3] += fabsf(sh);           // чуть уходит то в одну, то в другую сторону
+    }
+    strip.setPixelColor(i, strip.Color(min(255.0f, c[0]) * lvl * k, min(255.0f, c[1]) * lvl * k, min(255.0f, c[2]) * lvl * k));
+  }
+  strip.show();
 }
 
 static void blinkRed3() {
@@ -296,8 +320,18 @@ static void publishColor() {
   Serial.printf("[SEED] платформе ушёл цвет %s\n", b);
 }
 
-// Фильтр 2: «событие на пине семени». Какое — ещё не придумано, пока всегда «да».
-static bool gateEvent() { return true; }
+// Фильтр 2: цвет уходит на «весь свет» только когда семя стоит на зарядке (платформа
+// видит ток заряда) — один раз при постановке. Без цвета — ничего не шлём.
+static bool gateEvent() { return g_onCharger && g_hasColor && fadeStep >= FADE_STEPS; }
+
+static void onCharger(bool on) {
+  if (on == g_onCharger) return;
+  g_onCharger = on;
+  Serial.printf("[SEED] %s\n", on ? "на зарядке — пульс, цвет на весь свет" : "сняли с зарядки");
+  if (on && g_note >= 0) { g_note = -1; }                      // на зарядке ноты не ловим
+  if (on && g_hasColor) g_pubPending = true;
+  showState();
+}
 
 // ---------- цвет ----------
 static const char* nameOf(const float f[3]) {
@@ -457,7 +491,7 @@ static void noteTick() {
 }
 
 static void onVoice(const String& c) {
-  if (g_calRunning || !g_voiceMode || g_state != S_STANDBY) return;
+  if (g_calRunning || !g_voiceMode || g_state != S_STANDBY || g_onCharger) return;
   int idx = noteIndex(c);
   if (idx >= 0 && idx != g_note) noteStart(idx);              // новая нота (или сменилась)
   else if (idx < 0 && g_note >= 0) noteEnd(false);            // лампа погасла, не подтвердили
@@ -490,7 +524,8 @@ static void calibrate() {
   float ref[4][3], cr[4];
   for (int i = 0; i < 4; i++) {
     mqtt.publish(VOICE_TOPIC "cmd", (String("FORCE ") + NOTE_NAME[i]).c_str());
-    waitLoop(1500, nullptr, nullptr);
+    for (uint32_t t0 = millis(); g_voiceNow != NOTE_NAME[i] && millis() - t0 < 5000;) waitLoop(20, nullptr, nullptr);
+    waitLoop(800, nullptr, nullptr);                          // лампа подтвердила цвет — даём разгореться
     float a[4] = {0, 0, 0, 0}; int m = 0;
     waitLoop(1500, a, &m);
     if (m < 5) { ok = false; res += String(" ") + NOTE_NAME[i][0] + ":нет замеров"; continue; }
@@ -537,8 +572,8 @@ static String infoLine() {
     return g_noteInfo;
   } else {
     const char* st = g_state == S_HELLO ? "HELLO" : g_state == S_WAIT ? "WAIT" : "STANDBY";
-    if (g_hasColor) snprintf(b, sizeof(b), "%s %s %u,%u,%u c%u bg%.0f %d/%d", st, g_name, cur[0], cur[1], cur[2], c_, bg, same, NEED_SAME);
-    else            snprintf(b, sizeof(b), "%s white%d%% c%u bg%.0f %d/%d", st, g_dim, c_, bg, same, NEED_SAME);
+    if (g_hasColor) snprintf(b, sizeof(b), "%s%s %u,%u,%u c%u", st, g_onCharger ? " ЗАРЯДКА" : "", cur[0], cur[1], cur[2], c_);
+    else            snprintf(b, sizeof(b), "%s%s white%d%% c%u", st, g_onCharger ? " ЗАРЯДКА" : "", g_dim, c_);
   }
   return b;
 }
@@ -551,9 +586,9 @@ static void handleCmd(String s) {
   float v = a.length() ? a.toFloat() : -1;
   if (k == "STANDBY") {                                       // дежурный свет, ловим цвет с нуля
     g_state = S_STANDBY; g_hasColor = false; fadeStep = FADE_STEPS; same = 0;
-    g_pubPending = true;
+    publishColor();                                           // сброс игры — платформе 0,0,0 сразу
   }
-  else if (k == "OFF") { g_state = S_WAIT; g_hasColor = false; fadeStep = FADE_STEPS; g_pubPending = true; }
+  else if (k == "OFF") { g_state = S_WAIT; g_hasColor = false; fadeStep = FADE_STEPS; publishColor(); }
   else if (k == "COLOR") {
     int r, g, b;
     if (sscanf(a.c_str(), "%d %d %d", &r, &g, &b) != 3 && sscanf(a.c_str(), "%d,%d,%d", &r, &g, &b) != 3) return;
@@ -638,7 +673,8 @@ void setup() {
   bool hubOk = false;
   if (wifiOk) {
     mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
-    mqtt.subscribe(VOICE_TOPIC "color", [](const char* t, const char* p) { pendingVoice = p; g_voicePending = true; });
+    mqtt.subscribe(VOICE_TOPIC "color", [](const char* t, const char* p) { pendingVoice = p; g_voiceNow = p; g_voicePending = true; });
+    mqtt.subscribe("quest/chronomage/crbase/seed", [](const char* t, const char* p) { onCharger(String(p) == "ON"); });
     mqtt.begin();
     t0 = millis();
     while (!mqtt.connected() && millis() - t0 < HUB_WAIT_MS) { mqtt.loop(); delay(20); }
