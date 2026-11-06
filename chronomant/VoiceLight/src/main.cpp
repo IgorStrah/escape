@@ -29,7 +29,7 @@
  *
  * Подключение:
  *   INMP441: VDD → 3V3, GND, SCK → GPIO4, WS → GPIO5, SD → GPIO6, L/R → GND (левый канал)
- *   лента RGBW (SK6812, 50 шт): DIN → 100–330 Ом → GPIO3, 5 В от БП, земля общая
+ *   лента WS2812B (RGB, 50 шт; для RGBW — ORDER GRBW): DIN → 100–330 Ом → GPIO3, 5 В от БП, земля общая
  *   GPIO20/21 не трогаем — рядом антенна. GPIO2/8/9 — загрузочные. 18/19 — USB.
  *
  * Хаб: quest/chronomage/voice/
@@ -39,7 +39,7 @@
  *   state — ON, когда лента горит
  *   cmd   — AUTO (по голосу), FORCE RED|GREEN|BLUE|WHITE|OFF (принудительно),
  *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, MAJ %, RELEASE мс,
- *           BRI 0..255, N диодов, ORDER GRBW|RGBW|..., LIVE 0|1
+ *           BRI 0..255, N диодов, ORDER GRBW|RGBW|GRB|RGB|..., LIVE 0|1
  *   BANDS/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/BRI/N/ORDER помнятся после перезагрузки.
  */
 #include <Arduino.h>
@@ -98,7 +98,7 @@ static int    g_maj = 60;                            // % кадров за HOLD
 static int    g_release = 500;
 static int    g_bri = 200;
 static int    g_n = 50;
-static String g_order = "GRBW";
+static String g_order = "GRB";                       // обычные WS2812B (RGB); RGBW — ORDER GRBW
 static bool   g_live = false;
 
 // ---- цвета ----
@@ -131,6 +131,9 @@ static int      g_topPct = 0;                        // % лидирующего
 static String   pendingCmd;
 
 static neoPixelType orderType(const String& o) {
+  if (o == "GRB")  return NEO_GRB + NEO_KHZ800;     // 3-канальные (WS2812): белый = R+G+B
+  if (o == "RGB")  return NEO_RGB + NEO_KHZ800;
+  if (o == "BRG")  return NEO_BRG + NEO_KHZ800;
   if (o == "RGBW") return NEO_RGBW + NEO_KHZ800;
   if (o == "GRBW") return NEO_GRBW + NEO_KHZ800;
   if (o == "BRGW") return NEO_BRGW + NEO_KHZ800;
@@ -282,7 +285,9 @@ static void lightTick() {
   if (!on && g_lvl == 0 && !g_force && g_col != C_OFF) setCol(C_OFF);
   float k = g_lvl * g_bri / 255.0f;
   const uint8_t* c = COL_RGBW[g_col];
-  uint32_t px = strip.Color(c[0] * k, c[1] * k, c[2] * k, c[3] * k);
+  uint32_t px = g_order.length() == 3                // RGB-лента: белый из трёх каналов
+    ? strip.Color((c[0] + c[3]) * k, (c[1] + c[3]) * k, (c[2] + c[3]) * k)
+    : strip.Color(c[0] * k, c[1] * k, c[2] * k, c[3] * k);
   for (int i = 0; i < MAX_LEDS; i++) strip.setPixelColor(i, i < g_n ? px : 0);
   strip.show();
 }
@@ -325,7 +330,7 @@ static void handleCmd(String s) {
   else if (k == "RELEASE" && v >= 0) { g_release = v; prefs.putInt("rel", g_release); }
   else if (k == "BRI"     && v >= 0) { g_bri = constrain((int)v, 0, 255); prefs.putInt("bri", g_bri); }
   else if (k == "N"       && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); }
-  else if (k == "ORDER"   && a.length() == 4) { g_order = a; prefs.putString("order", g_order); strip.updateType(orderType(g_order)); }
+  else if (k == "ORDER"   && (a.length() == 3 || a.length() == 4)) { g_order = a; prefs.putString("order", g_order); strip.updateType(orderType(g_order)); }
   else if (k == "LIVE")              g_live = v > 0;
   else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, MAJ, RELEASE, BRI, N, ORDER, LIVE 0|1")); return; }
   char b[110];
