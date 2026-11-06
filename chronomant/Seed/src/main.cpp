@@ -116,6 +116,9 @@ static float g_refTol = 0.15;    // |Δr|+|Δg|+|Δb| долей до этало
 // эталоны оттенка лампы (доли R,G,B): RED, GREEN, BLUE, WHITE — уточняются CAL
 static float g_ref[4][3] = {{0.60f, 0.20f, 0.20f}, {0.20f, 0.55f, 0.25f}, {0.15f, 0.30f, 0.55f}, {0.33f, 0.36f, 0.31f}};
 static bool  g_calibrated = false;
+static float g_cRef[4] = {0, 0, 0, 0};   // яркость C лампы каждого цвета при CAL (семя тёмное)
+static float g_dark = 0;                 // C при CAL без лампы и без своего света
+struct CalBlob { float ref[4][3]; float c[4]; float dark; };
 static const char* NOTE_NAME[] = {"RED", "GREEN", "BLUE", "WHITE"};
 static const uint8_t NOTE_LED[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
 
@@ -148,7 +151,6 @@ static uint32_t nT[NOTE_RING];
 static float    nF[NOTE_RING][3];
 static bool     nBright[NOTE_RING];
 static int      nI = 0, nN = 0;
-static float    g_noteBg = 0;
 static String   g_noteInfo = "";
 static String   pendingVoice;
 static bool     g_voicePending = false;
@@ -378,9 +380,8 @@ static int noteIndex(const String& c) {
 
 static void noteStart(int idx) {
   g_note = idx; g_noteT0 = g_noteEval = millis(); nN = 0; nI = 0;
-  g_noteBg = bg;
   g_noteInfo = String("NOTE ") + NOTE_NAME[idx] + " меряю";
-  Serial.printf("[SEED] нота %s — гасну и меряю (фон %.0f)\n", NOTE_NAME[idx], bg);
+  Serial.printf("[SEED] нота %s — гасну и меряю\n", NOTE_NAME[idx]);
   showState();
 }
 
@@ -427,7 +428,10 @@ static void noteSample() {                                    // на кажды
   if (millis() - g_noteT0 < NOTE_SKIP_MS) return;
   float sum = (float)r_ + g_ + b_;
   nT[nI] = millis();
-  nBright[nI] = sum > 0 && c_ >= g_min && c_ >= g_noteBg * g_bright;
+  // ярко = половина яркости лампы этого цвета из CAL (свой свет семени тут не мешает — оно тёмное);
+  // без CAL — просто выше MIN × BRIGHT
+  float need = g_calibrated ? max((float)g_min, 0.5f * g_cRef[g_note]) : g_min * g_bright;
+  nBright[nI] = sum > 0 && c_ >= need;
   nF[nI][0] = sum > 0 ? r_ / sum : 0;
   nF[nI][1] = sum > 0 ? g_ / sum : 0;
   nF[nI][2] = sum > 0 ? b_ / sum : 0;
@@ -467,36 +471,55 @@ static void waitLoop(uint32_t ms, float* acc, int* n) {
     if (!apdsSample()) return;
     if (acc && g_fresh) {
       float sum = (float)r_ + g_ + b_;
-      if (sum > 0) { acc[0] += r_ / sum; acc[1] += g_ / sum; acc[2] += b_ / sum; (*n)++; }
+      if (sum > 0) { acc[0] += r_ / sum; acc[1] += g_ / sum; acc[2] += b_ / sum; acc[3] += c_; (*n)++; }
     }
     delay(10);
   }
 }
 
+// Не сохраняется, если лампа не видна (C не выше темноты × BRIGHT) или цвета неразличимы.
 static void calibrate() {
   g_calRunning = true; g_note = -1; showState();
-  String res = "CAL";
-  bool ok = true;
+  mqtt.publish(VOICE_TOPIC "cmd", "FORCE OFF");
+  waitLoop(800, nullptr, nullptr);
+  float acc[4] = {0, 0, 0, 0}; int n = 0;
+  waitLoop(1000, acc, &n);
+  float dark = n ? acc[3] / n : 0;
+  String res = "CAL dark" + String(dark, 0);
+  bool ok = n >= 5;
+  float ref[4][3], cr[4];
   for (int i = 0; i < 4; i++) {
     mqtt.publish(VOICE_TOPIC "cmd", (String("FORCE ") + NOTE_NAME[i]).c_str());
     waitLoop(1500, nullptr, nullptr);
-    float acc[3] = {0, 0, 0}; int n = 0;
-    waitLoop(1500, acc, &n);
-    if (n < 5) { ok = false; res += String(" ") + NOTE_NAME[i] + ":нет замеров"; continue; }
-    for (int k = 0; k < 3; k++) g_ref[i][k] = acc[k] / n;
-    char b[40];
-    snprintf(b, sizeof(b), " %c%.0f/%.0f/%.0f c%u", NOTE_NAME[i][0], g_ref[i][0] * 100, g_ref[i][1] * 100,
-             g_ref[i][2] * 100, c_);
+    float a[4] = {0, 0, 0, 0}; int m = 0;
+    waitLoop(1500, a, &m);
+    if (m < 5) { ok = false; res += String(" ") + NOTE_NAME[i][0] + ":нет замеров"; continue; }
+    for (int k = 0; k < 3; k++) ref[i][k] = a[k] / m;
+    cr[i] = a[3] / m;
+    bool seen = cr[i] >= g_min && cr[i] >= dark * g_bright;
+    if (!seen) ok = false;
+    char b[48];
+    snprintf(b, sizeof(b), " %c%.0f/%.0f/%.0f c%.0f%s", NOTE_NAME[i][0], ref[i][0] * 100, ref[i][1] * 100,
+             ref[i][2] * 100, cr[i], seen ? "" : "(не видно)");
     res += b;
   }
   mqtt.publish(VOICE_TOPIC "cmd", "AUTO");
-  if (ok) { prefs.putBytes("ref", g_ref, sizeof(g_ref)); g_calibrated = true; }
   float dmin = 9;                                             // насколько эталоны различимы
   for (int i = 0; i < 4; i++)
     for (int j = i + 1; j < 4; j++)
-      dmin = min(dmin, fabsf(g_ref[i][0] - g_ref[j][0]) + fabsf(g_ref[i][1] - g_ref[j][1]) +
-                           fabsf(g_ref[i][2] - g_ref[j][2]));
-  res += " мин.разн " + String(dmin, 2);
+      dmin = min(dmin, fabsf(ref[i][0] - ref[j][0]) + fabsf(ref[i][1] - ref[j][1]) + fabsf(ref[i][2] - ref[j][2]));
+  res += " разн" + String(dmin, 2);
+  if (ok && dmin < 0.05f) ok = false;
+  if (ok) {
+    CalBlob cb;
+    memcpy(cb.ref, ref, sizeof(ref)); memcpy(cb.c, cr, sizeof(cr)); cb.dark = dark;
+    prefs.putBytes("cal2", &cb, sizeof(cb));
+    memcpy(g_ref, ref, sizeof(ref)); memcpy(g_cRef, cr, sizeof(cr)); g_dark = dark;
+    g_calibrated = true;
+    res += " СОХРАНЕНО";
+  } else {
+    res += " НЕ сохранено (семя под лампой?)";
+  }
   Serial.printf("[SEED] %s\n", res.c_str());
   mqtt.publish(TOPIC_BASE "cal", res.c_str(), 0, true);
   waitLoop(800, nullptr, nullptr);                            // дать лампе погаснуть
@@ -589,7 +612,12 @@ void setup() {
   g_diff   = prefs.getInt("diff", g_diff);
   g_voiceMode = prefs.getBool("voice", true);
   g_refTol = prefs.getFloat("reftol", g_refTol);
-  g_calibrated = prefs.getBytes("ref", g_ref, sizeof(g_ref)) == sizeof(g_ref);
+  {
+    CalBlob cb;                                               // старый ключ "ref" не читаем
+    g_calibrated = prefs.getBytes("cal2", &cb, sizeof(cb)) == sizeof(cb);
+    if (g_calibrated) { memcpy(g_ref, cb.ref, sizeof(g_ref)); memcpy(g_cRef, cb.c, sizeof(g_cRef)); g_dark = cb.dark; }
+    prefs.remove("ref");
+  }
 
   strip.begin();
   fillRGB(0, 0, 0);
