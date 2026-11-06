@@ -17,6 +17,17 @@
  *   Принятый цвет — семя раз в 100 мс сдвигается к нему на 5% (переход 2 с).
  *   Фильтр 2: цвет уходит платформе (quest/chronomage/seed/color, retained) только по
  *   событию на пине GATE_PIN — событие не придумано, gateEvent() пока всегда true.
+ *
+ * РЕЖИМ VOICE (по умолчанию) — цвет даёт «тон» (VoiceLight, quest/chronomage/voice/color):
+ *   светильник засчитал ноту → семя гаснет на всё время ноты и меряет датчиком (каждые
+ *   ~30 мс). Первые 300 мс пропускаем (лампа разгорается). Каждые 300 мс смотрим последние
+ *   1,5 с: ≥ 70 % замеров ярче фона × BRIGHT и средний оттенок ближе всего к эталону
+ *   ожидаемого цвета (и ближе REFTOL) — семя плавно становится этим цветом (чистый R/G/B/W)
+ *   и отдаёт его платформе. Нет — меряем дальше, пока лампа горит. Лампа погасла без
+ *   совпадения — возвращаем прежний свет (цвет или дежурный).
+ *   Эталоны оттенков — CAL: семя само включает лампе RED/GREEN/BLUE/WHITE (FORCE), меряет
+ *   каждый по 1,5 с и запоминает. Семя должно лежать под лампой. Без CAL — грубые эталоны.
+ *   MODE FREE — старый режим: ловит любой цвет сам (выше).
  * В работе: датчик пропал или нет Wi-Fi/хаба дольше 60 с — так же 3 красных и сон 30 с.
  *
  * Подключение:
@@ -31,7 +42,7 @@
  *   diag  — итог самопроверки / проверки проводов (retained)
  *   cmd   — STANDBY (дежурный свет + ловит цвет), OFF (темно, ждёт), COLOR r g b,
  *           DIM %, BRI 0..255, N диодов, GAIN 1|4|16|64, TIME мс, MIN c, BRIGHT k,
- *           TOL, SAT, DIFF, LIVE 0|1 (живые показания в info 4 раза/с), DIAG (проверка проводов)
+ *           TOL, SAT, DIFF, MODE VOICE|FREE, CAL, REFTOL, LIVE 0|1 (живые показания в info 4 раза/с), DIAG (проверка проводов)
  *   N/BRI/DIM/GAIN/TIME/MIN/BRIGHT/DIFF помнятся после перезагрузки.
  */
 #include <Arduino.h>
@@ -77,6 +88,12 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define FADE_STEPS     20    // по 5%
 #define NEED_SAME      5     // похожих источников подряд
 #define LOST_MS        60000 // в работе: нет Wi-Fi/хаба столько — ошибка
+#define VOICE_TOPIC    "quest/chronomage/voice/"
+#define NOTE_SKIP_MS   300   // лампа разгорается — не меряем
+#define NOTE_WIN_MS    1500  // окно решения
+#define NOTE_EVAL_MS   300   // как часто решаем
+#define NOTE_MAX_MS    20000 // страховка: дольше — бросаем
+#define NOTE_RING      80
 
 PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
 Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
@@ -94,6 +111,13 @@ static float g_tol    = 0.06;
 static float g_sat    = 2.0;
 static int   g_diff   = 90;
 static bool  g_live   = false;
+static bool  g_voiceMode = true;
+static float g_refTol = 0.15;    // |Δr|+|Δg|+|Δb| долей до эталона
+// эталоны оттенка лампы (доли R,G,B): RED, GREEN, BLUE, WHITE — уточняются CAL
+static float g_ref[4][3] = {{0.60f, 0.20f, 0.20f}, {0.20f, 0.55f, 0.25f}, {0.15f, 0.30f, 0.55f}, {0.33f, 0.36f, 0.31f}};
+static bool  g_calibrated = false;
+static const char* NOTE_NAME[] = {"RED", "GREEN", "BLUE", "WHITE"};
+static const uint8_t NOTE_LED[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
 
 // ---- состояние ----
 enum State { S_HELLO, S_WAIT, S_STANDBY };
@@ -115,6 +139,20 @@ static float    acc[3], ref[3];
 static const char* g_name = "-";
 static String   g_diag = "-";
 static String   pendingCmd;
+static bool     g_fresh = false;                     // последний apdsSample дал новый замер
+
+// ---- нота ----
+static int      g_note = -1;                         // ожидаемый цвет 0..3, -1 — ноты нет
+static uint32_t g_noteT0 = 0, g_noteEval = 0;
+static uint32_t nT[NOTE_RING];
+static float    nF[NOTE_RING][3];
+static bool     nBright[NOTE_RING];
+static int      nI = 0, nN = 0;
+static float    g_noteBg = 0;
+static String   g_noteInfo = "";
+static String   pendingVoice;
+static bool     g_voicePending = false;
+static bool     g_calRunning = false;
 
 // ---------- лента ----------
 static void fillRGB(uint8_t r, uint8_t g, uint8_t b) {
@@ -123,7 +161,7 @@ static void fillRGB(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 static void showState() {
-  if (g_state == S_WAIT) { fillRGB(0, 0, 0); return; }
+  if (g_state == S_WAIT || g_note >= 0 || g_calRunning) { fillRGB(0, 0, 0); return; }  // нота — темно, меряем
   if (g_state == S_HELLO) {                                   // 15 с белый, потом плавно в ноль
     uint32_t t = millis() - g_stateT0;
     float k = t < HELLO_MS ? 1.0f : max(0.0f, 1.0f - (t - HELLO_MS) / (float)HELLO_FADE_MS);
@@ -173,7 +211,8 @@ static bool apdsInit() {
 static bool apdsSample() {
   uint8_t st, d[8];
   if (!apdsRead(0x93, &st, 1)) return false;
-  if (!(st & 0x01)) return true;                              // новый ещё не готов — оставляем старый
+  g_fresh = st & 0x01;
+  if (!g_fresh) return true;                                  // новый ещё не готов — оставляем старый
   if (!apdsRead(0x94, d, 8)) return false;
   c_ = d[0] | d[1] << 8; r_ = d[2] | d[3] << 8;
   g_ = d[4] | d[5] << 8; b_ = d[6] | d[7] << 8;
@@ -331,12 +370,148 @@ static void onSample() {
   startFade(to);
 }
 
+// ---------- нота от светильника ----------
+static int noteIndex(const String& c) {
+  for (int i = 0; i < 4; i++) if (c == NOTE_NAME[i]) return i;
+  return -1;
+}
+
+static void noteStart(int idx) {
+  g_note = idx; g_noteT0 = g_noteEval = millis(); nN = 0; nI = 0;
+  g_noteBg = bg;
+  g_noteInfo = String("NOTE ") + NOTE_NAME[idx] + " меряю";
+  Serial.printf("[SEED] нота %s — гасну и меряю (фон %.0f)\n", NOTE_NAME[idx], bg);
+  showState();
+}
+
+static void noteEnd(bool ok) {
+  int idx = g_note;
+  g_note = -1;
+  if (ok) {
+    cur[0] = cur[1] = cur[2] = 0; g_hasColor = true;          // из темноты — в цвет ноты
+    startFade(NOTE_LED[idx]);
+    Serial.printf("[SEED] нота %s подтверждена датчиком → стал %s\n", NOTE_NAME[idx], NOTE_NAME[idx]);
+  } else {
+    Serial.printf("[SEED] нота %s не подтвердилась — прежний свет\n", idx >= 0 ? NOTE_NAME[idx] : "-");
+  }
+  showState();
+}
+
+static int noteNearest(const float f[3], float* dist) {
+  int best = 0; float bd = 1e9;
+  for (int i = 0; i < 4; i++) {
+    float d = fabsf(f[0] - g_ref[i][0]) + fabsf(f[1] - g_ref[i][1]) + fabsf(f[2] - g_ref[i][2]);
+    if (d < bd) { bd = d; best = i; }
+  }
+  *dist = bd;
+  return best;
+}
+
+// средние доли ярких замеров и % ярких за последние NOTE_WIN_MS
+static bool noteWindow(float avg[3], int* pct) {
+  uint32_t now = millis();
+  int total = 0, br = 0; avg[0] = avg[1] = avg[2] = 0;
+  for (int j = 0; j < nN; j++) {
+    if (now - nT[j] > NOTE_WIN_MS) continue;
+    total++;
+    if (!nBright[j]) continue;
+    br++;
+    for (int i = 0; i < 3; i++) avg[i] += nF[j][i];
+  }
+  *pct = total ? br * 100 / total : 0;
+  if (br) for (int i = 0; i < 3; i++) avg[i] /= br;
+  return total >= 10;
+}
+
+static void noteSample() {                                    // на каждый новый замер
+  if (millis() - g_noteT0 < NOTE_SKIP_MS) return;
+  float sum = (float)r_ + g_ + b_;
+  nT[nI] = millis();
+  nBright[nI] = sum > 0 && c_ >= g_min && c_ >= g_noteBg * g_bright;
+  nF[nI][0] = sum > 0 ? r_ / sum : 0;
+  nF[nI][1] = sum > 0 ? g_ / sum : 0;
+  nF[nI][2] = sum > 0 ? b_ / sum : 0;
+  nI = (nI + 1) % NOTE_RING;
+  if (nN < NOTE_RING) nN++;
+}
+
+static void noteTick() {
+  if (g_note < 0) return;
+  uint32_t now = millis();
+  if (now - g_noteT0 > NOTE_MAX_MS) { noteEnd(false); return; }
+  if (now - g_noteT0 < NOTE_SKIP_MS + NOTE_WIN_MS || now - g_noteEval < NOTE_EVAL_MS) return;
+  g_noteEval = now;
+  float avg[3]; int pct;
+  if (!noteWindow(avg, &pct)) return;
+  float d; int near = noteNearest(avg, &d);
+  char b[64];
+  snprintf(b, sizeof(b), "NOTE %s ярк%d%% R%.0f G%.0f B%.0f ~%s d%.2f", NOTE_NAME[g_note], pct,
+           avg[0] * 100, avg[1] * 100, avg[2] * 100, NOTE_NAME[near], d);
+  g_noteInfo = b;
+  Serial.printf("[SEED] %s\n", b);
+  if (pct >= 70 && near == g_note && d < g_refTol) noteEnd(true);
+}
+
+static void onVoice(const String& c) {
+  if (g_calRunning || !g_voiceMode || g_state != S_STANDBY) return;
+  int idx = noteIndex(c);
+  if (idx >= 0 && idx != g_note) noteStart(idx);              // новая нота (или сменилась)
+  else if (idx < 0 && g_note >= 0) noteEnd(false);            // лампа погасла, не подтвердили
+}
+
+// CAL: лампе по очереди RED/GREEN/BLUE/WHITE, на каждый — 1,5 с разгон + 1,5 с замер
+static void waitLoop(uint32_t ms, float* acc, int* n) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    mqtt.loop(); ArduinoOTA.handle();
+    if (!apdsSample()) return;
+    if (acc && g_fresh) {
+      float sum = (float)r_ + g_ + b_;
+      if (sum > 0) { acc[0] += r_ / sum; acc[1] += g_ / sum; acc[2] += b_ / sum; (*n)++; }
+    }
+    delay(10);
+  }
+}
+
+static void calibrate() {
+  g_calRunning = true; g_note = -1; showState();
+  String res = "CAL";
+  bool ok = true;
+  for (int i = 0; i < 4; i++) {
+    mqtt.publish(VOICE_TOPIC "cmd", (String("FORCE ") + NOTE_NAME[i]).c_str());
+    waitLoop(1500, nullptr, nullptr);
+    float acc[3] = {0, 0, 0}; int n = 0;
+    waitLoop(1500, acc, &n);
+    if (n < 5) { ok = false; res += String(" ") + NOTE_NAME[i] + ":нет замеров"; continue; }
+    for (int k = 0; k < 3; k++) g_ref[i][k] = acc[k] / n;
+    char b[40];
+    snprintf(b, sizeof(b), " %c%.0f/%.0f/%.0f c%u", NOTE_NAME[i][0], g_ref[i][0] * 100, g_ref[i][1] * 100,
+             g_ref[i][2] * 100, c_);
+    res += b;
+  }
+  mqtt.publish(VOICE_TOPIC "cmd", "AUTO");
+  if (ok) { prefs.putBytes("ref", g_ref, sizeof(g_ref)); g_calibrated = true; }
+  float dmin = 9;                                             // насколько эталоны различимы
+  for (int i = 0; i < 4; i++)
+    for (int j = i + 1; j < 4; j++)
+      dmin = min(dmin, fabsf(g_ref[i][0] - g_ref[j][0]) + fabsf(g_ref[i][1] - g_ref[j][1]) +
+                           fabsf(g_ref[i][2] - g_ref[j][2]));
+  res += " мин.разн " + String(dmin, 2);
+  Serial.printf("[SEED] %s\n", res.c_str());
+  mqtt.publish(TOPIC_BASE "cal", res.c_str(), 0, true);
+  waitLoop(800, nullptr, nullptr);                            // дать лампе погаснуть
+  g_calRunning = false;
+  showState();
+}
+
 static String infoLine() {
   char b[64];
   if (g_live) {
     float sum = (float)r_ + g_ + b_;
     float f[3] = {sum ? r_ / sum : 0, sum ? g_ / sum : 0, sum ? b_ / sum : 0};
     snprintf(b, sizeof(b), "LIVE c%u R%.0f G%.0f B%.0f %s", c_, f[0] * 100, f[1] * 100, f[2] * 100, nameOf(f));
+  } else if (g_note >= 0) {
+    return g_noteInfo;
   } else {
     const char* st = g_state == S_HELLO ? "HELLO" : g_state == S_WAIT ? "WAIT" : "STANDBY";
     if (g_hasColor) snprintf(b, sizeof(b), "%s %s %u,%u,%u c%u bg%.0f %d/%d", st, g_name, cur[0], cur[1], cur[2], c_, bg, same, NEED_SAME);
@@ -374,15 +549,19 @@ static void handleCmd(String s) {
   else if (k == "TOL"    && v > 0)  g_tol = v;
   else if (k == "SAT"    && v > 0)  g_sat = v;
   else if (k == "LIVE")             g_live = v > 0;
+  else if (k == "MODE")   { g_voiceMode = a != "FREE"; prefs.putBool("voice", g_voiceMode); if (!g_voiceMode && g_note >= 0) noteEnd(false); }
+  else if (k == "REFTOL" && v > 0)  { g_refTol = v; prefs.putFloat("reftol", g_refTol); }
+  else if (k == "CAL")              calibrate();
   else if (k == "DIAG") {
     g_diag = wireDiag(); g_apdsOk = apdsInit();
     mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
     Serial.printf("[diag] %s\n", g_diag.c_str());
   }
-  else { Serial.println(F("? STANDBY, OFF, COLOR r g b, DIM, BRI, N, GAIN, TIME, MIN, BRIGHT, DIFF, TOL, SAT, LIVE 0|1, DIAG")); return; }
+  else { Serial.println(F("? STANDBY, OFF, COLOR r g b, DIM, BRI, N, GAIN, TIME, MIN, BRIGHT, DIFF, TOL, SAT, MODE VOICE|FREE, CAL, REFTOL, LIVE 0|1, DIAG")); return; }
   showState();
-  char b[64];
-  snprintf(b, sizeof(b), "n%d bri%d dim%d g%d t%.0f min%d br%.1f d%d", g_n, g_bri, g_dim, g_gain, g_timeMs, g_min, g_bright, g_diff);
+  char b[110];
+  snprintf(b, sizeof(b), "n%d bri%d dim%d g%d t%.0f min%d br%.1f d%d %s reftol%.2f %s", g_n, g_bri, g_dim, g_gain,
+           g_timeMs, g_min, g_bright, g_diff, g_voiceMode ? "VOICE" : "FREE", g_refTol, g_calibrated ? "cal" : "НЕ КАЛИБРОВАН");
   Serial.printf("ok %s: %s\n", k.c_str(), b);
 }
 
@@ -408,6 +587,9 @@ void setup() {
   g_min    = prefs.getInt("min", g_min);
   g_bright = prefs.getFloat("bright", g_bright);
   g_diff   = prefs.getInt("diff", g_diff);
+  g_voiceMode = prefs.getBool("voice", true);
+  g_refTol = prefs.getFloat("reftol", g_refTol);
+  g_calibrated = prefs.getBytes("ref", g_ref, sizeof(g_ref)) == sizeof(g_ref);
 
   strip.begin();
   fillRGB(0, 0, 0);
@@ -428,6 +610,7 @@ void setup() {
   bool hubOk = false;
   if (wifiOk) {
     mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
+    mqtt.subscribe(VOICE_TOPIC "color", [](const char* t, const char* p) { pendingVoice = p; g_voicePending = true; });
     mqtt.begin();
     t0 = millis();
     while (!mqtt.connected() && millis() - t0 < HUB_WAIT_MS) { mqtt.loop(); delay(20); }
@@ -451,6 +634,7 @@ void setup() {
     "Standby:" TOPIC_BASE "cmd:STANDBY|"
     "Off:"     TOPIC_BASE "cmd:OFF|"
     "Live:"    TOPIC_BASE "cmd:LIVE 1|"
+    "Cal:"     TOPIC_BASE "cmd:CAL|"
     "Diag:"    TOPIC_BASE "cmd:DIAG", 0, true);
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
@@ -476,6 +660,7 @@ void loop() {
 
   if (pendingCmd.length()) { String c = pendingCmd; pendingCmd = ""; handleCmd(c); }
   if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
+  if (g_voicePending) { g_voicePending = false; String c = pendingVoice; c.trim(); onVoice(c); }
 
   if (g_state == S_HELLO && millis() - g_stateT0 > HELLO_MS + HELLO_FADE_MS) {
     g_state = S_WAIT;
@@ -483,11 +668,16 @@ void loop() {
   }
 
   static uint32_t lastSample = 0, lastFrame = 0;
-  if (millis() - lastSample >= SAMPLE_MS) {
+  if (millis() - lastSample >= (g_note >= 0 ? 10 : SAMPLE_MS)) {   // во время ноты — каждый замер
     lastSample = millis();
     if (!apdsSample()) failAndSleep("датчик пропал в работе (" + wireDiag() + ")");
-    if (g_state == S_STANDBY) onSample();
+    if (g_note >= 0) { if (g_fresh) noteSample(); }
+    else if (g_state == S_STANDBY) {
+      if (g_voiceMode) { if (g_fresh) bg = bg <= 0 ? c_ : bg * 0.985f + c_ * 0.015f; }  // только фон
+      else onSample();
+    }
   }
+  noteTick();
   fadeTick();
   if (g_pubPending && gateEvent()) publishColor();
   if (millis() - lastFrame >= 20) { lastFrame = millis(); if (fadeStep >= FADE_STEPS) showState(); }
