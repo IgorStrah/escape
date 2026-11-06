@@ -100,7 +100,7 @@ static int    g_release = 200;                       // голос пропал 
 static int    g_fade = 300;                          // мс на угасание
 static String g_colors = "RGWB";                     // цвета диапазонов снизу вверх: синий — самый верх
 static int    g_bri = 200;
-static int    g_n = 50;
+static int    g_n = 120;
 static String g_order = "GRB";                       // обычные WS2812B (RGB); RGBW — ORDER GRBW
 static bool   g_live = false;
 
