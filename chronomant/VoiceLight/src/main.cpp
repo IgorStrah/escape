@@ -22,10 +22,12 @@
  * Цвет фиксируется в момент засчитывания и держится, пока поют (не скачет у границы).
  * Провалы голоса до 300 мс прощаются. Диапазоны голоса поделены на 4 примерно равные
  * части по слуху (лог. шкала 90..600 Гц), по частоте основного тона:
- *   < B1 Гц — RED,  B1..B2 — GREEN,  B2..B3 — BLUE,  ≥ B3 — WHITE   (140/220/350)
+ *   < B1 Гц — 1-й,  B1..B2 — 2-й,  B2..B3 — 3-й,  ≥ B3 — 4-й   (170/260/400)
+ *   цвета по карте COLORS снизу вверх, по умолчанию RGWB: красный — низ (мужской),
+ *   зелёный — мужской верх / женский низ, белый — обычный женский, синий — высоко, сложнее всех.
  * Каждый диапазон — ~8 полутонов: промахнуться на пару нот не страшно.
  * Цвет загорается за 0,3 с и горит, пока нота тянется; голос пропал на RELEASE мс —
- * гаснет за 1 с.
+ * гаснет за FADE мс (200 + 300: случайный звук не висит).
  *
  * Подключение:
  *   INMP441: VDD → 3V3, GND, SCK → GPIO4, WS → GPIO5, SD → GPIO6, L/R → GND (левый канал)
@@ -38,9 +40,9 @@
  *   color — RED|GREEN|BLUE|WHITE|OFF — что горит сейчас (при каждой смене)
  *   state — ON, когда лента горит
  *   cmd   — AUTO (по голосу), FORCE RED|GREEN|BLUE|WHITE|OFF (принудительно),
- *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, MAJ %, RELEASE мс,
+ *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, MAJ %, RELEASE мс, FADE мс, COLORS RGWB,
  *           BRI 0..255, N диодов, ORDER GRBW|RGBW|GRB|RGB|..., LIVE 0|1
- *   BANDS/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/BRI/N/ORDER помнятся после перезагрузки.
+ *   BANDS/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/FADE/COLORS/BRI/N/ORDER помнятся после перезагрузки.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -81,7 +83,6 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define GAP_MS    300            // провал голоса, после которого — новая попытка
 #define RING      64             // до 2 с истории (кадр 32 мс)
 #define FADE_IN   300
-#define FADE_OUT  1000
 
 PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
 Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRBW + NEO_KHZ800);
@@ -89,13 +90,15 @@ I2SClass i2s;
 Preferences prefs;
 
 // ---- настройки ----
-static float  g_b1 = 140, g_b2 = 220, g_b3 = 350;   // границы диапазонов, Гц
+static float  g_b1 = 170, g_b2 = 260, g_b3 = 400;   // границы диапазонов, Гц
 static int    g_gate = 80;                           // мин. порог громкости (RMS отсчётов)
 static float  g_snr = 3;                             // голос громче фона во столько раз
 static float  g_clear = 0.25;                        // YIN: тон чище этого (0..1)
 static int    g_hold = 800;                          // мс держать ноту
 static int    g_maj = 60;                            // % кадров за HOLD в одном диапазоне
-static int    g_release = 500;
+static int    g_release = 200;                       // голос пропал — через столько гасим
+static int    g_fade = 300;                          // мс на угасание
+static String g_colors = "RGWB";                     // цвета диапазонов снизу вверх: синий — самый верх
 static int    g_bri = 200;
 static int    g_n = 50;
 static String g_order = "GRB";                       // обычные WS2812B (RGB); RGBW — ORDER GRBW
@@ -151,11 +154,13 @@ static const char* noteName(float f) {
   return b;
 }
 
-static Col bandOf(float f) {
-  if (f < g_b1) return C_RED;
-  if (f < g_b2) return C_GREEN;
-  if (f < g_b3) return C_BLUE;
-  return C_WHITE;
+static Col colOfLetter(char ch) {
+  return ch == 'R' ? C_RED : ch == 'G' ? C_GREEN : ch == 'B' ? C_BLUE : ch == 'W' ? C_WHITE : C_OFF;
+}
+
+static Col bandOf(float f) {                          // диапазон → цвет по карте COLORS
+  int i = f < g_b1 ? 0 : f < g_b2 ? 1 : f < g_b3 ? 2 : 3;
+  return colOfLetter(g_colors[i]);
 }
 
 // ---------- высота тона: YIN в целых ----------
@@ -280,7 +285,7 @@ static void lightTick() {
   }
   float dt = (now - g_lvlT) / 1000.0f;
   g_lvlT = now;
-  g_lvl += on ? dt * 1000 / FADE_IN : -dt * 1000 / FADE_OUT;
+  g_lvl += on ? dt * 1000 / FADE_IN : -dt * 1000 / max(g_fade, 1);
   g_lvl = constrain(g_lvl, 0.0f, 1.0f);
   if (!on && g_lvl == 0 && !g_force && g_col != C_OFF) setCol(C_OFF);
   float k = g_lvl * g_bri / 255.0f;
@@ -328,14 +333,20 @@ static void handleCmd(String s) {
   else if (k == "HOLD"    && v >= 0) { g_hold = v;    prefs.putInt("hold", g_hold); }
   else if (k == "MAJ"     && v > 0 && v <= 100) { g_maj = v; prefs.putInt("maj", g_maj); }
   else if (k == "RELEASE" && v >= 0) { g_release = v; prefs.putInt("rel", g_release); }
+  else if (k == "FADE"    && v >= 0) { g_fade = v;    prefs.putInt("fade", g_fade); }
+  else if (k == "COLORS"  && a.length() == 4) {
+    bool ok = true;
+    for (char ch : {'R', 'G', 'B', 'W'}) if (a.indexOf(ch) < 0) ok = false;
+    if (ok) { g_colors = a; prefs.putString("colors", g_colors); }
+  }
   else if (k == "BRI"     && v >= 0) { g_bri = constrain((int)v, 0, 255); prefs.putInt("bri", g_bri); }
   else if (k == "N"       && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); }
   else if (k == "ORDER"   && (a.length() == 3 || a.length() == 4)) { g_order = a; prefs.putString("order", g_order); strip.updateType(orderType(g_order)); }
   else if (k == "LIVE")              g_live = v > 0;
-  else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, MAJ, RELEASE, BRI, N, ORDER, LIVE 0|1")); return; }
-  char b[110];
-  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d maj%d rel%d bri%d n%d %s",
-           g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_maj, g_release, g_bri, g_n, g_order.c_str());
+  else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, MAJ, RELEASE, FADE, COLORS RGWB, BRI, N, ORDER, LIVE 0|1")); return; }
+  char b[150];
+  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d maj%d rel%d fade%d %s bri%d n%d %s",
+           g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_maj, g_release, g_fade, g_colors.c_str(), g_bri, g_n, g_order.c_str());
   Serial.printf("ok: %s\n", b);
   mqtt.publish(TOPIC_BASE "info", b);
 }
@@ -393,6 +404,8 @@ void setup() {
   g_hold    = prefs.getInt("hold", g_hold);
   g_maj     = prefs.getInt("maj", g_maj);
   g_release = prefs.getInt("rel", g_release);
+  g_fade    = prefs.getInt("fade", g_fade);
+  g_colors  = prefs.getString("colors", g_colors);
   g_bri     = prefs.getInt("bri", g_bri);
   g_n       = prefs.getInt("n", g_n);
   g_order   = prefs.getString("order", g_order);
