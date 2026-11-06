@@ -8,7 +8,16 @@
  * основного тона, и пик FFT прыгает на октаву. У C3 нет FPU — разностная функция
  * считается в целых. 16 кГц с микрофона → 8 кГц, окно 512 (64 мс), 70..1000 Гц.
  *
- * Нота засчитана: громче GATE, частота держится в пределах ±TOL полутона HOLD мс
+ * Музыка на фоне: (1) порог громкости плавающий — max(GATE, фон × SNR), фон меряется
+ * сам, пока ноты нет; (2) YIN-«чистота» q (0 — идеальный тон, 1 — шум): аккорд/музыка
+ * дают q 0.2..0.5, тянутая гласная < 0.1 — берём только q < CLEAR; (3) HOLD — музыка
+ * редко держит одну ноту 0,8 с. Главное — петь близко: 5 см от микрофона голос на
+ * ~25–30 дБ громче колонки в паре метров.
+ * Громкость: INMP441 сам режет только на 120 дБ SPL (без АРУ, 24 бита), отсчёт берём во
+ * всю ширину (24 бита → 16 без запаса сверху срезано не будет). pk в info — пик в dBFS,
+ * pk0 / CLIP — упёрлись в потолок. YIN от громкости не зависит, только от формы.
+ *
+ * Нота засчитана: громче порога, частота держится в пределах ±TOL полутона HOLD мс
  * (короткие провалы до 150 мс прощаются). Диапазоны по частоте основного тона:
  *   < B1 Гц — RED,  B1..B2 — GREEN,  B2..B3 — BLUE,  ≥ B3 — WHITE   (160/260/400)
  * Цвет загорается за 0,3 с и горит, пока нота тянется; голос пропал на RELEASE мс —
@@ -20,13 +29,14 @@
  *   GPIO20/21 не трогаем — рядом антенна. GPIO2/8/9 — загрузочные. 18/19 — USB.
  *
  * Хаб: quest/chronomage/voice/
- *   info  — "AUTO 220Hz A3 rms1200 hold0.6/0.8 → BLUE" (LIVE 1 — 4 раза в секунду)
+ *   info  — "AUTO 220Hz A3 r1200/g240 q.06 pk-14 h0.6 >BLUE" (LIVE 1 — 4 раза в с):
+ *           r — громкость, g — текущий порог, q — чистота тона, pk — пик dBFS, h — держит, с
  *   color — RED|GREEN|BLUE|WHITE|OFF — что горит сейчас (при каждой смене)
  *   state — ON, когда лента горит
  *   cmd   — AUTO (по голосу), FORCE RED|GREEN|BLUE|WHITE|OFF (принудительно),
- *           BANDS b1 b2 b3 (Гц), GATE rms, HOLD мс, TOL полутонов, RELEASE мс,
+ *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, TOL полутонов, RELEASE мс,
  *           BRI 0..255, N диодов, ORDER GRBW|RGBW|..., LIVE 0|1
- *   BANDS/GATE/HOLD/TOL/RELEASE/BRI/N/ORDER помнятся после перезагрузки.
+ *   BANDS/GATE/SNR/CLEAR/HOLD/TOL/RELEASE/BRI/N/ORDER помнятся после перезагрузки.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -63,7 +73,6 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define FMAX      1000
 #define TAU_MIN   (RATE / FMAX)  // 8
 #define TAU_MAX   (RATE / FMIN)  // 114
-#define YIN_THR   0.15f
 #define GAP_MS    150            // провал внутри ноты, который прощаем
 #define FADE_IN   300
 #define FADE_OUT  1000
@@ -75,7 +84,9 @@ Preferences prefs;
 
 // ---- настройки ----
 static float  g_b1 = 160, g_b2 = 260, g_b3 = 400;   // границы диапазонов, Гц
-static int    g_gate = 300;                          // порог громкости (RMS отсчётов)
+static int    g_gate = 80;                           // мин. порог громкости (RMS отсчётов)
+static float  g_snr = 3;                             // голос громче фона во столько раз
+static float  g_clear = 0.15;                        // YIN: тон чище этого (0..1)
 static int    g_hold = 800;                          // мс держать ноту
 static float  g_tol = 1.0;                           // ± полутонов
 static int    g_release = 500;
@@ -99,6 +110,10 @@ static int16_t  buf[WIN];
 static int      bufN = 0;
 static float    g_pitch = 0;                         // последняя оценка, Гц (0 — нет тона)
 static int      g_rms = 0;
+static float    g_floor = 80;                        // фон (музыка, шум), меряется сам
+static float    g_clar = 1;                          // чистота последнего окна
+static int      g_peak = 0;                          // пик за период info
+static uint32_t g_clipT = 0;                         // когда последний раз упёрлись
 static float    g_ref = 0;                           // частота текущей ноты
 static uint32_t g_noteT0 = 0, g_lastVoice = 0;
 static bool     g_locked = false;
@@ -148,13 +163,19 @@ static float yin(const int16_t* x) {
     dn[tau] = run > 0 ? (float)d[tau] * tau / run : 1;
   }
   for (int tau = TAU_MIN; tau < TAU_MAX; tau++) {
-    if (dn[tau] < YIN_THR) {
+    if (dn[tau] < g_clear) {
       while (tau + 1 < TAU_MAX && dn[tau + 1] < dn[tau]) tau++;
       best = tau;
       break;
     }
   }
-  if (best < 0) return 0;
+  if (best < 0) {                                     // чистота = лучший провал
+    float m = 1;
+    for (int tau = TAU_MIN; tau <= TAU_MAX; tau++) m = min(m, dn[tau]);
+    g_clar = m;
+    return 0;
+  }
+  g_clar = dn[best];
   // уточнение параболой
   float a = dn[best - 1], b = dn[best], c = dn[best + 1];
   float den = a - 2 * b + c;
@@ -171,14 +192,23 @@ static void micTick() {
   for (int i = 0; i + 1 < n; i += 2) {                // 16 → 8 кГц: среднее пары
     int32_t s = ((raw[i] >> 8) + (raw[i + 1] >> 8)) / 2;   // 24 бита в старших
     dc += (s - dc) >> 6;                              // убрать постоянную составляющую
-    int32_t v = (s - dc) >> 6;                        // ~±32k на громкий голос
+    int32_t v = (s - dc) >> 8;                        // вся шкала 24 бит → int16, без среза
+    int32_t av = abs(v);
+    if (av > g_peak) g_peak = av;
+    if (av >= 32000) g_clipT = millis();
     buf[bufN++] = (int16_t)constrain(v, -32767, 32767);
     if (bufN < WIN) continue;
     // окно готово
     int64_t e = 0;
     for (int k = 0; k < WIN; k++) e += (int32_t)buf[k] * buf[k];
     g_rms = (int)sqrtf((float)(e / WIN));
-    g_pitch = g_rms >= g_gate ? yin(buf) : 0;
+    int gate = max((float)g_gate, g_floor * g_snr);
+    g_pitch = g_rms >= gate ? yin(buf) : 0;
+    if (!g_locked && g_pitch == 0) {                  // фон: вниз быстро, вверх ~10 с
+      float r = g_rms;
+      g_floor += (r - g_floor) * (r < g_floor ? 0.2f : 0.003f);
+      if (g_floor < 1) g_floor = 1;
+    }
     // половина окна внахлёст — оценка каждые 32 мс
     memmove(buf, buf + WIN / 2, sizeof(int16_t) * (WIN / 2));
     bufN = WIN / 2;
@@ -232,8 +262,13 @@ static void lightTick() {
 static String infoLine() {
   char b[64];
   uint32_t held = g_pitch > 0 && g_ref > 0 ? millis() - g_noteT0 : 0;
-  snprintf(b, sizeof(b), "%s %.0fHz %s rms%d hold%.1f/%.1f > %s", g_force ? "FORCE" : "AUTO", g_pitch,
-           noteName(g_pitch), g_rms, held / 1000.0f, g_hold / 1000.0f, COL_NAME[g_col]);
+  int gate = max((float)g_gate, g_floor * g_snr);
+  int pk = g_peak > 0 ? (int)lroundf(20 * log10f(g_peak / 32767.0f)) : -99;
+  g_peak = 0;
+  bool clip = millis() - g_clipT < 1000 && g_clipT;
+  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d h%.1f >%s", g_force ? "FORCE" : "AUTO",
+           g_pitch, noteName(g_pitch), g_rms, gate, g_clar, clip ? "CLIP" : "pk", pk,
+           held / 1000.0f, COL_NAME[g_col]);
   return b;
 }
 
@@ -256,6 +291,8 @@ static void handleCmd(String s) {
     }
   }
   else if (k == "GATE"    && v >= 0) { g_gate = v;    prefs.putInt("gate", g_gate); }
+  else if (k == "SNR"     && v >= 1) { g_snr = v;     prefs.putFloat("snr", g_snr); }
+  else if (k == "CLEAR"   && v > 0 && v < 1) { g_clear = v; prefs.putFloat("clear", g_clear); }
   else if (k == "HOLD"    && v >= 0) { g_hold = v;    prefs.putInt("hold", g_hold); }
   else if (k == "TOL"     && v > 0)  { g_tol = v;     prefs.putFloat("tol", g_tol); }
   else if (k == "RELEASE" && v >= 0) { g_release = v; prefs.putInt("rel", g_release); }
@@ -263,10 +300,10 @@ static void handleCmd(String s) {
   else if (k == "N"       && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); }
   else if (k == "ORDER"   && a.length() == 4) { g_order = a; prefs.putString("order", g_order); strip.updateType(orderType(g_order)); }
   else if (k == "LIVE")              g_live = v > 0;
-  else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, HOLD, TOL, RELEASE, BRI, N, ORDER, LIVE 0|1")); return; }
-  char b[80];
-  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d hold%d tol%.1f rel%d bri%d n%d %s",
-           g_b1, g_b2, g_b3, g_gate, g_hold, g_tol, g_release, g_bri, g_n, g_order.c_str());
+  else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, TOL, RELEASE, BRI, N, ORDER, LIVE 0|1")); return; }
+  char b[110];
+  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d tol%.1f rel%d bri%d n%d %s",
+           g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_tol, g_release, g_bri, g_n, g_order.c_str());
   Serial.printf("ok: %s\n", b);
   mqtt.publish(TOPIC_BASE "info", b);
 }
@@ -318,6 +355,9 @@ void setup() {
   g_b2      = prefs.getFloat("b2", g_b2);
   g_b3      = prefs.getFloat("b3", g_b3);
   g_gate    = prefs.getInt("gate", g_gate);
+  g_snr     = prefs.getFloat("snr", g_snr);
+  g_clear   = prefs.getFloat("clear", g_clear);
+  g_floor   = g_gate;
   g_hold    = prefs.getInt("hold", g_hold);
   g_tol     = prefs.getFloat("tol", g_tol);
   g_release = prefs.getInt("rel", g_release);
