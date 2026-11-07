@@ -6,7 +6,8 @@
  * Цвета по кругу по 2 с: КРАСНЫЙ, ЗЕЛЁНЫЙ, СИНИЙ, БЕЛЫЙ, полутона (128 на канал).
  * Кадр шлётся 50 раз/с, как в рабочей прошивке, — если сигнал портится, будет видно.
  * Wi-Fi-тест: 60 с с Wi-Fi (OTA работает) → 3 белые вспышки → 40 с Wi-Fi ВЫКЛ (цвета те же)
- * → перезагрузка, по кругу. Мигает только с Wi-Fi — виноват радиомодуль/прерывания.
+ * → перезагрузка, по кругу. Без Wi-Fi горит только ПЕРВАЯ ПОЛОВИНА ленты (видно без цветов).
+ * GPIO3 — максимальная сила выхода (GPIO_DRIVE_CAP_3). Мигает только с Wi-Fi — виноват радиомодуль/прерывания.
  * Автооткат: прошивка подтверждает себя, когда есть Wi-Fi и хаб отвечает на порт 1883;
  * нет за 5 мин — откат на предыдущую.
  */
@@ -16,6 +17,7 @@
 #include <Adafruit_NeoPixel.h>
 #include "esp_ota_ops.h"
 #include "driver/rmt_tx.h"
+#include "driver/gpio.h"
 
 #define LED_PIN   3
 #define LED_COUNT 50
@@ -54,6 +56,7 @@ static void ledInit() {
   ec.bit1.level0 = 1; ec.bit1.duration0 = T1H; ec.bit1.level1 = 0; ec.bit1.duration1 = T1L;
   ec.flags.msb_first = 1;
   rmt_new_bytes_encoder(&ec, &g_enc);
+  gpio_set_drive_capability((gpio_num_t)LED_PIN, GPIO_DRIVE_CAP_3);   // ~40 мА: круче фронты на длинном проводе
 }
 
 static void ledShow() {
@@ -137,7 +140,8 @@ void loop() {
   static uint32_t lf = 0;
   if (millis() - lf >= 20) {
     lf = millis();
-    strip.fill(strip.Color(COLS[i].r, COLS[i].g, COLS[i].b));
+    strip.clear();
+    strip.fill(strip.Color(COLS[i].r, COLS[i].g, COLS[i].b), 0, g_wifiOff ? LED_COUNT / 2 : LED_COUNT);
     ledShow();
   }
 }
