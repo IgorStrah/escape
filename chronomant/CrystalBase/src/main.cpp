@@ -49,8 +49,16 @@
 extern "C" bool verifyRollbackLater() { return true; }
 static bool g_ota_pending = false;
 
+// LIGHT_ONLY (env:light) — отдельная плата прямо у светильника (короткий DATA): тот же свет,
+// а «семя на зарядке» берёт из хаба quest/chronomage/crbase/seed, шунта нет.
+#ifdef LIGHT_ONLY
+#define OTA_HOSTNAME "chrono-light"
+#define TOPIC_BASE   "quest/chronomage/light/"
+#define T_PRESENCE   "quest/chronomage/crbase/seed"
+#else
 #define OTA_HOSTNAME "chrono-crbase"
 #define TOPIC_BASE   "quest/chronomage/crbase/"
+#endif
 #define T_CRYSTAL    "quest/chronomage/seed/color"     // цвет, который поймало семя
 
 static const char*    WIFI_SSID     = "weasgley";
@@ -322,7 +330,9 @@ void setup() {
   g_offMa  = prefs.getFloat("off", g_offMa);
   g_rShunt = prefs.getFloat("r", g_rShunt);
   g_zeroMv = prefs.getFloat("zero", g_zeroMv);
+#ifndef LIGHT_ONLY
   analogSetPinAttenuation(SHUNT_PIN, ADC_6db);             // 0..~1,3 В: 3 Ом × 300 мА = 0,9 В
+#endif
 
   randomSeed(esp_random());
   for (int s = 0; s < MAX_SEG; s++) {
@@ -351,6 +361,26 @@ void setup() {
 
   mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
   mqtt.subscribe(T_CRYSTAL, [](const char* t, const char* p) { pendingColor = p; });
+#ifdef LIGHT_ONLY
+  mqtt.subscribe(T_PRESENCE, [](const char* t, const char* p) {
+    bool on = String(p) == "ON";
+    if (on == g_seed) return;
+    g_seed = on;
+    Serial.printf("[LIGHT] семя %s (от базы)\n", on ? "на зарядке" : "сняли");
+    if (g_mode == M_AUTO) applyMode();
+  });
+  mqtt.connected_callback = []() {
+    Serial.println(F("[MQTT] connected"));
+    mqtt.publish(TOPIC_BASE "buttons",
+      "Auto:"  TOPIC_BASE "cmd:AUTO|"
+      "Work:"  TOPIC_BASE "cmd:WORK|"
+      "Off:"   TOPIC_BASE "cmd:OFF|"
+      "Test:"  TOPIC_BASE "cmd:TEST|"
+      "GRB:"   TOPIC_BASE "cmd:ORDER GRB|"
+      "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
+      "BRG:"   TOPIC_BASE "cmd:ORDER BRG", 0, true);
+  };
+#else
   mqtt.connected_callback = []() {
     Serial.println(F("[MQTT] connected"));
     mqtt.publish(TOPIC_BASE "seed", g_seed ? "ON" : "OFF", 0, true);
@@ -366,6 +396,7 @@ void setup() {
       "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
       "BRG:"   TOPIC_BASE "cmd:ORDER BRG", 0, true);
   };
+#endif
   mqtt.begin();
 }
 
@@ -379,7 +410,9 @@ void loop() {
   if (pendingColor.length()) { String c = pendingColor; pendingColor = ""; onCrystal(c); }
   if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
 
+#ifndef LIGHT_ONLY
   shuntTick();
+#endif
   static uint32_t lastFrame = 0;
   if (millis() - lastFrame >= FRAME_MS) { lastFrame = millis(); frame(); }
 
