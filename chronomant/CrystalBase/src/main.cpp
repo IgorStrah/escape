@@ -33,7 +33,7 @@
  *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей (50), SEG пикселей в отрезке (10),
  *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
  *           LOW % (сколько цвета оставить, когда семя сняли),
- *           T0H / T1H — длительность «0»/«1» ×100 нс (3 / 7; WS2812B — 4 / 8),
+ *           T0H / T1H — длительность «0»/«1» ×50 нс (5 / 12 — WS2811; WS2812B — 8 / 16),
  *           NOWIFI с — Wi-Fi выключен на N с, лента в TEST (мигает ли без Wi-Fi), потом перезагрузка
  *           (запомнить смещение АЦП: зарядка пустая или выключена)
  *   ORDER/N/SEG/ON/OFF/R/ZERO помнятся после перезагрузки. Режим после старта — AUTO.
@@ -46,6 +46,7 @@
 #include <Adafruit_NeoPixel.h>
 #include "esp_ota_ops.h"
 #include "driver/rmt_tx.h"
+#include "driver/gpio.h"
 
 // ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
 #define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
@@ -133,18 +134,21 @@ static neoPixelType orderType(const String& o) {
 // ---------- своя отправка в ленту (вместо strip.show) ----------
 // Библиотека шлёт «0» импульсом 0,4 мкс (норма WS2812B); у WS2811 норма 0,25 мкс, 0,4 — край
 // допуска: на 12 В лентах с заваленным фронтом «0» читается как «1» — яркость скачет, а
-// белый (одни единицы) ровный. Здесь T0H/T1H настраиваются (×100 нс, бит 1,2 мкс), буфер
-// RMT 192 символа вместо 48 (реже подкачка) и приоритет прерывания 3 — Wi-Fi не рвёт кадр.
+// белый (одни единицы) ровный. Здесь — паспорт WS2811: «0» 0,25 + 1,0 мкс, «1» 0,6 + 0,65 мкс
+// (T0H/T1H ×50 нс, бит 1,25 мкс), буфер RMT 192 символа вместо 48 (реже подкачка), приоритет
+// прерывания 3, сила выхода GPIO максимальная. Проверено StripTestOTA: белый ровный, цвета
+// заметно лучше; плюс резистор 330 Ом у самого GPIO.
 static rmt_channel_handle_t g_rmt = nullptr;
 static rmt_encoder_handle_t g_enc = nullptr;
-static int  g_t0h = 3, g_t1h = 7;
+static int  g_t0h = 5, g_t1h = 12;   // ×50 нс
+#define LED_BIT 25                   // 1,25 мкс
 static String g_ledInfo = "-";
 
 static void ledEncoder() {
   if (g_enc) { rmt_del_encoder(g_enc); g_enc = nullptr; }
   rmt_bytes_encoder_config_t ec = {};
-  ec.bit0.level0 = 1; ec.bit0.duration0 = g_t0h; ec.bit0.level1 = 0; ec.bit0.duration1 = 12 - g_t0h;
-  ec.bit1.level0 = 1; ec.bit1.duration0 = g_t1h; ec.bit1.level1 = 0; ec.bit1.duration1 = 12 - g_t1h;
+  ec.bit0.level0 = 1; ec.bit0.duration0 = g_t0h; ec.bit0.level1 = 0; ec.bit0.duration1 = LED_BIT - g_t0h;
+  ec.bit1.level0 = 1; ec.bit1.duration0 = g_t1h; ec.bit1.level1 = 0; ec.bit1.duration1 = LED_BIT - g_t1h;
   ec.flags.msb_first = 1;
   rmt_new_bytes_encoder(&ec, &g_enc);
 }
@@ -155,15 +159,16 @@ static bool ledInit() {
     rmt_tx_channel_config_t cc = {};
     cc.gpio_num = (gpio_num_t)LED_PIN;
     cc.clk_src = RMT_CLK_SRC_DEFAULT;
-    cc.resolution_hz = 10000000;                              // 100 нс
+    cc.resolution_hz = 20000000;                              // 50 нс
     cc.mem_block_symbols = m;
     cc.trans_queue_depth = 1;
     cc.intr_priority = 3;
     if (rmt_new_tx_channel(&cc, &g_rmt) == ESP_OK) {
       rmt_enable(g_rmt);
       ledEncoder();
+      gpio_set_drive_capability((gpio_num_t)LED_PIN, GPIO_DRIVE_CAP_3);
       g_ledInfo = "rmt" + String((int)m);
-      Serial.printf("[LED] RMT канал, буфер %u, T0H %d T1H %d (×100 нс)\n", (unsigned)m, g_t0h, g_t1h);
+      Serial.printf("[LED] RMT канал, буфер %u, T0H %d T1H %d (×50 нс)\n", (unsigned)m, g_t0h, g_t1h);
       return true;
     }
   }
@@ -313,8 +318,8 @@ static void handleCmd(String s) {
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
   else if (k == "SEG" && a.toInt() > 0) { g_seg = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("seg", g_seg); }
   else if (k == "LIVE")                 g_live = a.toInt() > 0;
-  else if (k == "T0H" && a.toInt() >= 1 && a.toInt() < g_t1h) { g_t0h = a.toInt(); prefs.putInt("t0h", g_t0h); ledEncoder(); }
-  else if (k == "T1H" && a.toInt() > g_t0h && a.toInt() <= 11) { g_t1h = a.toInt(); prefs.putInt("t1h", g_t1h); ledEncoder(); }
+  else if (k == "T0H" && a.toInt() >= 1 && a.toInt() < g_t1h) { g_t0h = a.toInt(); prefs.putInt("t0h50", g_t0h); ledEncoder(); }
+  else if (k == "T1H" && a.toInt() > g_t0h && a.toInt() <= LED_BIT - 4) { g_t1h = a.toInt(); prefs.putInt("t1h50", g_t1h); ledEncoder(); }
   else if (k == "NOWIFI") {                                   // N с без Wi-Fi, лента в TEST, потом перезагрузка
     int sec = constrain(a.length() ? a.toInt() : 30, 5, 120);
     Serial.printf("[LED] Wi-Fi выключен на %d с, TEST — смотри мигает ли\n", sec);
@@ -409,8 +414,8 @@ void setup() {
   strip.updateType(orderType(g_order));
   strip.begin();
   strip.clear();
-  g_t0h = prefs.getInt("t0h", g_t0h);
-  g_t1h = prefs.getInt("t1h", g_t1h);
+  g_t0h = prefs.getInt("t0h50", g_t0h);
+  g_t1h = prefs.getInt("t1h50", g_t1h);
   ledInit();
   ledShow();
 
