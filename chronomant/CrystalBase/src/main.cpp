@@ -33,6 +33,7 @@
  *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей (50), SEG пикселей в отрезке (10),
  *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
  *           LOW % (сколько цвета оставить, когда семя сняли),
+ *           PULSE lo hi [ед/с] — дыхание (185 250 5; ровно — PULSE 250 250),
  *           T0H / T1H — длительность «0»/«1» ×50 нс (5 / 12 — WS2811; WS2812B — 8 / 16),
  *           NOWIFI с — Wi-Fi выключен на N с, лента в TEST (мигает ли без Wi-Fi), потом перезагрузка
  *           (запомнить смещение АЦП: зарядка пустая или выключена)
@@ -74,8 +75,11 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define MAX_PIX     150
 #define MAX_SEG     15
 #define FADE_MS     2000         // переход на новый цвет
-#define PULSE_LO    200
-#define PULSE_HI    250
+// дыхание: яркость g_plo..g_phi, скорость не больше g_rate единиц/с. Синус (hi-lo)/2·sin
+// меняется быстрее всего на (hi-lo)·π/T в секунду → период T ≥ (hi-lo)·π/rate; у каждого
+// отрезка свой период от T до 1,4·T. 185..250 при 5/с — ~41..57 с на вдох-выдох.
+static int   g_plo = 185, g_phi = 250;
+static float g_rate = 5;
 #define FRAME_MS    20
 #define SHUNT_PIN   1            // АЦП: напряжение на шунте
 #define ADC_EVERY   10           // мс между отсчётами
@@ -186,6 +190,11 @@ static void ledShow() {
 
 static uint32_t g_noWifiUntil = 0;                         // NOWIFI: тест без Wi-Fi
 
+static float pulsePeriod(int s) {
+  float t = max(1.0f, (float)((g_phi - g_plo) * PI / max(g_rate, 0.1f)));
+  return t * (1.0f + 0.4f * ((s * 37) % 11) / 10.0f);       // у отрезков разный
+}
+
 static void setTarget(uint8_t r, uint8_t g, uint8_t b) {
   memcpy(from, cur, sizeof(from));
   target[0] = r; target[1] = g; target[2] = b;
@@ -219,7 +228,7 @@ static void frame() {
     if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
     int s = min(i / max(g_seg, 1), MAX_SEG - 1);
     float w = 0.5f + 0.5f * sinf(2 * PI * t / segPeriod[s] + segPhase[s]);
-    float lvl = (g_mode == M_WORK ? 255 : PULSE_LO + (PULSE_HI - PULSE_LO) * w) / 255.0f;
+    float lvl = (g_mode == M_WORK ? 255 : g_plo + (g_phi - g_plo) * w) / 255.0f;
     strip.setPixelColor(i, (uint8_t)(cur[0] * lvl), (uint8_t)(cur[1] * lvl), (uint8_t)(cur[2] * lvl));
   }
   ledShow();
@@ -329,6 +338,15 @@ static void handleCmd(String s) {
     WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
     g_noWifiUntil = millis() + sec * 1000UL;
   }
+  else if (k == "PULSE") {                                    // PULSE lo hi [rate]
+    int lo, hi; float rt = g_rate;
+    int n = sscanf(a.c_str(), "%d %d %f", &lo, &hi, &rt);
+    if (n >= 2 && lo >= 0 && hi <= 255 && lo <= hi && rt > 0) {
+      g_plo = lo; g_phi = hi; g_rate = rt;
+      prefs.putInt("plo", g_plo); prefs.putInt("phi", g_phi); prefs.putFloat("prate", g_rate);
+      for (int i = 0; i < MAX_SEG; i++) segPeriod[i] = pulsePeriod(i);
+    }
+  }
   else if (k == "LOW" && a.length())    { g_low = constrain(a.toInt(), 0, 100); prefs.putInt("low", g_low); if (g_mode == M_AUTO) applyMode(); }
   else if (k == "CAL" && (a == "EMPTY" || a == "SEED")) {
     g_calKind = a == "EMPTY" ? 1 : 2; g_calT0 = millis();
@@ -406,8 +424,11 @@ void setup() {
 #endif
 
   randomSeed(esp_random());
+  g_plo  = prefs.getInt("plo", g_plo);
+  g_phi  = prefs.getInt("phi", g_phi);
+  g_rate = prefs.getFloat("prate", g_rate);
   for (int s = 0; s < MAX_SEG; s++) {
-    segPeriod[s] = 3.0f + random(0, 2001) / 1000.0f;      // 3..5 с
+    segPeriod[s] = pulsePeriod(s);
     segPhase[s]  = random(0, 6284) / 1000.0f;             // 0..2π
   }
 
