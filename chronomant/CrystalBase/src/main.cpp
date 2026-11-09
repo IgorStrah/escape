@@ -106,7 +106,7 @@ static int    g_n   = 45;        // пикселей = конец последн
 static int    g_nseg = 6;
 static int    g_segEnd[MAX_SEG] = {7, 14, 22, 30, 37, 45};
 static int segOf(int i) { for (int k = 0; k < g_nseg; k++) if (i < g_segEnd[k]) return k; return g_nseg - 1; }
-static String g_order = "GRB";
+static String g_order = "RGB";   // 12-вольтные яйца — RGB (проверено 2026-11-09)
 
 // ---- семя на месте (ток зарядки) ----
 static float  g_rShunt = 3.0;    // Ом
