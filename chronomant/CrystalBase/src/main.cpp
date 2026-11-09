@@ -129,6 +129,7 @@ static Mode g_mode = M_AUTO;
 // цвет: плавно от from к target
 static float    cur[3], from[3];
 static uint8_t  target[3];
+static int      g_work = 255;    // WORK n — уровень рабочего белого (не помнится)
 static int      g_low = 3;       // % цвета, когда семя сняли («весь свет» не гаснет совсем)
 static uint8_t  crystal[3];      // последнее, что прислал кристалл
 static uint32_t fadeT0 = 0;
@@ -236,7 +237,7 @@ static void applyMode() {
     float k = g_seed ? 1.0f : g_low / 100.0f;
     setTarget(crystal[0] * k, crystal[1] * k, crystal[2] * k);
   }
-  if (g_mode == M_WORK) setTarget(255, 255, 255);
+  if (g_mode == M_WORK) setTarget(g_work, g_work, g_work);
   if (g_mode == M_OFF)  setTarget(0, 0, 0);
 }
 
@@ -310,7 +311,7 @@ static void frame() {
     if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
     int s = segOf(i);
     float w = 0.5f + 0.5f * sinf(2 * PI * t / segPeriod[s] + segPhase[s]);
-    float lvl = (g_mode == M_WORK ? 255 : g_plo + (g_phi - g_plo) * w) / 255.0f;
+    float lvl = (g_mode == M_WORK ? 255 : g_plo + (g_phi - g_plo) * w) / 255.0f;   // WORK — ровно g_work
     strip.setPixelColor(i, (uint8_t)(cur[0] * lvl), (uint8_t)(cur[1] * lvl), (uint8_t)(cur[2] * lvl));
   }
   ledShow();
@@ -400,7 +401,7 @@ static void handleCmd(String s) {
   String k = sp < 0 ? s : s.substring(0, sp);
   String a = sp < 0 ? "" : s.substring(sp + 1);
   if      (k == "AUTO") { g_mode = M_AUTO; applyMode(); }
-  else if (k == "WORK") { g_mode = M_WORK; applyMode(); }
+  else if (k == "WORK") { g_work = a.length() ? constrain(a.toInt(), 0, 255) : 255; g_mode = M_WORK; applyMode(); }
   else if (k == "OFF" && !a.length()) { g_mode = M_OFF; applyMode(); }
   else if (k == "TEST") { g_mode = M_TEST; }
   else if (k == "DEMO") { g_mode = M_DEMO; }
