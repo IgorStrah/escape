@@ -311,6 +311,14 @@ static void ota_confirm_or_rollback() {
   }
 }
 
+// hue — цвет, который семя держит сейчас (для подсказок базы), retained; phase — принимает ли свет
+static void publishHue(const uint8_t* c) {
+  char b[16];
+  if (c) snprintf(b, sizeof(b), "%u,%u,%u", c[0], c[1], c[2]); else snprintf(b, sizeof(b), "0,0,0");
+  mqtt.publish(TOPIC_BASE "hue", b, 0, true);
+}
+static void publishPhase(const char* p) { mqtt.publish(TOPIC_BASE "phase", p, 0, true); }
+
 static void publishColor() {
   char b[16];
   if (g_hasColor) snprintf(b, sizeof(b), "%u,%u,%u", cur[0], cur[1], cur[2]);
@@ -328,7 +336,7 @@ static void onCharger(bool on) {
   if (on == g_onCharger) return;
   g_onCharger = on;
   Serial.printf("[SEED] %s\n", on ? "на зарядке — пульс, цвет на весь свет" : "сняли с зарядки");
-  if (on && g_note >= 0) { g_note = -1; }                      // на зарядке ноты не ловим
+  if (on && g_note >= 0) { g_note = -1; publishPhase("IDLE"); }   // на зарядке ноты не ловим
   if (on && g_hasColor) g_pubPending = true;
   showState();
 }
@@ -416,6 +424,7 @@ static void noteStart(int idx) {
   g_note = idx; g_noteT0 = g_noteEval = millis(); nN = 0; nI = 0;
   g_noteInfo = String("NOTE ") + NOTE_NAME[idx] + " меряю";
   Serial.printf("[SEED] нота %s — гасну и меряю\n", NOTE_NAME[idx]);
+  publishPhase((String("NOTE ") + NOTE_NAME[idx]).c_str());
   showState();
 }
 
@@ -425,10 +434,12 @@ static void noteEnd(bool ok) {
   if (ok) {
     cur[0] = cur[1] = cur[2] = 0; g_hasColor = true;          // из темноты — в цвет ноты
     startFade(NOTE_LED[idx]);
+    publishHue(NOTE_LED[idx]);
     Serial.printf("[SEED] нота %s подтверждена датчиком → стал %s\n", NOTE_NAME[idx], NOTE_NAME[idx]);
   } else {
     Serial.printf("[SEED] нота %s не подтвердилась — прежний свет\n", idx >= 0 ? NOTE_NAME[idx] : "-");
   }
+  publishPhase("IDLE");
   showState();
 }
 
@@ -587,14 +598,16 @@ static void handleCmd(String s) {
   if (k == "STANDBY") {                                       // дежурный свет, ловим цвет с нуля
     g_state = S_STANDBY; g_hasColor = false; fadeStep = FADE_STEPS; same = 0;
     publishColor();                                           // сброс игры — платформе 0,0,0 сразу
+    publishHue(nullptr); publishPhase("IDLE");
   }
-  else if (k == "OFF") { g_state = S_WAIT; g_hasColor = false; fadeStep = FADE_STEPS; publishColor(); }
+  else if (k == "OFF") { g_state = S_WAIT; g_hasColor = false; fadeStep = FADE_STEPS; publishColor(); publishHue(nullptr); publishPhase("IDLE"); }
   else if (k == "COLOR") {
     int r, g, b;
     if (sscanf(a.c_str(), "%d %d %d", &r, &g, &b) != 3 && sscanf(a.c_str(), "%d,%d,%d", &r, &g, &b) != 3) return;
     g_state = S_STANDBY; g_hasColor = true; fadeStep = FADE_STEPS;
     cur[0] = constrain(r, 0, 255); cur[1] = constrain(g, 0, 255); cur[2] = constrain(b, 0, 255);
     publishColor();                                           // ручной цвет — платформе сразу
+    publishHue(cur);
   }
   else if (k == "DIM"    && v >= 0) { g_dim = constrain((int)v, 0, 100); prefs.putInt("dim", g_dim); }
   else if (k == "BRI"    && v >= 0) { g_bri = constrain((int)v, 0, 255); prefs.putInt("bri", g_bri); }
@@ -694,6 +707,7 @@ void setup() {
   Serial.printf("[SEED] %s — белый 15 с\n", g_diag.c_str());
   mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
   mqtt.publish(TOPIC_BASE "color", "0,0,0", 0, true);
+  publishHue(nullptr); publishPhase("IDLE");
   mqtt.publish(TOPIC_BASE "buttons",
     "Standby:" TOPIC_BASE "cmd:STANDBY|"
     "Off:"     TOPIC_BASE "cmd:OFF|"
@@ -727,8 +741,8 @@ void loop() {
   if (g_voicePending) { g_voicePending = false; String c = pendingVoice; c.trim(); onVoice(c); }
 
   if (g_state == S_HELLO && millis() - g_stateT0 > HELLO_MS + HELLO_FADE_MS) {
-    g_state = S_WAIT;
-    Serial.println(F("[SEED] погасло, жду STANDBY с хаба"));
+    g_state = S_STANDBY;                                      // сразу дежурный тусклый свет — семя видно
+    Serial.println(F("[SEED] приветствие окончено — дежурный свет"));
   }
 
   static uint32_t lastSample = 0, lastFrame = 0;

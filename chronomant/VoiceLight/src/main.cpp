@@ -42,6 +42,8 @@
  *   cmd   — AUTO (по голосу), FORCE RED|GREEN|BLUE|WHITE|OFF (принудительно),
  *           BANDS b1 b2 b3 (Гц), GATE rms, SNR k, CLEAR q, HOLD мс, MAJ %, RELEASE мс, FADE мс, COLORS RGWB,
  *           BRI 0..255, N диодов, ORDER GRBW|RGBW|GRB|RGB|..., LIVE 0|1
+ *   LISTEN AUTO|ON|OFF — AUTO: слушает только пока семя поднято со стенда (crbase/seed OFF);
+ *   в info тогда SLEEP. FORCE работает всегда (для CAL семени).
  *   BANDS/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/FADE/COLORS/BRI/N/ORDER помнятся после перезагрузки.
  */
 #include <Arduino.h>
@@ -103,6 +105,10 @@ static int    g_bri = 200;
 static int    g_n = 135;
 static String g_order = "GRB";                       // обычные WS2812B (RGB); RGBW — ORDER GRBW
 static bool   g_live = false;
+// Слушает только когда семя подняли со стенда (crbase/seed OFF). LISTEN AUTO|ON|OFF (не помнится).
+static bool   g_seedOnStand = false;
+static int    g_listenMode = 0;                     // 0 AUTO, 1 всегда, 2 никогда
+static bool listening() { return g_listenMode == 1 || (g_listenMode == 0 && !g_seedOnStand); }
 
 // ---- цвета ----
 enum Col { C_OFF, C_RED, C_GREEN, C_BLUE, C_WHITE };
@@ -222,7 +228,7 @@ static void micTick() {
     for (int k = 0; k < WIN; k++) e += (int32_t)buf[k] * buf[k];
     g_rms = (int)sqrtf((float)(e / WIN));
     int gate = max((float)g_gate, g_floor * g_snr);
-    g_pitch = g_rms >= gate ? yin(buf) : 0;
+    g_pitch = g_rms >= gate && listening() ? yin(buf) : 0;
     if (!g_locked && g_pitch == 0) {                  // фон: вниз быстро, вверх ~10 с
       float r = g_rms;
       g_floor += (r - g_floor) * (r < g_floor ? 0.2f : 0.003f);
@@ -277,6 +283,7 @@ static void setCol(Col c) {
 static void lightTick() {
   uint32_t now = millis();
   bool on;
+  if (!g_force && !listening()) g_locked = false;     // семя на стенде — не слушаем, гаснем
   if (g_force) on = g_col != C_OFF;
   else {
     if (g_locked && now - g_lastVoice > (uint32_t)g_release) g_locked = false;  // голос пропал
@@ -303,7 +310,7 @@ static String infoLine() {
   int pk = g_peak > 0 ? (int)lroundf(20 * log10f(g_peak / 32767.0f)) : -99;
   g_peak = 0;
   bool clip = millis() - g_clipT < 1000 && g_clipT;
-  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d %s%d%% >%s", g_force ? "FORCE" : "AUTO",
+  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d %s%d%% >%s", g_force ? "FORCE" : listening() ? "AUTO" : "SLEEP",
            g_pitch, noteName(g_pitch), g_rms, gate, g_clar, clip ? "CLIP" : "pk", pk,
            COL_NAME[g_topPct ? bandOf(g_ref) : C_OFF], g_topPct, COL_NAME[g_col]);
   return b;
@@ -343,6 +350,7 @@ static void handleCmd(String s) {
   else if (k == "N"       && v > 0)  { g_n = constrain((int)v, 1, MAX_LEDS); prefs.putInt("n", g_n); }
   else if (k == "ORDER"   && (a.length() == 3 || a.length() == 4)) { g_order = a; prefs.putString("order", g_order); strip.updateType(orderType(g_order)); }
   else if (k == "LIVE")              g_live = v > 0;
+  else if (k == "LISTEN")            g_listenMode = a == "ON" ? 1 : a == "OFF" ? 2 : 0;
   else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, MAJ, RELEASE, FADE, COLORS RGWB, BRI, N, ORDER, LIVE 0|1")); return; }
   char b[150];
   snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d maj%d rel%d fade%d %s bri%d n%d %s",
@@ -436,6 +444,10 @@ void setup() {
   ArduinoOTA.begin();
 
   mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
+  mqtt.subscribe("quest/chronomage/crbase/seed", [](const char* t, const char* p) {
+    g_seedOnStand = String(p) == "ON";
+    Serial.printf("[VOICE] семя %s — %s\n", g_seedOnStand ? "на стенде" : "подняли", listening() ? "слушаю" : "не слушаю");
+  });
   mqtt.connected_callback = []() {
     Serial.println(F("[MQTT] connected"));
     mqtt.publish(TOPIC_BASE "buttons",

@@ -10,7 +10,13 @@
  *
  * СЕМЯ НА МЕСТЕ — по току беспроводной зарядки: шунт R (3 Ом) в минусе зарядки, напряжение
  * на нём меряет АЦП (GPIO1, через 10 кОм + 10 мкФ). Заряд идёт (ток > ON мА 0,3 с) —
- * семя стоит; ток < OFF мА 1 с — сняли. В AUTO лента горит цветом семени, пока семя
+ * семя стоит; ток < OFF мА 1 с — сняли.
+ * AUTO = игра (по crbase/seed, seed/hue, seed/phase):
+ *   A семя на стенде без цвета — 1-е яйцо голубоватое ~5 %, остальные красные ~1,5 %
+ *   B подняли без цвета — все тёмные;  C семя принимает свет — яйца слегка помигивают цветом ноты
+ *   D семя приняло цвет — короткая вспышка всеми, дальше 1-е яйцо пульсирует им 0..20 %
+ *   E поставили с цветом — все яйца полным цветом с дыханием (PULSE)
+ * (ниже — старое описание:) В AUTO лента горит цветом семени, пока семя
  * стоит; сняли — тем же цветом на LOW % (3, символически). Цвет семя шлёт один раз,
  * когда его ставят на зарядку. Состояние — quest/chronomage/crbase/seed (ON/OFF, retained).
  * Калибровка: CAL EMPTY (зарядка пустая, 5 с), CAL SEED (семя заряжается, 5 с) —
@@ -65,6 +71,8 @@ static bool g_ota_pending = false;
 #define TOPIC_BASE   "quest/chronomage/crbase/"
 #endif
 #define T_CRYSTAL    "quest/chronomage/seed/color"     // цвет, который поймало семя
+#define T_HUE        "quest/chronomage/seed/hue"       // цвет, который семя держит сейчас (0,0,0 — нет)
+#define T_PHASE      "quest/chronomage/seed/phase"     // NOTE <цвет> — семя принимает свет, IDLE
 
 static const char*    WIFI_SSID     = "weasgley";
 static const char*    WIFI_PASS     = "weasgley123";
@@ -129,6 +137,24 @@ static uint32_t fadeT0 = 0;
 static float segPeriod[MAX_SEG], segPhase[MAX_SEG];
 
 static String pendingCmd, pendingColor;
+
+// ---- игра в AUTO: A старт / B подняли / C принимает свет / D цвет в руках / E поставили ----
+static uint8_t  g_hue[3] = {0, 0, 0};
+static uint8_t  g_noteRGB[3] = {0, 0, 0};
+static bool     g_receiving = false;
+static uint32_t g_flashT0 = 0;                        // короткая вспышка, когда семя приняло цвет
+static float    eggCur[MAX_SEG][3];
+#define FLASH_MS   400
+#define FLASH_LVL  0.45f
+#define IDLE_RED   4                                  // A: остальные яйца — красный ~1,5 %
+static const float EGG1_IDLE[3] = {0.25f * 13, 0.55f * 13, 13};   // A: 1-е яйцо голубоватое ~5 %
+#define CALL_MAX   0.20f                              // D: 1-е яйцо пульсирует 0..20 %
+#define CALL_S     4.0f
+static bool hasHue() { return g_hue[0] + g_hue[1] + g_hue[2] > 0; }
+static void parseRGB(const String& p, uint8_t out[3]) {
+  int r, g, b;
+  if (sscanf(p.c_str(), "%d,%d,%d", &r, &g, &b) == 3) { out[0] = constrain(r, 0, 255); out[1] = constrain(g, 0, 255); out[2] = constrain(b, 0, 255); }
+}
 
 static neoPixelType orderType(const String& o) {
   if (o == "RGB") return NEO_RGB + NEO_KHZ800;
@@ -239,6 +265,38 @@ static void frame() {
       float lvl = 0.15f + 0.85f * (0.5f + 0.5f * sinf(2 * PI * t / per + e * 1.3f));
       strip.setPixelColor(i, (uint8_t)((a[0] + (b[0] - a[0]) * mix) * lvl), (uint8_t)((a[1] + (b[1] - a[1]) * mix) * lvl),
                           (uint8_t)((a[2] + (b[2] - a[2]) * mix) * lvl));
+    }
+    ledShow();
+    return;
+  }
+  if (g_mode == M_AUTO) {
+    float t = now / 1000.0f;
+    bool flash = g_flashT0 && now - g_flashT0 < FLASH_MS;
+    static uint32_t lastFlick = 0; static float flick[MAX_SEG];
+    if (now - lastFlick > 90) { lastFlick = now; for (int e = 0; e < MAX_SEG; e++) flick[e] = random(0, 100) < 35 ? random(2, 9) / 100.0f : 0; }
+    for (int e = 0; e < g_nseg; e++) {
+      float tg[3] = {0, 0, 0};
+      if (g_seed) {
+        if (hasHue()) {                                         // E: полный цвет с дыханием
+          float w = 0.5f + 0.5f * sinf(2 * PI * t / segPeriod[e] + segPhase[e]);
+          float lvl = (g_plo + (g_phi - g_plo) * w) / 255.0f;
+          for (int c = 0; c < 3; c++) tg[c] = g_hue[c] * lvl;
+        } else if (e == 0) { for (int c = 0; c < 3; c++) tg[c] = EGG1_IDLE[c]; }   // A
+        else tg[0] = IDLE_RED;
+      } else if (hasHue() && e == 0) {                          // D: зовёт обратно
+        float w = 0.5f - 0.5f * cosf(2 * PI * t / CALL_S);
+        for (int c = 0; c < 3; c++) tg[c] = g_hue[c] * CALL_MAX * w;
+      }
+      for (int c = 0; c < 3; c++) eggCur[e][c] += (tg[c] - eggCur[e][c]) * 0.08f;   // ~0,25 с плавно
+    }
+    for (int i = 0; i < MAX_PIX; i++) {
+      if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
+      int e = segOf(i);
+      float o[3] = {eggCur[e][0], eggCur[e][1], eggCur[e][2]};
+      if (!g_seed && g_receiving && flick[e] > 0)               // C: слегка помигивают цветом ноты
+        for (int c = 0; c < 3; c++) o[c] = max(o[c], g_noteRGB[c] * flick[e]);
+      if (flash) for (int c = 0; c < 3; c++) o[c] = max(o[c], g_hue[c] * FLASH_LVL);
+      strip.setPixelColor(i, (uint8_t)min(255.0f, o[0]), (uint8_t)min(255.0f, o[1]), (uint8_t)min(255.0f, o[2]));
     }
     ledShow();
     return;
@@ -497,6 +555,20 @@ void setup() {
 
   mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
   mqtt.subscribe(T_CRYSTAL, [](const char* t, const char* p) { pendingColor = p; });
+  mqtt.subscribe(T_HUE, [](const char* t, const char* p) {
+    uint8_t h[3] = {0, 0, 0}; parseRGB(p, h);
+    bool fresh = h[0] + h[1] + h[2] > 0 && memcmp(h, g_hue, 3) != 0;
+    memcpy(g_hue, h, 3);
+    if (fresh && !g_seed) g_flashT0 = millis();               // семя приняло цвет — вспышка
+    Serial.printf("[BASE] семя держит %u,%u,%u\n", h[0], h[1], h[2]);
+  });
+  mqtt.subscribe(T_PHASE, [](const char* t, const char* p) {
+    String s = p;
+    g_receiving = s.startsWith("NOTE");
+    static const char* N[] = {"RED", "GREEN", "BLUE", "WHITE"};
+    static const uint8_t C[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
+    for (int i = 0; i < 4; i++) if (s.endsWith(N[i])) memcpy(g_noteRGB, C[i], 3);
+  });
 #ifdef LIGHT_ONLY
   mqtt.subscribe(T_PRESENCE, [](const char* t, const char* p) {
     bool on = String(p) == "ON";
