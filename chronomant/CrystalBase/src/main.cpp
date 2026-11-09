@@ -30,7 +30,7 @@
  *   state — ON, когда лента горит
  *   cmd   — AUTO (цвет кристалла), WORK (рабочий свет, белый), OFF,
  *           TEST (по кругу R, G, B на всю ленту — узнать порядок цветов),
- *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей (50), SEG пикселей в отрезке (10),
+ *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей, EGGS концы яиц (7 14 22 30 37 45),
  *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
  *           LOW % (сколько цвета оставить, когда семя сняли),
  *           PULSE lo hi [ед/с] — дыхание (185 250 5; ровно — PULSE 250 250),
@@ -92,8 +92,12 @@ PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
 Adafruit_NeoPixel strip(MAX_PIX, LED_PIN, NEO_GRB + NEO_KHZ800);
 Preferences prefs;
 
-static int    g_n   = 50;        // пикселей
-static int    g_seg = 10;        // пикселей в отрезке (1 м)
+// 6 светильников («яиц») одной цепочкой; концы отрезков посчитаны PixelCount 2026-11-09:
+// 7, 7, 8, 8, 7, 8 пикселей. У каждого яйца своё дыхание. Команда EGGS e1 e2 … (концы).
+static int    g_n   = 45;        // пикселей = конец последнего яйца
+static int    g_nseg = 6;
+static int    g_segEnd[MAX_SEG] = {7, 14, 22, 30, 37, 45};
+static int segOf(int i) { for (int k = 0; k < g_nseg; k++) if (i < g_segEnd[k]) return k; return g_nseg - 1; }
 static String g_order = "GRB";
 
 // ---- семя на месте (ток зарядки) ----
@@ -226,7 +230,7 @@ static void frame() {
   float t = now / 1000.0f;
   for (int i = 0; i < MAX_PIX; i++) {
     if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
-    int s = min(i / max(g_seg, 1), MAX_SEG - 1);
+    int s = segOf(i);
     float w = 0.5f + 0.5f * sinf(2 * PI * t / segPeriod[s] + segPhase[s]);
     float lvl = (g_mode == M_WORK ? 255 : g_plo + (g_phi - g_plo) * w) / 255.0f;
     strip.setPixelColor(i, (uint8_t)(cur[0] * lvl), (uint8_t)(cur[1] * lvl), (uint8_t)(cur[2] * lvl));
@@ -298,8 +302,8 @@ static String infoLine() {
   if (g_mode == M_TEST)      snprintf(b, sizeof(b), "TEST %c %s %dpx t0h%d t1h%d %s", "RGB"[(millis() / 2000) % 3], g_order.c_str(), g_n, g_t0h, g_t1h, g_ledInfo.c_str());
   else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %s %dpx", g_order.c_str(), g_n);
   else if (g_mode == M_OFF)  snprintf(b, sizeof(b), "OFF");
-  else snprintf(b, sizeof(b), "SEED %s %u,%u,%u %.0fmA %s %dx%d", g_seed ? "ON" : "off", crystal[0], crystal[1], crystal[2],
-                g_ma, g_order.c_str(), (g_n + g_seg - 1) / g_seg, g_seg);
+  else snprintf(b, sizeof(b), "SEED %s %u,%u,%u %.0fmA %s %d яиц %dpx", g_seed ? "ON" : "off", crystal[0], crystal[1], crystal[2],
+                g_ma, g_order.c_str(), g_nseg, g_n);
   return b;
 }
 
@@ -325,7 +329,16 @@ static void handleCmd(String s) {
     strip.updateType(orderType(g_order));
   }
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
-  else if (k == "SEG" && a.toInt() > 0) { g_seg = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("seg", g_seg); }
+  else if (k == "EGGS") {                                     // EGGS 7 14 22 30 37 45 — концы яиц
+    int v[MAX_SEG], n = 0; const char* q = a.c_str();
+    while (*q && n < MAX_SEG) { while (*q == ' ' || *q == ',') q++; if (!*q) break; v[n++] = atoi(q); while (*q && *q != ' ' && *q != ',') q++; }
+    bool ok = n > 0;
+    for (int i = 0; i < n && ok; i++) ok = v[i] > (i ? v[i - 1] : 0) && v[i] <= MAX_PIX;
+    if (ok) {
+      g_nseg = n; memcpy(g_segEnd, v, n * sizeof(int)); g_n = v[n - 1];
+      prefs.putBytes("eggs", g_segEnd, sizeof(g_segEnd)); prefs.putInt("neggs", g_nseg); prefs.putInt("n", g_n);
+    }
+  }
   else if (k == "LIVE")                 g_live = a.toInt() > 0;
   else if (k == "T0H" && a.toInt() >= 1 && a.toInt() < g_t1h) { g_t0h = a.toInt(); prefs.putInt("t0h50", g_t0h); ledEncoder(); }
   else if (k == "T1H" && a.toInt() > g_t0h && a.toInt() <= LED_BIT - 4) { g_t1h = a.toInt(); prefs.putInt("t1h50", g_t1h); ledEncoder(); }
@@ -413,7 +426,13 @@ void setup() {
   prefs.begin("crbase", false);
   g_n     = prefs.getInt("n", g_n);
   g_low   = prefs.getInt("low", g_low);
-  g_seg   = prefs.getInt("seg", g_seg);
+  if (prefs.getInt("neggs", 0) > 0) {
+    g_nseg = prefs.getInt("neggs", g_nseg);
+    prefs.getBytes("eggs", g_segEnd, sizeof(g_segEnd));
+  } else {
+    g_n = g_segEnd[g_nseg - 1];                               // первый запуск с яйцами — старый N 50 не берём
+    prefs.putInt("n", g_n);
+  }
   g_order = prefs.getString("order", g_order);
   g_onMa   = prefs.getFloat("on", g_onMa);
   g_offMa  = prefs.getFloat("off", g_offMa);
