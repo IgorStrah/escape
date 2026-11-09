@@ -15,7 +15,8 @@
  *   A семя на стенде без цвета — 1-е яйцо голубоватое ~5 %, остальные красные ~1,5 %
  *   B подняли без цвета — все тёмные;  C семя принимает свет — яйца слегка помигивают цветом ноты
  *   D семя приняло цвет — короткая вспышка всеми, дальше 1-е яйцо пульсирует им 0..20 %
- *   E поставили с цветом — все яйца полным цветом с дыханием (PULSE)
+ *   E поставили с цветом — яйца цветом на PULSE hi; одновременно дышат 2 случайных яйца
+ *     (каждое: hi → lo → hi за BREATH мс, плавно), остальные ровно
  * (ниже — старое описание:) В AUTO лента горит цветом семени, пока семя
  * стоит; сняли — тем же цветом на LOW % (3, символически). Цвет семя шлёт один раз,
  * когда его ставят на зарядку. Состояние — quest/chronomage/crbase/seed (ON/OFF, retained).
@@ -129,6 +130,7 @@ static Mode g_mode = M_AUTO;
 // цвет: плавно от from к target
 static float    cur[3], from[3];
 static uint8_t  target[3];
+static int      g_breath = 5000; // E: один вдох-выдох яйца, мс (BREATH)
 static int      g_work = 255;    // WORK n — уровень рабочего белого (не помнится)
 static int      g_low = 3;       // % цвета, когда семя сняли («весь свет» не гаснет совсем)
 static uint8_t  crystal[3];      // последнее, что прислал кристалл
@@ -272,15 +274,35 @@ static void frame() {
   }
   if (g_mode == M_AUTO) {
     float t = now / 1000.0f;
+    // E: «волшебное» дыхание — одновременно дышат не больше двух яиц, каждое само по себе:
+    // плавно с g_phi вниз до g_plo и обратно за BREATH мс; остальные ровно на g_phi.
+    static int slotEgg[2] = {-1, -1}; static uint32_t slotT0[2] = {0, 0}, slotNext[2] = {0, 700};
+    static int lastEgg = -1;
+    float eggLvl[MAX_SEG];
+    for (int e = 0; e < MAX_SEG; e++) eggLvl[e] = g_phi;
+    for (int k = 0; k < 2; k++) {
+      if (slotEgg[k] >= 0 && now - slotT0[k] >= (uint32_t)g_breath) {        // выдох закончен
+        lastEgg = slotEgg[k]; slotEgg[k] = -1; slotNext[k] = now + random(300, 1800);
+      }
+      if (slotEgg[k] < 0 && (int32_t)(now - slotNext[k]) >= 0 && g_nseg > 2) {
+        int e;
+        do e = random(0, g_nseg); while (e == slotEgg[1 - k] || e == lastEgg);
+        slotEgg[k] = e; slotT0[k] = now;
+      }
+      if (slotEgg[k] >= 0) {
+        float ph = (now - slotT0[k]) / (float)g_breath;                   // 0..1
+        float w = 0.5f + 0.5f * cosf(2 * PI * ph);                         // 1 → 0 → 1
+        eggLvl[slotEgg[k]] = g_plo + (g_phi - g_plo) * w;
+      }
+    }
     bool flash = g_flashT0 && now - g_flashT0 < FLASH_MS;
     static uint32_t lastFlick = 0; static float flick[MAX_SEG];
     if (now - lastFlick > 90) { lastFlick = now; for (int e = 0; e < MAX_SEG; e++) flick[e] = random(0, 100) < 35 ? random(2, 9) / 100.0f : 0; }
     for (int e = 0; e < g_nseg; e++) {
       float tg[3] = {0, 0, 0};
       if (g_seed) {
-        if (hasHue()) {                                         // E: полный цвет с дыханием
-          float w = 0.5f + 0.5f * sinf(2 * PI * t / segPeriod[e] + segPhase[e]);
-          float lvl = (g_plo + (g_phi - g_plo) * w) / 255.0f;
+        if (hasHue()) {                                         // E: цвет, дышат по два яйца
+          float lvl = eggLvl[e] / 255.0f;
           for (int c = 0; c < 3; c++) tg[c] = g_hue[c] * lvl;
         } else if (e == 0) { for (int c = 0; c < 3; c++) tg[c] = EGG1_IDLE[c]; }   // A
         else tg[0] = IDLE_RED;
@@ -404,6 +426,7 @@ static void handleCmd(String s) {
   else if (k == "WORK") { g_work = a.length() ? constrain(a.toInt(), 0, 255) : 255; g_mode = M_WORK; applyMode(); }
   else if (k == "OFF" && !a.length()) { g_mode = M_OFF; applyMode(); }
   else if (k == "TEST") { g_mode = M_TEST; }
+  else if (k == "BREATH" && a.toInt() >= 500) { g_breath = a.toInt(); prefs.putInt("breath", g_breath); }
   else if (k == "DEMO") { g_mode = M_DEMO; }
   else if (k == "ORDER" && a.length() == 3) {
     g_order = a; prefs.putString("order", g_order);
@@ -525,6 +548,7 @@ void setup() {
 
   randomSeed(esp_random());
   g_plo  = prefs.getInt("plo", g_plo);
+  g_breath = prefs.getInt("breath", g_breath);
   g_phi  = prefs.getInt("phi", g_phi);
   g_rate = prefs.getFloat("prate", g_rate);
   for (int s = 0; s < MAX_SEG; s++) {
