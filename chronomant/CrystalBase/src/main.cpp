@@ -115,7 +115,7 @@ static uint32_t g_calT0 = 0;
 static float  g_calMin, g_calMax, g_calSum; static int g_calCnt;
 static float  g_emptyMax = -1, g_seedMin = -1;
 
-enum Mode { M_AUTO, M_WORK, M_OFF, M_TEST };
+enum Mode { M_AUTO, M_WORK, M_OFF, M_TEST, M_DEMO };
 static Mode g_mode = M_AUTO;
 
 // цвет: плавно от from к target
@@ -223,6 +223,26 @@ static void frame() {
     ledShow();
     return;
   }
+  if (g_mode == M_DEMO) {                       // демо: у каждого яйца свой цвет и заметное дыхание
+    // цвета сменяются по кругу раз в 10 с (плавно 2 с), дыхание 15..100 % за 4..6 с, у яиц вразнобой
+    static const uint8_t PAL[][3] = {{0, 0, 255}, {255, 255, 255}, {255, 160, 0}, {255, 0, 0},
+                                     {0, 255, 0}, {160, 0, 255}, {0, 200, 255}, {255, 40, 120}};
+    const int NP = sizeof(PAL) / 3;
+    float t = now / 1000.0f;
+    int step = now / 10000; float mix = min(1.0f, (now % 10000) / 2000.0f);
+    for (int i = 0; i < MAX_PIX; i++) {
+      if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
+      int e = segOf(i);
+      const uint8_t* a = PAL[(e + step + NP - 1) % NP];
+      const uint8_t* b = PAL[(e + step) % NP];
+      float per = 4.0f + 0.4f * e;
+      float lvl = 0.15f + 0.85f * (0.5f + 0.5f * sinf(2 * PI * t / per + e * 1.3f));
+      strip.setPixelColor(i, (uint8_t)((a[0] + (b[0] - a[0]) * mix) * lvl), (uint8_t)((a[1] + (b[1] - a[1]) * mix) * lvl),
+                          (uint8_t)((a[2] + (b[2] - a[2]) * mix) * lvl));
+    }
+    ledShow();
+    return;
+  }
   float k = min(1.0f, (now - fadeT0) / (float)FADE_MS);
   k = k * k * (3 - 2 * k);
   for (int i = 0; i < 3; i++) cur[i] = from[i] + (target[i] - from[i]) * k;
@@ -239,7 +259,7 @@ static void frame() {
 }
 
 static bool lit() {
-  return g_mode == M_TEST || cur[0] + cur[1] + cur[2] > 1 || target[0] + target[1] + target[2] > 0;
+  return g_mode == M_TEST || g_mode == M_DEMO || cur[0] + cur[1] + cur[2] > 1 || target[0] + target[1] + target[2] > 0;
 }
 
 // ---------- ток зарядки ----------
@@ -302,6 +322,7 @@ static String infoLine() {
   if (g_mode == M_TEST)      snprintf(b, sizeof(b), "TEST %c %s %dpx t0h%d t1h%d %s", "RGB"[(millis() / 2000) % 3], g_order.c_str(), g_n, g_t0h, g_t1h, g_ledInfo.c_str());
   else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %s %dpx", g_order.c_str(), g_n);
   else if (g_mode == M_OFF)  snprintf(b, sizeof(b), "OFF");
+  else if (g_mode == M_DEMO) snprintf(b, sizeof(b), "DEMO %d яиц", g_nseg);
   else snprintf(b, sizeof(b), "SEED %s %u,%u,%u %.0fmA %s %d яиц %dpx", g_seed ? "ON" : "off", crystal[0], crystal[1], crystal[2],
                 g_ma, g_order.c_str(), g_nseg, g_n);
   return b;
@@ -324,6 +345,7 @@ static void handleCmd(String s) {
   else if (k == "WORK") { g_mode = M_WORK; applyMode(); }
   else if (k == "OFF" && !a.length()) { g_mode = M_OFF; applyMode(); }
   else if (k == "TEST") { g_mode = M_TEST; }
+  else if (k == "DEMO") { g_mode = M_DEMO; }
   else if (k == "ORDER" && a.length() == 3) {
     g_order = a; prefs.putString("order", g_order);
     strip.updateType(orderType(g_order));
@@ -490,6 +512,7 @@ void setup() {
       "Work:"  TOPIC_BASE "cmd:WORK|"
       "Off:"   TOPIC_BASE "cmd:OFF|"
       "Test:"  TOPIC_BASE "cmd:TEST|"
+      "Demo:"  TOPIC_BASE "cmd:DEMO|"
       "GRB:"   TOPIC_BASE "cmd:ORDER GRB|"
       "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
       "BRG:"   TOPIC_BASE "cmd:ORDER BRG|"
@@ -504,6 +527,7 @@ void setup() {
       "Work:"  TOPIC_BASE "cmd:WORK|"
       "Off:"   TOPIC_BASE "cmd:OFF|"
       "Test:"  TOPIC_BASE "cmd:TEST|"
+      "Demo:"  TOPIC_BASE "cmd:DEMO|"
       "Live:"  TOPIC_BASE "cmd:LIVE 1|"
       "Cal empty:" TOPIC_BASE "cmd:CAL EMPTY|"
       "Cal seed:"  TOPIC_BASE "cmd:CAL SEED|"
