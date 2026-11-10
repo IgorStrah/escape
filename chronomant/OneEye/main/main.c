@@ -111,7 +111,7 @@ static const char *GAZE_NAME[] = { "idle", "LOCK", "break" };
 // настройки (меняются командами из хаба)
 static volatile int   s_lock_ms      = 500;   // столько смотреть с открытыми глазами, чтобы взгляд "поймался"
 static volatile int   s_zone         = 30;    // середина между глаз не дальше этого от центра кадра, % ширины
-static volatile int   s_min_eye_d    = 60;    // межглазье меньше — стоит слишком далеко, пикселей полного кадра
+static volatile int   s_min_eye_d    = 40;    // межглазье меньше — стоит слишком далеко, пикселей полного кадра
 static volatile int   s_eye_thr      = 50;    // глаз открыт, если OCEC дал не меньше, %
 static volatile int   s_blink_frames = 2;     // столько кадров подряд оба глаза закрыты = срыв
 static volatile int   s_blink_jerk   = 8;     // моргание: рывок в обеих зонах не меньше этого + хотя бы один глаз закрыт
