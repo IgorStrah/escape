@@ -19,7 +19,7 @@
 //   FLIP 0/1 (камера на 180°), GMX 0/1, FULL 0/1 (лицо по полному кадру / по копии вдвое меньше), MLOOK мс, MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
 //   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
 //
-// Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO1, S3 GPIO14 (RX) ← C3 GPIO0, GND.
+// Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO1, S3 GPIO47 (RX) ← C3 GPIO0, GND.
 //   Руны → глаза 10 раз в секунду "S N|M|F|L|D <0..100>": ничего / движение / лицо / захват ≥ SPIRAL мс / финиш,
 //   число — прогресс захвата до спирали (зрачок растёт); "R" — сброс финиша;
 //   "G x y" (-100..100) — куда смотреть: на лицо, пока оно видно, иначе на центр движения (не старше MLOOK мс);
@@ -345,7 +345,7 @@ static int motion_permille(const uint8_t *yuv, uint8_t *cur, uint8_t *prev, bool
 // Глаза-декорация (C3) по проводу: шлём этап 10 раз в секунду, принимаем "E <режим> <к/с> <память>"
 #define EYES_UART  UART_NUM_1
 #define EYES_TX    21
-#define EYES_RX    14
+#define EYES_RX    47
 #define EYES_DEAD_US (5 * 1000000LL)
 static void eyes_task(void *arg)
 {
