@@ -124,7 +124,7 @@ static volatile int   s_clk_req      = -1;    // CLK n: делитель час�
 static volatile int   s_clk_div      = 5;     // текущий делитель (-1 — как поставил драйвер, ~6 к/с)
 static volatile int   s_pdma_req     = -1;    // PDMA 0/1: камера пишет кадры прямо в PSRAM
 static volatile int   s_pdma         = 1;     // без неё камера не успевает уже на CLK 3
-static volatile int   s_flip         = 0;     // FLIP 1 — камера стоит вверх ногами: картинка на 180°
+static volatile int   s_flip         = 1;     // FLIP 1 — камера стоит вверх ногами: картинка на 180°
 static volatile int   s_flip_req     = -1;    // FLIP 0/1
 // глаза-декорация
 static volatile int   s_motion_min   = 20;    // движение: изменилось столько ‰ кадра (сетка 80x60)
