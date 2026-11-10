@@ -18,6 +18,7 @@
 
 #include <Arduino.h>
 #include <BookBeacon.h>
+#include <NetGuard.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
 #include <Adafruit_NeoPixel.h>
@@ -53,7 +54,7 @@ IPAddress gateway (192, 168, 8, 1);
 IPAddress subnet  (255, 255, 255, 0);
 IPAddress dns1    (192, 168, 8, 1);
 
-#define WIFI_RETRY_MS   5000
+#define WIFI_RETRY_MS   20000   // слабый сигнал: 5 с не успевало подключиться
 
 // ---- MQTT (тестовый хаб TestHub, стенд) ----
 // Хаб на DHCP, поэтому по имени через mDNS, а не по фиксированному IP.
@@ -425,6 +426,7 @@ void otaSetup() {
   });
 
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    netGuardFeed();   // заливка идёт внутри handle() — loop() стоит
     uint8_t pairs = (progress * MASK_COUNT) / total;
     strip.clear();
     for (uint8_t p = 0; p < pairs && p < MASK_COUNT; p++) {
@@ -1131,6 +1133,7 @@ void setup() {
   dumpAll();
   Serial.println("[СТАРТ] готово, опрос запущен");
   Serial.println();
+  netGuardBegin();   // в самом конце: долгий старт не считается зависанием
 }
 
 // ==================== ОСНОВНОЙ ЦИКЛ ====================
@@ -1156,6 +1159,7 @@ void loop() {
   wifiCheck();
   mqttCheck();
   mqttPublishPeriodic();
+  netGuardLoop(WiFi.status() == WL_CONNECTED && mqttClient.connected(), chaseActive || calibMode || gameActive);
 
   if (millis() - lastStatsTime >= STATS_PRINT_MS) {
     lastStatsTime = millis();
