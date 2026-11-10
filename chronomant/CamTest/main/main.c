@@ -80,6 +80,7 @@ static bool camera_start(void)
         if (esp_camera_init(&c) == ESP_OK) {
             sensor_t *s = esp_camera_sensor_get();
             ESP_LOGI(TAG, "камера найдена, PID 0x%x", s ? s->id.PID : 0);
+            if (s) { s->set_vflip(s, 1); s->set_hmirror(s, 1); }   // камера в маске стоит на 180°
             return true;
         }
         esp_camera_deinit();
@@ -229,6 +230,8 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) esp_wifi_connect();
     else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *d = data;
+        ESP_LOGW(TAG, "Wi-Fi: нет связи, причина %d, сигнал %d dBm", d->reason, d->rssi);
         xEventGroupClearBits(s_ev, WIFI_GOT_IP);
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_wifi_connect();
