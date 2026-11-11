@@ -19,6 +19,10 @@
 //   FLIP 0/1 (камера на 180°), GMX 0/1, FULL 0/1 (лицо по полному кадру / по копии вдвое меньше), MLOOK мс, MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
 //   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
 //
+// Подсветка лица (рамка вокруг камеры): GPIO14 → транзистор, ШИМ. Горит только пока семя держит БЕЛЫЙ
+//   (quest/chronomage/seed/hue = 255,255,255): сначала BLLO % (18), после первого лица или движения — BLHI % (65),
+//   плавно со скоростью BLSPD %/с (30: 0→60 за 2 с). Белый пропал — плавно гаснет, «поимка» сбрасывается.
+//   BL -1 — автоматика, BL 0..100 — вручную; BLINV 1 — инверсия (если транзистор открывается нулём); BLHZ — частота ШИМ.
 // Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO1, S3 GPIO47 (RX) ← C3 GPIO0, GND.
 //   Руны → глаза 10 раз в секунду "S N|M|F|L|D <0..100>": ничего / движение / лицо / захват ≥ SPIRAL мс / финиш,
 //   число — прогресс захвата до спирали (зрачок растёт); "R" — сброс финиша;
@@ -50,6 +54,7 @@
 #include "esp_heap_caps.h"
 #include "nvs.h"
 #include "driver/uart.h"
+#include "driver/ledc.h"
 #include "vision.h"
 
 static const char *TAG = "runes";
@@ -151,6 +156,19 @@ static volatile int   s_eyes_heap    = 0;
 static volatile int64_t s_eyes_us    = 0;     // когда глаза последний раз отвечали
 static volatile float s_cap_fps      = 0;     // сколько кадров в секунду реально отдаёт камера
 static volatile int   s_cap_bad      = 0;     // битых кадров за замер
+
+// подсветка лица
+#define BL_GPIO        14
+#define BL_TOPIC_HUE   "quest/chronomage/seed/hue"
+static volatile int   s_bl_lo        = 18;    // BLLO: белый горит, лица ещё не было, %
+static volatile int   s_bl_hi        = 65;    // BLHI: после первого лица/движения, %
+static volatile int   s_bl_spd       = 30;    // BLSPD: скорость изменения, % в секунду
+static volatile int   s_bl_manual    = -1;    // BL: -1 — автоматика, 0..100 — вручную
+static volatile int   s_bl_inv       = 0;     // BLINV 1: открывается нулём
+static volatile int   s_bl_hz        = 5000;  // BLHZ: частота ШИМ
+static volatile int   s_white        = 0;     // семя держит белый
+static volatile int   s_bl_caught    = 0;     // при белом уже было лицо или движение
+static volatile float s_bl_cur       = 0;     // текущая яркость, %
 
 static volatile gaze_state_t s_gaze  = G_IDLE;
 static volatile int   s_blinks       = 0;
@@ -448,6 +466,39 @@ static void usbcam_task(void *arg)
     }
 }
 
+// ---------- подсветка лица: ШИМ на GPIO14 (LEDC таймер 1, канал 1 — таймер 0 занят XCLK камеры) ----------
+static void bl_task(void *arg)
+{
+    int hz = s_bl_hz;
+    ledc_timer_config_t t = { .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                              .timer_num = LEDC_TIMER_1, .freq_hz = hz, .clk_cfg = LEDC_AUTO_CLK };
+    ledc_timer_config(&t);
+    ledc_channel_config_t c = { .gpio_num = BL_GPIO, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_1,
+                                .timer_sel = LEDC_TIMER_1, .duty = s_bl_inv ? 1023 : 0, .hpoint = 0 };
+    ledc_channel_config(&c);
+    ESP_LOGI(TAG, "подсветка: GPIO%d, %d Гц", BL_GPIO, hz);
+    const int dt = 20;
+    for (;;) {
+        if (s_bl_hz != hz) { hz = s_bl_hz; ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_1, hz); }
+        int64_t now = esp_timer_get_time();
+        if (!s_white) s_bl_caught = 0;
+        else if (!s_bl_caught && (s_has_face || (s_motion_us && now - s_motion_us < 300000))) {
+            s_bl_caught = 1;
+            ESP_LOGI(TAG, "подсветка: поймали лицо/движение — до %d%%", s_bl_hi);
+        }
+        float target = s_bl_manual >= 0 ? s_bl_manual : (!s_white ? 0 : (s_bl_caught ? s_bl_hi : s_bl_lo));
+        float step = s_bl_spd * dt / 1000.0f;
+        float cur = s_bl_cur;
+        if (cur < target) cur = fminf(target, cur + step);
+        else if (cur > target) cur = fmaxf(target, cur - step);
+        s_bl_cur = cur;
+        uint32_t duty = (uint32_t)lroundf(cur * 1023.0f / 100.0f);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, s_bl_inv ? 1023 - duty : duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+        vTaskDelay(pdMS_TO_TICKS(dt));
+    }
+}
+
 static bool eyes_alive(void) { return s_eyes_us && esp_timer_get_time() - s_eyes_us < EYES_DEAD_US; }
 
 static void cam_clock(void);
@@ -646,7 +697,7 @@ static esp_err_t h_capture(httpd_req_t *req)
 
 static esp_err_t h_status(httpd_req_t *req)
 {
-    char buf[1000];
+    char buf[1200];
     vision_face_t f = s_face;
     snprintf(buf, sizeof(buf),
         "{\"gaze\":\"%s\",\"reason\":\"%s\",\"why\":\"%s\",\"face\":%d,\"box\":[%d,%d,%d,%d],"
@@ -655,7 +706,8 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"lim\":{\"zone\":%d,\"minEye\":%d,\"thr\":%d,\"jerk\":%d,\"check\":%d,\"shift\":%d},"
         "\"tConv\":%d,\"tFace\":%d,\"tEyes\":%d,\"capFps\":%.1f,\"capBad\":%d,\"clk\":%d,\"pdma\":%d,\"bjerk\":%d,"
         "\"flip\":%d,\"motion\":%d,\"motionMin\":%d,\"stage\":\"%c\",\"manual\":%d,\"finished\":%d,"
-        "\"eyesMode\":\"%s\",\"eyesFps\":%.1f,\"eyesHeap\":%d,\"eyesAlive\":%d}",
+        "\"eyesMode\":\"%s\",\"eyesFps\":%.1f,\"eyesHeap\":%d,\"eyesAlive\":%d,"
+        "\"white\":%d,\"bl\":%.0f,\"blCaught\":%d,\"blManual\":%d,\"blLo\":%d,\"blHi\":%d}",
         GAZE_NAME[s_gaze], s_reason, s_why, s_has_face, f.x, f.y, f.w, f.h,
         s_eye_x[0], s_eye_y[0], s_eye_p[0], s_eye_x[1], s_eye_y[1], s_eye_p[1],
         s_eye_w, s_eye_h, s_eye_d, s_jerk[0], s_jerk[1], s_blinks,
@@ -663,7 +715,8 @@ static esp_err_t h_status(httpd_req_t *req)
         s_zone, s_min_eye_d, s_eye_thr, s_jerk_max, s_face_check_ms, s_shift_max,
         s_t_conv, s_t_face, s_t_eyes, s_cap_fps, s_cap_bad, s_clk_div, s_pdma, s_blink_jerk,
         s_flip, s_motion, s_motion_min, s_eyes_stage, s_eyes_manual != 0, s_finished,
-        s_eyes_mode, s_eyes_fps, s_eyes_heap, eyes_alive());
+        s_eyes_mode, s_eyes_fps, s_eyes_heap, eyes_alive(),
+        s_white, s_bl_cur, s_bl_caught, s_bl_manual, s_bl_lo, s_bl_hi);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     return httpd_resp_sendstr(req, buf);
@@ -877,6 +930,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         xEventGroupSetBits(s_ev, MQTT_UP);
         esp_mqtt_client_subscribe(s_mqtt, TOPIC_BASE "cmd", 0);
         esp_mqtt_client_subscribe(s_mqtt, EYES_BASE "cmd", 0);
+        esp_mqtt_client_subscribe(s_mqtt, BL_TOPIC_HUE, 0);
         esp_mqtt_client_publish(s_mqtt, TOPIC_BASE "buttons",
             "ResetBest:" TOPIC_BASE "cmd:BEST 0|Finish:" TOPIC_BASE "cmd:FINISH 1|FinishReset:" TOPIC_BASE "cmd:FINISH 0", 0, 0, 1);
         esp_mqtt_client_publish(s_mqtt, EYES_BASE "buttons",
@@ -887,6 +941,14 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         int n = ev->data_len < (int)sizeof(cmd) - 1 ? ev->data_len : (int)sizeof(cmd) - 1;
         memcpy(cmd, ev->data, n);
         cmd[n] = 0;
+        if (ev->topic_len == (int)strlen(BL_TOPIC_HUE) && !memcmp(ev->topic, BL_TOPIC_HUE, ev->topic_len)) {
+            int r = 0, g = 0, b = 0;
+            sscanf(cmd, "%d,%d,%d", &r, &g, &b);
+            int w = r >= 200 && g >= 200 && b >= 200;
+            if (w != s_white) ESP_LOGI(TAG, "семя: %s (%d,%d,%d)", w ? "БЕЛЫЙ — подсветка" : "не белый", r, g, b);
+            s_white = w;
+            return;
+        }
         if (ev->topic_len == (int)strlen(EYES_BASE "cmd") && !memcmp(ev->topic, EYES_BASE "cmd", ev->topic_len)) {
             // глаза: N|M|F|L|D — этап вручную, AUTO — автоматика, R — сброс финиша
             if (!strcmp(cmd, "AUTO"))                         s_eyes_manual = 0;
@@ -902,6 +964,8 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             {"CHECK", &s_face_check_ms, 0, 10000}, {"SHIFT", &s_shift_max, 5, 300}, {"BEST", &s_best_ms, 0, 0},
             {"BJERK", &s_blink_jerk, 1, 255}, {"CLK", &s_clk_req, 0, 8}, {"PDMA", &s_pdma_req, 0, 1},
             {"FLIP", &s_flip_req, 0, 1}, {"AIM", &s_aim_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"GMX", &s_look_mx, 0, 1}, {"FULL", &s_face_full, 0, 1}, {"MLOOK", &s_mlook_ms, 0, 60000}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
+            {"BL", &s_bl_manual, -1, 100}, {"BLLO", &s_bl_lo, 0, 100}, {"BLHI", &s_bl_hi, 0, 100},
+            {"BLSPD", &s_bl_spd, 1, 1000}, {"BLINV", &s_bl_inv, 0, 1}, {"BLHZ", &s_bl_hz, 100, 40000},
             {"SPIRAL", &s_spiral_ms, 0, 600000}, {"FINISH", &s_finished, 0, 1}, {"FINMS", &s_finish_ms, 0, 3600000},
         };
         char *sp = strchr(cmd, ' ');
@@ -970,6 +1034,7 @@ void app_main(void)
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     xTaskCreatePinnedToCoreWithCaps(eyes_task, "eyes", 4096, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    xTaskCreatePinnedToCoreWithCaps(bl_task, "bl", 3072, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     xTaskCreatePinnedToCoreWithCaps(usbcam_task, "usbcam", 4096, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     wifi_start();
     if (mdns_init() == ESP_OK) {
