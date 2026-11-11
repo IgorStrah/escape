@@ -1,0 +1,505 @@
+// Тест стендов «5 рун»: считыватели PN532 на каналах мультиплексора TCA9548A, сервы стрелок на PCA9685,
+// фотодатчики «нуля» стрелок. Всё видно в мониторе и на хабе (runes/room1).
+// Стенд N: считыватель — канал N мультиплексора, серва — канал N PCA9685, датчик — SENSOR_PIN[N].
+// Библиотеки: Adafruit PN532, Adafruit PWM Servo Driver, TCA9548 (Rob Tillaart), PicoMQTT.
+//
+// Опрос карт — по одному считывателю, по очереди, без пауз. Каждая команда PN532 доходит до конца
+// (ответ дочитывается) прежде чем мультиплексор переключится на следующий канал.
+//
+// Стрелка выбранного стенда — с калибровкой из основной прошивки (hand.h): угол, руна под стрелкой.
+//
+// Команды (монитор или кнопки/cmd на хабе):
+//   st N        — выбрать стенд N (0..7); next — следующий
+//   fwd / back  — крутить стрелку выбранного стенда вперёд / назад, stop — все сервы стоп
+//   home        — тиками до датчика: точный ноль
+//   edge        — стрелку руками поставили на границу секторов → узнать, где границы (сохраняется)
+//   cal         — снять таблицу «импульс → скорость» (несколько минут, сохраняется); tab — показать
+//   rune K      — стрелку на руну K (0..9)
+//   shift D     — сдвинуть все руны на D° (плюс — вперёд по ходу стрелки), сохраняется
+//   check 0|1   — (check без числа — переключить) проверка: карту положили на считыватель выбранного стенда → стрелка едет на её руну (по умолчанию 1)
+//   cards?      — какие карты каким рунам принадлежат (в монитор, число — на хаб)
+//   learn K     — карту на считывателе выбранного стенда записать за руной K; learn без числа — за руной под стрелкой
+//   s N 1500    — импульс сервы N в мкс (1500 ≈ стоп)
+//   r           — заново найти считыватели
+#include <Arduino.h>
+#include <Wire.h>
+#include <TCA9548.h>
+#include <Adafruit_PN532.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <PicoMQTT.h>
+#include "esp_ota_ops.h"
+#include "nvs.h"
+
+// ---------- сеть ----------
+const char *WIFI_SSID = "weasgley";
+const char *WIFI_PASS = "weasgley123";
+#define HOSTNAME   "runes-room1"
+#define TOPIC      "quest/runes/room1/"
+PicoMQTT::Client mqtt("quest-hub.local", 1883, HOSTNAME);
+
+// Автооткат: прошивка по воздуху подтверждает себя только с Wi-Fi и хабом; нет их 5 минут — откат на прошлую.
+extern "C" bool verifyRollbackLater() { return true; }
+const uint32_t ROLLBACK_MS = 5UL * 60 * 1000;
+bool otaPending = false;
+
+// ---------- железо ----------
+const int SDA_PIN = 4;
+const int SCL_PIN = 5;
+const int CHANNELS = 8;                 // каналы мультиплексора и PCA9685 0..7
+// фотодатчик стрелки каждого стенда (-1 — нет). Стенд 2 — GPIO0, как в основной прошивке.
+const int SENSOR_PIN[CHANNELS] = { 1, 3, 0, 6, 7, -1, -1, -1 };
+const int SENSOR_ACTIVE = 0;            // уровень «стрелка над датчиком»
+const int STOP_US = 1500;               // серва 360°: стоп
+const int FWD_US  = 1560;               // «вперёд» без калибровки — медленно
+const int BACK_US = 1440;
+const int MISSES_TO_REMOVE = 3;         // столько промахов подряд — карту убрали (один промах бывает и с картой)
+
+TCA9548 mux(0x70);
+Adafruit_PN532 nfc(255, 255, &Wire);    // один объект на все считыватели: перед обращением выбираем канал
+Adafruit_PWMServoDriver pca(0x40);
+#include "hand.h"
+
+// Мощность и чувствительность — подобраны вживую 2026-11-05 (nfc_test): tx 3, rx 5, th 8.
+// RFConfiguration, пункт 0x0A — аналоговые настройки ISO14443A 106 кбит/с.
+const uint8_t RF_SETTINGS[] = {
+  0x32, 0x0A,
+  0x59,   // CIU_RFCfg:       усиление приёмника 5 из 7
+  0x34,   // CIU_GsNOn:       мощность поля 3 из 15
+  0x0F,   // CIU_CWGsP:       мощность поля 3 из 15
+  0x11,   // CIU_ModGsP       (заводское)
+  0x4D,   // CIU_DemodRfOn    (заводское)
+  0x85,   // CIU_RxThreshold: порог 8 из 15
+  0x61, 0x6F, 0x26, 0x62, 0x87   // остальное заводское
+};
+// Сколько раз PN532 ищет карту за один запрос: заводское 0xFF = бесконечно (пустой считыватель ждал весь таймаут).
+// 5 попыток: лежащую карту находит с первой, при нашей малой мощности одной попытки не хватало —
+// карта «мигала» 2–3 раза в секунду. Пустой считыватель отвечает чуть дольше — это не страшно.
+const uint8_t RETRIES_SETTING[] = { 0x32, 0x05, 0xFF, 0x01, 0x05 };
+const uint16_t READ_TIMEOUT_MS = 100;   // запас: обычно ответ приходит быстрее
+
+bool     present[CHANNELS];             // на канале есть PN532
+String   card[CHANNELS];                // UID карты на считывателе, "" — карты нет
+uint8_t  misses[CHANNELS];
+uint8_t  readerFails[CHANNELS];         // сколько раз подряд считыватель не ответил
+int      servoUs[CHANNELS];
+int      passes[CHANNELS];              // сколько раз стрелка прошла над датчиком
+int      lastSensor[CHANNELS];
+int      selected = 2;                  // стенд для кнопок стрелки
+uint32_t cycleMs = 0;                   // сколько занял последний круг опроса карт
+bool     infoDirty = true;
+String   pendingCmd;
+
+// ---------- какая карта — какая руна ----------
+// Привязку записала основная прошивка при обучении: раздел NVS "cards", ключ — UID (hex), значение — руна 0..9.
+bool checkMode = true;
+int  pendingRune = -1;                  // руна, на которую надо поехать (после круга опроса)
+
+int cardRune(const String &uid) {
+  if (uid == "") return -1;
+  Preferences p;
+  if (!p.begin("cards", true)) return -1;
+  int r = p.getChar(uid.c_str(), -1);
+  p.end();
+  return r;
+}
+
+// Записать карту за руной (тот же раздел и формат, что у основной прошивки)
+void learnCard(const String &uid, int rune) {
+  Preferences p;
+  p.begin("cards", false);
+  p.putChar(uid.c_str(), rune);
+  p.end();
+  Serial.printf("карта %s записана за руной %d\n", uid.c_str(), rune);
+}
+
+void listCards() {
+  nvs_iterator_t it = nullptr;
+  int n = 0;
+  esp_err_t e = nvs_entry_find("nvs", "cards", NVS_TYPE_ANY, &it);
+  while (e == ESP_OK) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    Serial.printf("  %s = руна %d\n", info.key, cardRune(info.key));
+    n++;
+    e = nvs_entry_next(&it);
+  }
+  nvs_release_iterator(it);
+  Serial.printf("карт: %d\n", n);
+  mqtt.publish(TOPIC "cards", ("обучено карт: " + String(n)).c_str());
+}
+
+// ---------- считыватели ----------
+// Команда настройки + дочитать ответ (библиотека его не читает — тогда следующий поиск карты сбивается).
+void sendSetting(const uint8_t *cmd, uint8_t len) {
+  uint8_t buf[16];
+  memcpy(buf, cmd, len);
+  nfc.sendCommandCheckAck(buf, len);
+  Wire.requestFrom(0x24, 12);
+  while (Wire.available()) Wire.read();
+}
+
+void findReaders() {
+  int n = 0;
+  for (int ch = 0; ch < CHANNELS; ch++) {
+    mux.selectChannel(ch);
+    present[ch] = false;
+    card[ch] = "";
+    misses[ch] = 0;
+    Wire.beginTransmission(0x24);           // спрашиваем только адрес PN532: перебор всех адресов его вешал
+    if (Wire.endTransmission() != 0) { Serial.printf("канал %d: пусто\n", ch); continue; }
+    nfc.begin();
+    uint32_t v = nfc.getFirmwareVersion();
+    if (!v) { Serial.printf("канал %d: на 0x24 кто-то есть, но PN532 не ответил\n", ch); continue; }
+    nfc.SAMConfig();
+    sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
+    sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
+    present[ch] = true;
+    n++;
+    Serial.printf("канал %d: PN532, прошивка %d.%d\n", ch, (int)(v >> 16) & 0xFF, (int)(v >> 8) & 0xFF);
+  }
+  mux.disableAllChannels();
+  Serial.printf("считывателей: %d\n", n);
+  infoDirty = true;
+}
+
+// Один считыватель: прочитать карту, сообщить, если что-то поменялось.
+void pollReader(int ch) {
+  mux.selectChannel(ch);
+  uint8_t uid[10], len = 0;
+  uint32_t t0 = millis();
+  String now = "";
+  if (nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &len, READ_TIMEOUT_MS)) {
+    char hex[3];
+    for (int i = 0; i < len && i < 7; i++) { sprintf(hex, "%02X", uid[i]); now += hex; }
+  } else if (millis() - t0 >= READ_TIMEOUT_MS) {
+    // PN532 так и не ответил — прерываем его поиск кадром ACK, чтобы следующий запрос начался с чистого листа
+    const uint8_t ack[] = { 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00 };
+    Wire.beginTransmission(0x24); Wire.write(ack, sizeof(ack)); Wire.endTransmission();
+    Serial.printf("канал %d: PN532 не ответил за %d мс\n", ch, READ_TIMEOUT_MS);
+    if (++readerFails[ch] >= 3) {                  // три раза подряд — настраиваем считыватель заново
+      readerFails[ch] = 0;
+      Serial.printf("канал %d: настраиваю считыватель заново\n", ch);
+      nfc.begin();
+      if (nfc.getFirmwareVersion()) {
+        nfc.SAMConfig();
+        sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
+        sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
+      }
+    }
+  } else readerFails[ch] = 0;
+  if (now != "") readerFails[ch] = 0;
+
+  if (now == "" && card[ch] != "" && ++misses[ch] < MISSES_TO_REMOVE) return;   // одиночный промах — не «убрали»
+  misses[ch] = 0;
+  if (now == card[ch]) return;
+  if (now != "") Serial.printf("%7lu мс  стенд %d: карта %s\n", millis(), ch, now.c_str());
+  else           Serial.printf("%7lu мс  стенд %d: карту убрали (%s)\n", millis(), ch, card[ch].c_str());
+  card[ch] = now;
+  int r = cardRune(now);
+  if (now != "") Serial.printf("           это руна %s\n", r >= 0 ? String(r).c_str() : "? (карта не обучена)");
+  if (checkMode && ch == selected && r >= 0) pendingRune = r;
+  mqtt.publish(TOPIC "card", (String(ch) + " " + (now == "" ? "-" : now) + (r >= 0 ? " " + String(r) : "")).c_str());
+  infoDirty = true;
+}
+
+// ---------- сервы и датчики ----------
+void pcaAllCallOff() {
+  // PCA9685 по умолчанию отвечает и на общий адрес 0x70 — тот же, что у мультиплексора. Отключаем бит ALLCALL.
+  Wire.beginTransmission(0x40); Wire.write(0x00); Wire.endTransmission();
+  if (Wire.requestFrom(0x40, 1) == 1) {
+    uint8_t mode1 = Wire.read();
+    Wire.beginTransmission(0x40); Wire.write(0x00); Wire.write(mode1 & ~0x01); Wire.endTransmission();
+  }
+}
+
+void setServo(int ch, int us) {
+  servoUs[ch] = us;
+  if (ch == H.ch) handUs(us);             // выбранная стрелка — через hand.h, чтобы угол считался
+  else pca.writeMicroseconds(ch, us);
+  infoDirty = true;
+}
+
+void stopAll() {
+  for (int ch = 0; ch < CHANNELS; ch++) setServo(ch, STOP_US);
+}
+
+bool overSensor(int ch) {
+  return SENSOR_PIN[ch] >= 0 && digitalRead(SENSOR_PIN[ch]) == SENSOR_ACTIVE;
+}
+
+// Датчики опрашиваются и между считывателями: стрелка не должна проскочить датчик за круг опроса.
+void sensorsPoll() {
+  for (int ch = 0; ch < CHANNELS; ch++) {
+    if (SENSOR_PIN[ch] < 0) continue;
+    int v = digitalRead(SENSOR_PIN[ch]);
+    if (v == lastSensor[ch]) continue;
+    lastSensor[ch] = v;
+    if (v == SENSOR_ACTIVE) {
+      passes[ch]++;
+      if (ch != H.ch) Serial.printf("%7lu мс  стенд %d: стрелка над датчиком (проход %d)\n", millis(), ch, passes[ch]);
+    }
+    infoDirty = true;
+  }
+}
+
+// ---------- проверка шины: провалы питания, зависания ----------
+// После провала питания PCA9685 просыпается в режиме сна (сервы молчат) и снова отвечает на общий адрес 0x70.
+// Мультиплексор может перестать отвечать, если кто-то держит линию. Раз в секунду проверяем и чиним что можем.
+// PN532, который держит SCL, чинит только выключение питания — тогда на хабе «I2C!».
+bool pcaOk = true, busOk = true;
+
+void pcaInit() {
+  pcaAllCallOff();                      // до всего: иначе PCA9685 отвечает и за мультиплексор
+  pca.begin();
+  pca.setOscillatorFrequency(27000000);
+  pca.setPWMFreq(50);
+  pcaAllCallOff();                      // begin() включает ALLCALL обратно
+  for (int ch = 0; ch < CHANNELS; ch++) pca.writeMicroseconds(ch, servoUs[ch]);   // вернуть сервам их импульсы
+}
+
+// Освободить шину: 9 тактов SCL (кто держал SDA — отпустит), потом STOP
+void i2cRecover() {
+  Wire.end();
+  pinMode(SDA_PIN, INPUT_PULLUP);
+  pinMode(SCL_PIN, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9; i++) { digitalWrite(SCL_PIN, LOW); delayMicroseconds(10); digitalWrite(SCL_PIN, HIGH); delayMicroseconds(10); }
+  pinMode(SDA_PIN, OUTPUT_OPEN_DRAIN);
+  digitalWrite(SDA_PIN, LOW); delayMicroseconds(10); digitalWrite(SDA_PIN, HIGH); delayMicroseconds(10);
+  Wire.begin(SDA_PIN, SCL_PIN, 100000);
+  Wire.setTimeOut(1000);
+}
+
+void busCheck() {
+  // PCA9685: читаем MODE1. Бит 4 — сон, бит 0 — общий адрес: любой из них — плата сбрасывалась
+  Wire.beginTransmission(0x40); Wire.write(0x00);
+  bool answered = Wire.endTransmission() == 0 && Wire.requestFrom(0x40, 1) == 1;
+  uint8_t mode1 = answered ? Wire.read() : 0;
+  if (answered && (mode1 & 0x11)) {
+    Serial.printf("[pca] плата сбрасывалась (MODE1 %02X) — настраиваю заново\n", mode1);
+    pcaInit();
+  }
+  if (answered != pcaOk) { pcaOk = answered; Serial.println(pcaOk ? "[pca] отвечает" : "[pca] НЕ ОТВЕЧАЕТ"); infoDirty = true; }
+
+  // Мультиплексор: не отвечает — освобождаем шину и поднимаем всё заново (не чаще раза в 5 с)
+  static uint32_t lastFix = 0;
+  if (mux.isConnected()) { if (!busOk) { busOk = true; infoDirty = true; Serial.println("[i2c] шина в порядке"); } return; }
+  if (millis() - lastFix < 5000) return;
+  lastFix = millis();
+  Serial.println("[i2c] мультиплексор не отвечает — освобождаю шину, настраиваю всё заново");
+  i2cRecover();
+  pcaInit();
+  busOk = mux.begin();
+  if (busOk) { mux.disableAllChannels(); findReaders(); }
+  else Serial.println("[i2c] не помогло — нужно выключить питание станции");
+  infoDirty = true;
+}
+
+// ---------- хаб ----------
+// info на хабе — до 64 байт, поэтому только выбранный стенд. Пример: «ст2 руна 3 · 127° ⟳ | карта 2A81 | ● | 130 мс»
+// (все карты всех стендов — в мониторе и в топике card)
+String busy = "";                       // что делает стрелка сейчас (home, edge, cal, rune K)
+String info() {
+  String s = !busOk ? "I2C! " : !pcaOk ? "PCA! " : "";   // поломка — в начале, чтобы не обрезалась
+  s += "ст" + String(selected);
+  int r = handRune();
+  if (r >= 0) s += " руна " + String(r);
+  s += H.angleKnown ? " · " + String((int)H.angle) + "°" : " · угол?";
+  int us = servoUs[selected];
+  s += busy.length() ? " " + busy : us > STOP_US ? " ⟳" : us < STOP_US ? " ⟲" : "";
+  if (present[selected] && card[selected] != "") {
+    int r = cardRune(card[selected]);
+    s += " | карта " + card[selected].substring(card[selected].length() - 4) + (r >= 0 ? "→" + String(r) : "→?");
+  }
+  else if (present[selected]) s += " | карты нет";
+  else s += " | нет NFC";
+  if (overSensor(selected)) s += " | ●";
+  s += " | " + String(cycleMs) + " мс";
+  // хаб берёт 64 байта: длиннее — режем по границе символа (русская буква — 2 байта, значки — 3)
+  int n = s.length();
+  if (n > 64) { n = 64; while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--; s = s.substring(0, n); }
+  return s;
+}
+
+void publishButtons() {
+  mqtt.publish(TOPIC "buttons",
+    "Стрелка вперёд:" TOPIC "cmd:fwd|"
+    "Стрелка назад:"  TOPIC "cmd:back|"
+    "Стоп:"           TOPIC "cmd:stop|"
+    "Домой:"          TOPIC "cmd:home|"
+    "Руна 0:"         TOPIC "cmd:rune 0|"
+    "Проверка вкл/выкл:" TOPIC "cmd:check|"
+    "След. стенд:"    TOPIC "cmd:next|"
+    "Записать:"       TOPIC "cmd:learn", 0, true);   // за руной под стрелкой
+}
+
+// ---------- команды ----------
+void command(String c) {
+  c.trim();
+  if (c == "stop") { stopAll(); Serial.println("все сервы стоп"); }
+  else if (c == "fwd")  { setServo(selected, H.calibrated ? usFor(140) : FWD_US);  Serial.printf("стенд %d: вперёд\n", selected); }
+  else if (c == "back") { setServo(selected, H.calibrated ? usFor(-140) : BACK_US); Serial.printf("стенд %d: назад\n", selected); }
+  else if (c == "next" || c.startsWith("st ")) {
+    int n = c == "next" ? (selected + 1) % CHANNELS : c.substring(3).toInt();
+    if (n >= 0 && n < CHANNELS) { stopAll(); selected = n; handSelect(n, SENSOR_PIN[n]); }
+  }
+  else if (c == "home" || c == "edge" || c == "cal" || c.startsWith("rune ")) {
+    if (SENSOR_PIN[selected] < 0) { Serial.printf("стенд %d: нет датчика\n", selected); return; }
+    busy = c; infoDirty = true; idle();
+    if (c == "home") handHome();
+    else if (c == "edge") handEdge();
+    else if (c == "cal") handCalibrate();
+    else handRuneGo(constrain(c.substring(5).toInt(), 0, SECTORS - 1));
+    busy = "";
+    servoUs[selected] = H.us;
+  }
+  else if (c == "tab") printTable();
+  else if (c.startsWith("shift ")) {             // все руны сдвинуть на D° вперёд (стрелка вставала в начало руны)
+    if (H.edge < 0) { hubLog("shift: границы не мерили — сначала edge"); return; }
+    float d = c.substring(6).toFloat();
+    H.edge = wrap360(H.edge + d);
+    for (int i = 0; i < SECTORS; i++) if (H.bnd[i] >= 0) H.bnd[i] = wrap360(H.bnd[i] + d);
+    handSave();
+    hubLog("shift: руны сдвинуты на %+.0f°, граница секторов теперь %.1f°", d, H.edge);
+  }
+  else if (c == "cards?") listCards();
+  else if (c == "learn" || c.startsWith("learn ")) {
+    int r = c == "learn" ? handRune() : c.substring(6).toInt();
+    if (card[selected] == "") Serial.printf("стенд %d: на считывателе нет карты\n", selected);
+    else if (r < 0 || r >= SECTORS) Serial.println("руна под стрелкой неизвестна — сначала «Домой» или learn K");
+    else { learnCard(card[selected], r); mqtt.publish(TOPIC "card", (String(selected) + " " + card[selected] + " " + String(r)).c_str()); }
+  }
+  else if (c == "check" || c.startsWith("check ")) { checkMode = c == "check" ? !checkMode : c.substring(6).toInt(); Serial.printf("проверка %s\n", checkMode ? "вкл" : "выкл"); }
+  else if (c.startsWith("s ")) {
+    int ch = -1, us = 0;
+    if (sscanf(c.c_str() + 2, "%d %d", &ch, &us) == 2 && ch >= 0 && ch < CHANNELS && us >= 500 && us <= 2500) {
+      setServo(ch, us);
+      Serial.printf("серва %d: %d мкс\n", ch, us);
+    } else Serial.println("формат: s N мкс (N 0..7, мкс 500..2500)");
+  }
+  else if (c == "r") findReaders();
+  else Serial.println("команды: st N, next, fwd, back, stop, home, edge, cal, tab, rune K, check 0|1, cards?, s N мкс, r");
+  infoDirty = true;
+}
+
+// ---------- сеть ----------
+void hubLog(const char *fmt, ...) {
+  char b[128];
+  va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+  Serial.println(b);
+  mqtt.publish(TOPIC "log", b);
+}
+
+void netBegin() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);               // не ждём: стенды работают и без сети
+  ArduinoOTA.setHostname(HOSTNAME);
+  ArduinoOTA.setPassword("chrono");
+  ArduinoOTA.onStart([]() {                       // заливка — сервы стоп, шину отпускаем
+    stopAll(); mux.disableAllChannels(); Serial.println("[OTA] начало");
+  });
+  ArduinoOTA.begin();
+  mqtt.subscribe(TOPIC "cmd", [](const char *topic, const char *payload) { pendingCmd = payload; });
+  mqtt.connected_callback = []() { Serial.println("[хаб] подключён"); publishButtons(); infoDirty = true; };
+  mqtt.begin();
+}
+
+void otaConfirmOrRollback() {
+  if (!otaPending) return;
+  if (WiFi.status() == WL_CONNECTED && mqtt.connected()) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    otaPending = false;
+    Serial.println("[OTA] сеть и хаб есть — прошивка подтверждена");
+  } else if (millis() > ROLLBACK_MS) {
+    Serial.println("[OTA] нет сети/хаба 5 мин — откат на предыдущую прошивку");
+    delay(200);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
+// Пока стрелка едет (home, edge, cal, rune) — держим связь с хабом и показываем, что происходит.
+// Команды в это время не выполняются (кроме заливки по воздуху — её тоже не принимаем, чтобы не оборвать ход).
+void idle() {
+  mqtt.loop();
+  handTrack();
+  static uint32_t last = 0;
+  if (infoDirty || millis() - last >= 1000) {
+    last = millis(); infoDirty = false;
+    mqtt.publish(TOPIC "info", info().c_str());
+  }
+}
+
+void network() {
+  ArduinoOTA.handle();
+  mqtt.loop();
+  otaConfirmOrRollback();
+  if (pendingCmd.length()) { String c = pendingCmd; pendingCmd = ""; Serial.printf("[хаб] %s\n", c.c_str()); command(c); }
+  if (Serial.available()) command(Serial.readStringUntil('\n'));
+}
+
+void setup() {
+  esp_ota_img_states_t state;
+  otaPending = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+               state == ESP_OTA_IMG_PENDING_VERIFY;
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n=== тест стендов: считыватели + стрелки + датчики ===");
+
+  Wire.begin(SDA_PIN, SCL_PIN, 100000);   // 100 кГц: PN532 через преобразователи уровней медленный
+  Wire.setTimeOut(1000);
+
+  for (int ch = 0; ch < CHANNELS; ch++) servoUs[ch] = STOP_US;
+  pcaInit();                              // до мультиплексора: иначе PCA9685 отвечает и за него (общий адрес 0x70)
+
+  busOk = mux.begin();
+  if (!busOk) Serial.println("мультиплексор 0x70 не отвечает — проверка шины попробует починить");
+  mux.disableAllChannels();               // мультиплексор помнит канал после перезагрузки C3
+  findReaders();
+
+  for (int ch = 0; ch < CHANNELS; ch++)
+    if (SENSOR_PIN[ch] >= 0) { pinMode(SENSOR_PIN[ch], INPUT_PULLUP); lastSensor[ch] = digitalRead(SENSOR_PIN[ch]); }
+
+  handSelect(selected, SENSOR_PIN[selected]);
+  netBegin();
+  command("help");
+}
+
+void loop() {
+  network();
+  handTrack();
+
+  uint32_t t0 = millis();
+  for (int ch = 0; ch < CHANNELS; ch++) {
+    if (!present[ch]) continue;
+    pollReader(ch);
+    sensorsPoll();
+    handTrack();
+  }
+  mux.disableAllChannels();
+  sensorsPoll();
+  cycleMs = millis() - t0;
+  if (pendingRune >= 0) {                                 // карту положили — стрелка на её руну
+    int r = pendingRune; pendingRune = -1;
+    Serial.printf("проверка: стенд %d → руна %d\n", selected, r);
+    command("rune " + String(r));
+  }
+
+  static uint32_t lastCheck = 0;
+  if (millis() - lastCheck >= 1000) { lastCheck = millis(); busCheck(); }
+
+  static uint32_t lastInfo = 0, lastAlive = 0;
+  if (infoDirty && millis() - lastInfo >= 300) {          // на хаб — при изменениях, не чаще ~3 раз в секунду
+    lastInfo = millis(); infoDirty = false;
+    mqtt.publish(TOPIC "info", info().c_str());
+  }
+  if (millis() - lastAlive >= 5000) {
+    lastAlive = millis(); infoDirty = true;
+    mqtt.publish(TOPIC "state", "ON");
+    mqtt.publish(TOPIC "rssi", String(WiFi.RSSI()).c_str());
+    Serial.printf("круг %lu мс | %s\n", (unsigned long)cycleMs, info().c_str());
+  }
+}
