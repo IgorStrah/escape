@@ -19,8 +19,9 @@
 //   FLIP 0/1 (камера на 180°), GMX 0/1, FULL 0|1|2 (копия 320 / полный кадр / сначала копия, потом полный), LOST мс (лицо пропало дольше — ушёл), MLOOK мс, MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
 //   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
 //
-// Подсветка лица (рамка вокруг камеры): GPIO14 → транзистор, ШИМ. Горит только пока семя держит БЕЛЫЙ
-//   (quest/chronomage/seed/hue = 255,255,255): сначала BLLO % (18), после первого лица или движения — BLHI % (65),
+// Белый свет = семя с белым (seed/hue 255,255,255) стоит на стенде (crbase/seed ON). Без него глаза следят
+//   за лицом/движением, но нет ни подсветки, ни захвата; захват при белом дошёл до спирали — quest/noblink/room1/runes ON.
+// Подсветка лица (рамка вокруг камеры): GPIO14 → транзистор, ШИМ. Горит только при белом свете: сначала BLLO % (18), после первого лица или движения — BLHI % (65),
 //   плавно со скоростью BLSPD %/с (30: 0→60 за 2 с). Белый пропал — плавно гаснет, «поимка» сбрасывается.
 //   BL -1 — автоматика, BL 0..100 — вручную; BLINV 1 — инверсия (если транзистор открывается нулём); BLHZ — частота ШИМ.
 // Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO1, S3 GPIO47 (RX) ← C3 GPIO0, GND.
@@ -161,6 +162,7 @@ static volatile int   s_cap_bad      = 0;     // битых кадров за з
 // подсветка лица
 #define BL_GPIO        14
 #define BL_TOPIC_HUE   "quest/chronomage/seed/hue"
+#define BL_TOPIC_SEED  "quest/chronomage/crbase/seed"   // ON — семя стоит на стенде (зарядке)
 static volatile int   s_bl_lo        = 18;    // BLLO: белый горит, лица ещё не было, %
 static volatile int   s_bl_hi        = 65;    // BLHI: после первого лица/движения, %
 static volatile int   s_bl_spd       = 30;    // BLSPD: скорость изменения, % в секунду
@@ -168,6 +170,9 @@ static volatile int   s_bl_manual    = -1;    // BL: -1 — автоматика
 static volatile int   s_bl_inv       = 0;     // BLINV 1: открывается нулём
 static volatile int   s_bl_hz        = 5000;  // BLHZ: частота ШИМ
 static volatile int   s_white        = 0;     // семя держит белый
+static volatile int   s_seed_on      = 0;     // семя стоит на стенде
+#define WHITE_ON()     (s_white && s_seed_on)   // горит белый свет: семя с белым на стенде
+static volatile int   s_runes_fire   = 0;     // захват дошёл до спирали при белом — сообщить в хаб (runes ON)
 static volatile int   s_bl_caught    = 0;     // при белом уже было лицо или движение
 static volatile float s_bl_cur       = 0;     // текущая яркость, %
 
@@ -482,12 +487,12 @@ static void bl_task(void *arg)
     for (;;) {
         if (s_bl_hz != hz) { hz = s_bl_hz; ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_1, hz); }
         int64_t now = esp_timer_get_time();
-        if (!s_white) s_bl_caught = 0;
+        if (!WHITE_ON()) s_bl_caught = 0;
         else if (!s_bl_caught && (s_has_face || (s_motion_us && now - s_motion_us < 300000))) {
             s_bl_caught = 1;
             ESP_LOGI(TAG, "подсветка: поймали лицо/движение — до %d%%", s_bl_hi);
         }
-        float target = s_bl_manual >= 0 ? s_bl_manual : (!s_white ? 0 : (s_bl_caught ? s_bl_hi : s_bl_lo));
+        float target = s_bl_manual >= 0 ? s_bl_manual : (!WHITE_ON() ? 0 : (s_bl_caught ? s_bl_hi : s_bl_lo));
         float step = s_bl_spd * dt / 1000.0f;
         float cur = s_bl_cur;
         if (cur < target) cur = fminf(target, cur + step);
@@ -604,6 +609,7 @@ static void gaze_task(void *arg)
             } else {
                 why = "no face";
             }
+            if (!why && !WHITE_ON()) why = "no white";  // без белого света глаза следят, но захвата нет
             s_jerk[0] = s_jerk[1] = 0;
         } else {
             if (has == 1) {
@@ -617,6 +623,7 @@ static void gaze_task(void *arg)
                 face_missing = true;
                 if ((now - face_seen) / 1000 > s_lost_ms) why = "left";
             }
+            if (!why && !WHITE_ON()) why = "white off";
             s_jerk[0] = s_jerk[1] = 0;
         }
         // куда смотреть глазам: середина между глаз лица, -100..100 (GMX 1 — зеркально: человек слева в кадре
@@ -667,6 +674,9 @@ static void gaze_task(void *arg)
                 : (s_gaze == G_LOCK || (s_face_us && now - s_face_us < 1000000)) ? 'F'
                 : (s_motion_us && now - s_motion_us < s_motion_hold * 1000LL) ? 'M' : 'N';
         s_eyes_stage = s_eyes_manual ? s_eyes_manual : st;
+        static int runes_sent = 0;                      // одна команда рунам на захват
+        if (s_gaze != G_LOCK) runes_sent = 0;
+        else if (st == 'L' && !runes_sent && WHITE_ON()) { runes_sent = 1; s_runes_fire = 1; }
         s_eyes_prog  = s_gaze != G_LOCK ? 0 : s_spiral_ms <= 0 ? 100
                      : (s_lock_total_ms >= s_spiral_ms ? 100 : s_lock_total_ms * 100 / s_spiral_ms);
 
@@ -714,7 +724,7 @@ static esp_err_t h_status(httpd_req_t *req)
         "\"tConv\":%d,\"tFace\":%d,\"tEyes\":%d,\"capFps\":%.1f,\"capBad\":%d,\"clk\":%d,\"pdma\":%d,\"bjerk\":%d,"
         "\"flip\":%d,\"motion\":%d,\"motionMin\":%d,\"stage\":\"%c\",\"manual\":%d,\"finished\":%d,"
         "\"eyesMode\":\"%s\",\"eyesFps\":%.1f,\"eyesHeap\":%d,\"eyesAlive\":%d,"
-        "\"white\":%d,\"bl\":%.0f,\"blCaught\":%d,\"blManual\":%d,\"blLo\":%d,\"blHi\":%d}",
+        "\"white\":%d,\"seedOn\":%d,\"bl\":%.0f,\"blCaught\":%d,\"blManual\":%d,\"blLo\":%d,\"blHi\":%d}",
         GAZE_NAME[s_gaze], s_reason, s_why, s_has_face, f.x, f.y, f.w, f.h,
         s_eye_x[0], s_eye_y[0], s_eye_p[0], s_eye_x[1], s_eye_y[1], s_eye_p[1],
         s_eye_w, s_eye_h, s_eye_d, s_jerk[0], s_jerk[1], s_blinks,
@@ -723,7 +733,7 @@ static esp_err_t h_status(httpd_req_t *req)
         s_t_conv, s_t_face, s_t_eyes, s_cap_fps, s_cap_bad, s_clk_div, s_pdma, s_blink_jerk,
         s_flip, s_motion, s_motion_min, s_eyes_stage, s_eyes_manual != 0, s_finished,
         s_eyes_mode, s_eyes_fps, s_eyes_heap, eyes_alive(),
-        s_white, s_bl_cur, s_bl_caught, s_bl_manual, s_bl_lo, s_bl_hi);
+        s_white, s_seed_on, s_bl_cur, s_bl_caught, s_bl_manual, s_bl_lo, s_bl_hi);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     return httpd_resp_sendstr(req, buf);
@@ -741,7 +751,7 @@ static esp_err_t h_index(httpd_req_t *req)
         "<div id=m style='padding:0 8px 8px;font-family:monospace;line-height:1.6'></div>"
         "<div style='padding:0 8px;color:#888'><a style=color:#8af href=/capture target=_blank>снимок</a></div>"
         "<script>"
-        "var W={'no face':'нет лица','too far':'подойди ближе','not centered':'встань по центру','eyes closed':'открой глаза',"
+        "var W={'no face':'нет лица','no white':'нет белого света','white off':'белый погас','too far':'подойди ближе','not centered':'встань по центру','eyes closed':'открой глаза',"
         "'blink':'моргнул','jerk':'дёрнулся','moved':'сдвинулся','left':'ушёл','locked':''};"
         "function t(){fetch('/api/status').then(r=>r.json()).then(d=>{"
         "var st=d.gaze=='LOCK'?'<b style=color:#4f4>ВЗГЛЯД ПОЙМАН</b>':"
@@ -938,6 +948,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_mqtt_client_subscribe(s_mqtt, TOPIC_BASE "cmd", 0);
         esp_mqtt_client_subscribe(s_mqtt, EYES_BASE "cmd", 0);
         esp_mqtt_client_subscribe(s_mqtt, BL_TOPIC_HUE, 0);
+        esp_mqtt_client_subscribe(s_mqtt, BL_TOPIC_SEED, 0);
         esp_mqtt_client_publish(s_mqtt, TOPIC_BASE "buttons",
             "ResetBest:" TOPIC_BASE "cmd:BEST 0|Finish:" TOPIC_BASE "cmd:FINISH 1|FinishReset:" TOPIC_BASE "cmd:FINISH 0", 0, 0, 1);
         esp_mqtt_client_publish(s_mqtt, EYES_BASE "buttons",
@@ -954,6 +965,12 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             int w = r >= 200 && g >= 200 && b >= 200;
             if (w != s_white) ESP_LOGI(TAG, "семя: %s (%d,%d,%d)", w ? "БЕЛЫЙ — подсветка" : "не белый", r, g, b);
             s_white = w;
+            return;
+        }
+        if (ev->topic_len == (int)strlen(BL_TOPIC_SEED) && !memcmp(ev->topic, BL_TOPIC_SEED, ev->topic_len)) {
+            int on = !strcmp(cmd, "ON");
+            if (on != s_seed_on) ESP_LOGI(TAG, "семя %s", on ? "на стенде" : "снято со стенда");
+            s_seed_on = on;
             return;
         }
         if (ev->topic_len == (int)strlen(EYES_BASE "cmd") && !memcmp(ev->topic, EYES_BASE "cmd", ev->topic_len)) {
@@ -1075,6 +1092,7 @@ void app_main(void)
         pub("state", s_gaze == G_LOCK ? "ON" : "OFF", 0);
         pub("info", info, 0);
         pub("gaze", s_gaze == G_LOCK ? "1" : "0", 1);
+        if (s_runes_fire) { s_runes_fire = 0; pub("runes", "ON", 0); ESP_LOGI(TAG, "захват при белом — руны ON"); }
         if (xEventGroupGetBits(s_ev) & MQTT_UP) {          // глаза — отдельным устройством в хабе
             char ey[128];
             bool alive = eyes_alive();
