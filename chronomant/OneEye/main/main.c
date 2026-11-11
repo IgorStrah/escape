@@ -16,7 +16,7 @@
 // MQTT: quest/noblink/room1/{state,info,rssi,gaze}; cmd "ИМЯ число":
 //   LOCK мс, ZONE %, MINEYE px, THR % (глаз открыт), BLINK кадры, JERK 0..255, CHECK мс (лицо в захвате, 0 — каждый кадр),
 //   SHIFT % межглазья, BJERK 0..255 (рывок для моргания), BEST 0, CLK 0..7 / 8 штатно, PDMA 0/1,
-//   FLIP 0/1 (камера на 180°), GMX 0/1, FULL 0/1 (лицо по полному кадру / по копии вдвое меньше), MLOOK мс, MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
+//   FLIP 0/1 (камера на 180°), GMX 0/1, FULL 0|1|2 (копия 320 / полный кадр / сначала копия, потом полный), LOST мс (лицо пропало дольше — ушёл), MLOOK мс, MOTION ‰ кадра (движение), MHOLD мс, SPIRAL мс (захват → спираль),
 //   FINISH 0/1, FINMS мс (захват → финиш, 0 — только командой), EYES N|M|F|L|D|R|AUTO (этап глаз вручную)
 //
 // Подсветка лица (рамка вокруг камеры): GPIO14 → транзистор, ШИМ. Горит только пока семя держит БЕЛЫЙ
@@ -106,7 +106,6 @@ static const cam_pins_t CAM_LAYOUTS[] = {
 #define CAM_H           480
 #define AN_W            (CAM_W / 2)  // уменьшенная копия (4:3, как вход детектора) — по ней лицо
 #define AN_H            (CAM_H / 2)
-#define FACE_LOST_MS    300          // лица нет дольше — "ушёл"
 #define BREAK_MS        1500         // после срыва столько ждём, прежде чем ловить снова
 #define ZONE_PREV       4096         // байт на зону глаза для сравнения с прошлым кадром
 
@@ -122,7 +121,9 @@ static volatile int   s_blink_frames = 2;     // столько кадров п�
 static volatile int   s_blink_jerk   = 8;     // моргание: рывок в обеих зонах не меньше этого + хотя бы один глаз закрыт
 static volatile int   s_jerk_max     = 15;    // дёрнулся: изменение картинки в зоне глаза за кадр, 0..255 (в покое 2–8)
 static volatile int   s_face_check_ms = 0;    // в захвате искать лицо раз в столько мс (0 — каждый кадр)
-static volatile int   s_face_full    = 1;     // FULL 1: лицо ищем по полному кадру 640x480, 0 — по копии 320x240
+static volatile int   s_face_full    = 2;     // FULL: 0 — лицо ищем по копии 320x240 (близко), 1 — по полному кадру 640x480 (далеко),
+                                              //       2 — сначала копия, не нашли — полный кадр (и близко, и далеко)
+static volatile int   s_lost_ms      = 700;   // LOST: лица нет дольше — «ушёл» (детектор иногда пропускает кадр)
 static volatile int   s_shift_max    = 40;    // при проверке глаза уехали из зон дальше, % межглазья → срыв
 // камера (применяет gaze_task между кадрами)
 static volatile int   s_clk_req      = -1;    // CLK n: делитель частоты (0..7, меньше — быстрее), 8 — штатно
@@ -569,11 +570,17 @@ static void gaze_task(void *arg)
         vision_face_t f;
         int64_t t1 = t0;
         if (s_gaze != G_LOCK || now >= next_check || face_missing) {
-            int full = s_face_full;
+            int mode = s_face_full;
+            int full = mode == 1;
             if (full) vision_yuv_full(yuv, CAM_W, CAM_H, rgb);
             else      vision_yuv_half(yuv, CAM_W, CAM_H, rgb);
             t1 = esp_timer_get_time();
             has = full ? vision_face(rgb, CAM_W, CAM_H, &f) : vision_face(rgb, AN_W, AN_H, &f);
+            if (!has && mode == 2) {                    // близко не нашли — может, стоит далеко: полный кадр
+                full = 1;
+                vision_yuv_full(yuv, CAM_W, CAM_H, rgb);
+                has = vision_face(rgb, CAM_W, CAM_H, &f);
+            }
             if (has && full) {
                 s_face = f; face_seen = now; s_face_us = now;
             } else if (has) {                           // координаты копии → координаты полного кадра
@@ -608,7 +615,7 @@ static void gaze_task(void *arg)
                 if (shift > s_eye_d * s_shift_max / 100.0f) why = "moved";
             } else if (has == 0) {
                 face_missing = true;
-                if ((now - face_seen) / 1000 > FACE_LOST_MS) why = "left";
+                if ((now - face_seen) / 1000 > s_lost_ms) why = "left";
             }
             s_jerk[0] = s_jerk[1] = 0;
         }
@@ -638,8 +645,8 @@ static void gaze_task(void *arg)
                     s_lock_total_ms = 0;
                     set_gaze(G_LOCK, "locked");
                 }
-            } else {
-                good_since = 0;
+            } else if (!(has == 0 && s_face_us && (now - s_face_us) / 1000 < s_lost_ms)) {
+                good_since = 0;                         // детектор пропустил кадр — не сбрасываем, остальное — заново
             }
             break;
         case G_LOCK:
@@ -963,7 +970,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             {"THR", &s_eye_thr, 1, 99}, {"BLINK", &s_blink_frames, 1, 10}, {"JERK", &s_jerk_max, 1, 255},
             {"CHECK", &s_face_check_ms, 0, 10000}, {"SHIFT", &s_shift_max, 5, 300}, {"BEST", &s_best_ms, 0, 0},
             {"BJERK", &s_blink_jerk, 1, 255}, {"CLK", &s_clk_req, 0, 8}, {"PDMA", &s_pdma_req, 0, 1},
-            {"FLIP", &s_flip_req, 0, 1}, {"AIM", &s_aim_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"GMX", &s_look_mx, 0, 1}, {"FULL", &s_face_full, 0, 1}, {"MLOOK", &s_mlook_ms, 0, 60000}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
+            {"FLIP", &s_flip_req, 0, 1}, {"AIM", &s_aim_req, 0, 1}, {"ESWAP", &s_eyes_swap, 0, 1}, {"GMX", &s_look_mx, 0, 1}, {"FULL", &s_face_full, 0, 2}, {"LOST", &s_lost_ms, 100, 5000}, {"MLOOK", &s_mlook_ms, 0, 60000}, {"MOTION", &s_motion_min, 1, 1000}, {"MHOLD", &s_motion_hold, 0, 600000},
             {"BL", &s_bl_manual, -1, 100}, {"BLLO", &s_bl_lo, 0, 100}, {"BLHI", &s_bl_hi, 0, 100},
             {"BLSPD", &s_bl_spd, 1, 1000}, {"BLINV", &s_bl_inv, 0, 1}, {"BLHZ", &s_bl_hz, 100, 40000},
             {"SPIRAL", &s_spiral_ms, 0, 600000}, {"FINISH", &s_finished, 0, 1}, {"FINMS", &s_finish_ms, 0, 3600000},
