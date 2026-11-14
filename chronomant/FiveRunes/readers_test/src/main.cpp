@@ -367,6 +367,40 @@ void command(String c) {
     busy = "";
     servoUs[selected] = H.us;
   }
+  else if (c.startsWith("edge ")) {              // edge A — граница секторов на A° от нуля датчика (без установки руками)
+    H.edge = wrap360(c.substring(5).toFloat());
+    for (int i = 0; i < SECTORS; i++) H.bnd[i] = -1;
+    handSave();
+    hubLog("edge: граница секторов стенда %d = %.1f°", selected, H.edge);
+  }
+  else if (c.startsWith("copy ")) {              // copy N — границы рун (edge + обученные) взять со стенда N, скорость — своя
+    int n = c.substring(5).toInt();
+    Preferences p;
+    if (n < 0 || n >= CHANNELS || n == selected || !p.begin(("hand" + String(n)).c_str(), true)) { hubLog("copy: у стенда %d нет калибровки", n); return; }
+    H.edge = p.getFloat("edge", -1);
+    for (int i = 0; i < SECTORS; i++) H.bnd[i] = -1;
+    p.getBytes("bnd", H.bnd, sizeof(H.bnd));
+    p.end();
+    handSave();
+    String b; for (int i = 0; i < SECTORS; i++) b += String(H.bnd[i] < 0 ? -1 : (int)H.bnd[i]) + " ";
+    hubLog("copy: стенд %d взял границы стенда %d: edge %.1f°, bnd %s", selected, n, H.edge, b.c_str());
+  }
+  else if (c == "tour" || c.startsWith("tour ")) { // прогон: руны 0..9 по очереди, на каждой пауза (по умолчанию 4 с), stop — прервать
+    if (SENSOR_PIN[selected] < 0 || H.edge < 0) { hubLog("tour: нет датчика или границ (edge)"); return; }
+    int pauseS = c == "tour" ? 4 : max(1L, c.substring(5).toInt());
+    busy = "tour"; infoDirty = true;
+    for (int k = 0; k < SECTORS; k++) {
+      busy = "tour " + String(k); infoDirty = true; idle();
+      if (!handRuneGo(k)) break;
+      servoUs[selected] = H.us;
+      hubLog("tour: стенд %d стоит на руне %d (%.0f°)", selected, k, H.angle);
+      uint32_t t0 = millis();
+      while (millis() - t0 < (uint32_t)pauseS * 1000 && pendingCmd != "stop") { idle(); delay(5); }
+      if (pendingCmd == "stop") { hubLog("tour: прерван"); break; }
+    }
+    busy = "";
+    servoUs[selected] = H.us;
+  }
   else if (c == "tab") printTable();
   else if (c.startsWith("shift ")) {             // все руны сдвинуть на D° вперёд (стрелка вставала в начало руны)
     if (H.edge < 0) { hubLog("shift: границы не мерили — сначала edge"); return; }
