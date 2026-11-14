@@ -39,6 +39,19 @@ const char *WIFI_PASS = "weasgley123";
 #define TOPIC      "quest/runes/room1/"
 PicoMQTT::Client mqtt("quest-hub.local", 1883, HOSTNAME);
 
+// Всё, что пишем в монитор, — ещё и на хаб построчно (топик log): станцию можно отлаживать без шнурка.
+class Tee : public Print {
+  char line[160]; size_t n = 0;
+public:
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+    if (c == '\n') { line[n] = 0; if (n && mqtt.connected()) mqtt.publish(TOPIC "log", line); n = 0; }
+    else if (c != '\r' && n < sizeof(line) - 1) line[n++] = c;
+    return 1;
+  }
+};
+Tee Log;
+
 // Автооткат: прошивка по воздуху подтверждает себя только с Wi-Fi и хабом; нет их 5 минут — откат на прошлую.
 extern "C" bool verifyRollbackLater() { return true; }
 const uint32_t ROLLBACK_MS = 5UL * 60 * 1000;
@@ -111,7 +124,7 @@ void learnCard(const String &uid, int rune) {
   p.begin("cards", false);
   p.putChar(uid.c_str(), rune);
   p.end();
-  Serial.printf("карта %s записана за руной %d\n", uid.c_str(), rune);
+  Log.printf("карта %s записана за руной %d\n", uid.c_str(), rune);
 }
 
 void listCards() {
@@ -121,12 +134,12 @@ void listCards() {
   while (e == ESP_OK) {
     nvs_entry_info_t info;
     nvs_entry_info(it, &info);
-    Serial.printf("  %s = руна %d\n", info.key, cardRune(info.key));
+    Log.printf("  %s = руна %d\n", info.key, cardRune(info.key));
     n++;
     e = nvs_entry_next(&it);
   }
   nvs_release_iterator(it);
-  Serial.printf("карт: %d\n", n);
+  Log.printf("карт: %d\n", n);
   mqtt.publish(TOPIC "cards", ("обучено карт: " + String(n)).c_str());
 }
 
@@ -148,19 +161,19 @@ void findReaders() {
     card[ch] = "";
     misses[ch] = 0;
     Wire.beginTransmission(0x24);           // спрашиваем только адрес PN532: перебор всех адресов его вешал
-    if (Wire.endTransmission() != 0) { Serial.printf("канал %d: пусто\n", ch); continue; }
+    if (Wire.endTransmission() != 0) { Log.printf("канал %d: пусто\n", ch); continue; }
     nfc.begin();
     uint32_t v = nfc.getFirmwareVersion();
-    if (!v) { Serial.printf("канал %d: на 0x24 кто-то есть, но PN532 не ответил\n", ch); continue; }
+    if (!v) { Log.printf("канал %d: на 0x24 кто-то есть, но PN532 не ответил\n", ch); continue; }
     nfc.SAMConfig();
     sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
     sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
     present[ch] = true;
     n++;
-    Serial.printf("канал %d: PN532, прошивка %d.%d\n", ch, (int)(v >> 16) & 0xFF, (int)(v >> 8) & 0xFF);
+    Log.printf("канал %d: PN532, прошивка %d.%d\n", ch, (int)(v >> 16) & 0xFF, (int)(v >> 8) & 0xFF);
   }
   mux.disableAllChannels();
-  Serial.printf("считывателей: %d\n", n);
+  Log.printf("считывателей: %d\n", n);
   infoDirty = true;
 }
 
@@ -177,10 +190,10 @@ void pollReader(int ch) {
     // PN532 так и не ответил — прерываем его поиск кадром ACK, чтобы следующий запрос начался с чистого листа
     const uint8_t ack[] = { 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00 };
     Wire.beginTransmission(0x24); Wire.write(ack, sizeof(ack)); Wire.endTransmission();
-    Serial.printf("канал %d: PN532 не ответил за %d мс\n", ch, READ_TIMEOUT_MS);
+    Log.printf("канал %d: PN532 не ответил за %d мс\n", ch, READ_TIMEOUT_MS);
     if (++readerFails[ch] >= 3) {                  // три раза подряд — настраиваем считыватель заново
       readerFails[ch] = 0;
-      Serial.printf("канал %d: настраиваю считыватель заново\n", ch);
+      Log.printf("канал %d: настраиваю считыватель заново\n", ch);
       nfc.begin();
       if (nfc.getFirmwareVersion()) {
         nfc.SAMConfig();
@@ -194,11 +207,11 @@ void pollReader(int ch) {
   if (now == "" && card[ch] != "" && ++misses[ch] < MISSES_TO_REMOVE) return;   // одиночный промах — не «убрали»
   misses[ch] = 0;
   if (now == card[ch]) return;
-  if (now != "") Serial.printf("%7lu мс  стенд %d: карта %s\n", millis(), ch, now.c_str());
-  else           Serial.printf("%7lu мс  стенд %d: карту убрали (%s)\n", millis(), ch, card[ch].c_str());
+  if (now != "") Log.printf("%7lu мс  стенд %d: карта %s\n", millis(), ch, now.c_str());
+  else           Log.printf("%7lu мс  стенд %d: карту убрали (%s)\n", millis(), ch, card[ch].c_str());
   card[ch] = now;
   int r = cardRune(now);
-  if (now != "") Serial.printf("           это руна %s\n", r >= 0 ? String(r).c_str() : "? (карта не обучена)");
+  if (now != "") Log.printf("           это руна %s\n", r >= 0 ? String(r).c_str() : "? (карта не обучена)");
   if (checkMode && ch == selected && r >= 0) pendingRune = r;
   mqtt.publish(TOPIC "card", (String(ch) + " " + (now == "" ? "-" : now) + (r >= 0 ? " " + String(r) : "")).c_str());
   infoDirty = true;
@@ -238,7 +251,7 @@ void sensorsPoll() {
     lastSensor[ch] = v;
     if (v == SENSOR_ACTIVE) {
       passes[ch]++;
-      if (ch != H.ch) Serial.printf("%7lu мс  стенд %d: стрелка над датчиком (проход %d)\n", millis(), ch, passes[ch]);
+      if (ch != H.ch) Log.printf("%7lu мс  стенд %d: стрелка над датчиком (проход %d)\n", millis(), ch, passes[ch]);
     }
     infoDirty = true;
   }
@@ -277,22 +290,22 @@ void busCheck() {
   bool answered = Wire.endTransmission() == 0 && Wire.requestFrom(0x40, 1) == 1;
   uint8_t mode1 = answered ? Wire.read() : 0;
   if (answered && (mode1 & 0x11)) {
-    Serial.printf("[pca] плата сбрасывалась (MODE1 %02X) — настраиваю заново\n", mode1);
+    Log.printf("[pca] плата сбрасывалась (MODE1 %02X) — настраиваю заново\n", mode1);
     pcaInit();
   }
-  if (answered != pcaOk) { pcaOk = answered; Serial.println(pcaOk ? "[pca] отвечает" : "[pca] НЕ ОТВЕЧАЕТ"); infoDirty = true; }
+  if (answered != pcaOk) { pcaOk = answered; Log.println(pcaOk ? "[pca] отвечает" : "[pca] НЕ ОТВЕЧАЕТ"); infoDirty = true; }
 
   // Мультиплексор: не отвечает — освобождаем шину и поднимаем всё заново (не чаще раза в 5 с)
   static uint32_t lastFix = 0;
-  if (mux.isConnected()) { if (!busOk) { busOk = true; infoDirty = true; Serial.println("[i2c] шина в порядке"); } return; }
+  if (mux.isConnected()) { if (!busOk) { busOk = true; infoDirty = true; Log.println("[i2c] шина в порядке"); } return; }
   if (millis() - lastFix < 5000) return;
   lastFix = millis();
-  Serial.println("[i2c] мультиплексор не отвечает — освобождаю шину, настраиваю всё заново");
+  Log.println("[i2c] мультиплексор не отвечает — освобождаю шину, настраиваю всё заново");
   i2cRecover();
   pcaInit();
   busOk = mux.begin();
   if (busOk) { mux.disableAllChannels(); findReaders(); }
-  else Serial.println("[i2c] не помогло — нужно выключить питание станции");
+  else Log.println("[i2c] не помогло — нужно выключить питание станции");
   infoDirty = true;
 }
 
@@ -337,15 +350,15 @@ void publishButtons() {
 // ---------- команды ----------
 void command(String c) {
   c.trim();
-  if (c == "stop") { stopAll(); Serial.println("все сервы стоп"); }
-  else if (c == "fwd")  { setServo(selected, H.calibrated ? usFor(140) : FWD_US);  Serial.printf("стенд %d: вперёд\n", selected); }
-  else if (c == "back") { setServo(selected, H.calibrated ? usFor(-140) : BACK_US); Serial.printf("стенд %d: назад\n", selected); }
+  if (c == "stop") { stopAll(); Log.println("все сервы стоп"); }
+  else if (c == "fwd")  { setServo(selected, H.calibrated ? usFor(140) : FWD_US);  Log.printf("стенд %d: вперёд\n", selected); }
+  else if (c == "back") { setServo(selected, H.calibrated ? usFor(-140) : BACK_US); Log.printf("стенд %d: назад\n", selected); }
   else if (c == "next" || c.startsWith("st ")) {
     int n = c == "next" ? (selected + 1) % CHANNELS : c.substring(3).toInt();
     if (n >= 0 && n < CHANNELS) { stopAll(); selected = n; handSelect(n, SENSOR_PIN[n]); }
   }
   else if (c == "home" || c == "edge" || c == "cal" || c.startsWith("rune ")) {
-    if (SENSOR_PIN[selected] < 0) { Serial.printf("стенд %d: нет датчика\n", selected); return; }
+    if (SENSOR_PIN[selected] < 0) { Log.printf("стенд %d: нет датчика\n", selected); return; }
     busy = c; infoDirty = true; idle();
     if (c == "home") handHome();
     else if (c == "edge") handEdge();
@@ -366,20 +379,20 @@ void command(String c) {
   else if (c == "cards?") listCards();
   else if (c == "learn" || c.startsWith("learn ")) {
     int r = c == "learn" ? handRune() : c.substring(6).toInt();
-    if (card[selected] == "") Serial.printf("стенд %d: на считывателе нет карты\n", selected);
-    else if (r < 0 || r >= SECTORS) Serial.println("руна под стрелкой неизвестна — сначала «Домой» или learn K");
+    if (card[selected] == "") Log.printf("стенд %d: на считывателе нет карты\n", selected);
+    else if (r < 0 || r >= SECTORS) Log.println("руна под стрелкой неизвестна — сначала «Домой» или learn K");
     else { learnCard(card[selected], r); mqtt.publish(TOPIC "card", (String(selected) + " " + card[selected] + " " + String(r)).c_str()); }
   }
-  else if (c == "check" || c.startsWith("check ")) { checkMode = c == "check" ? !checkMode : c.substring(6).toInt(); Serial.printf("проверка %s\n", checkMode ? "вкл" : "выкл"); }
+  else if (c == "check" || c.startsWith("check ")) { checkMode = c == "check" ? !checkMode : c.substring(6).toInt(); Log.printf("проверка %s\n", checkMode ? "вкл" : "выкл"); }
   else if (c.startsWith("s ")) {
     int ch = -1, us = 0;
     if (sscanf(c.c_str() + 2, "%d %d", &ch, &us) == 2 && ch >= 0 && ch < CHANNELS && us >= 500 && us <= 2500) {
       setServo(ch, us);
-      Serial.printf("серва %d: %d мкс\n", ch, us);
-    } else Serial.println("формат: s N мкс (N 0..7, мкс 500..2500)");
+      Log.printf("серва %d: %d мкс\n", ch, us);
+    } else Log.println("формат: s N мкс (N 0..7, мкс 500..2500)");
   }
   else if (c == "r") findReaders();
-  else Serial.println("команды: st N, next, fwd, back, stop, home, edge, cal, tab, rune K, check 0|1, cards?, s N мкс, r");
+  else Log.println("команды: st N, next, fwd, back, stop, home, edge, cal, tab, rune K, check 0|1, cards?, s N мкс, r");
   infoDirty = true;
 }
 
@@ -400,11 +413,11 @@ void netBegin() {
   ArduinoOTA.setHostname(HOSTNAME);
   ArduinoOTA.setPassword("chrono");
   ArduinoOTA.onStart([]() {                       // заливка — сервы стоп, шину отпускаем
-    stopAll(); mux.disableAllChannels(); Serial.println("[OTA] начало");
+    stopAll(); mux.disableAllChannels(); Log.println("[OTA] начало");
   });
   ArduinoOTA.begin();
   mqtt.subscribe(TOPIC "cmd", [](const char *topic, const char *payload) { pendingCmd = payload; });
-  mqtt.connected_callback = []() { Serial.println("[хаб] подключён"); publishButtons(); infoDirty = true; };
+  mqtt.connected_callback = []() { Log.println("[хаб] подключён"); publishButtons(); infoDirty = true; };
   mqtt.begin();
 }
 
@@ -413,9 +426,9 @@ void otaConfirmOrRollback() {
   if (WiFi.status() == WL_CONNECTED && mqtt.connected()) {
     esp_ota_mark_app_valid_cancel_rollback();
     otaPending = false;
-    Serial.println("[OTA] сеть и хаб есть — прошивка подтверждена");
+    Log.println("[OTA] сеть и хаб есть — прошивка подтверждена");
   } else if (millis() > ROLLBACK_MS) {
-    Serial.println("[OTA] нет сети/хаба 5 мин — откат на предыдущую прошивку");
+    Log.println("[OTA] нет сети/хаба 5 мин — откат на предыдущую прошивку");
     delay(200);
     esp_ota_mark_app_invalid_rollback_and_reboot();
   }
@@ -437,7 +450,7 @@ void network() {
   ArduinoOTA.handle();
   mqtt.loop();
   otaConfirmOrRollback();
-  if (pendingCmd.length()) { String c = pendingCmd; pendingCmd = ""; Serial.printf("[хаб] %s\n", c.c_str()); command(c); }
+  if (pendingCmd.length()) { String c = pendingCmd; pendingCmd = ""; Log.printf("[хаб] %s\n", c.c_str()); command(c); }
   if (Serial.available()) command(Serial.readStringUntil('\n'));
 }
 
@@ -447,7 +460,7 @@ void setup() {
                state == ESP_OTA_IMG_PENDING_VERIFY;
   Serial.begin(115200);
   delay(1500);
-  Serial.println("\n=== тест стендов: считыватели + стрелки + датчики ===");
+  Log.println("\n=== тест стендов: считыватели + стрелки + датчики ===");
 
   Wire.begin(SDA_PIN, SCL_PIN, 100000);   // 100 кГц: PN532 через преобразователи уровней медленный
   Wire.setTimeOut(1000);
@@ -456,7 +469,7 @@ void setup() {
   pcaInit();                              // до мультиплексора: иначе PCA9685 отвечает и за него (общий адрес 0x70)
 
   busOk = mux.begin();
-  if (!busOk) Serial.println("мультиплексор 0x70 не отвечает — проверка шины попробует починить");
+  if (!busOk) Log.println("мультиплексор 0x70 не отвечает — проверка шины попробует починить");
   mux.disableAllChannels();               // мультиплексор помнит канал после перезагрузки C3
   findReaders();
 
@@ -484,7 +497,7 @@ void loop() {
   cycleMs = millis() - t0;
   if (pendingRune >= 0) {                                 // карту положили — стрелка на её руну
     int r = pendingRune; pendingRune = -1;
-    Serial.printf("проверка: стенд %d → руна %d\n", selected, r);
+    Log.printf("проверка: стенд %d → руна %d\n", selected, r);
     command("rune " + String(r));
   }
 

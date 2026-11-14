@@ -36,21 +36,39 @@ struct Hand {
 const int TICK_MS = 32;                       // длина толчка
 
 // ---------- датчик: прерывание, середина флажка ----------
-volatile uint32_t passOnUs = 0, passUs = 0, passWidth = 0, passCount = 0;
+// Датчик на краю флажка может мигнуть (стенд 1: «пропал» на миг посреди прохода → два прохода подряд).
+// Поэтому проход засчитываем, только когда датчик свободен уже MERGE_US; вернулся раньше — тот же проход.
+const uint32_t MERGE_US = 150000;
+volatile uint32_t passOnUs = 0, passOffUs = 0, passUs = 0, passWidth = 0, passCount = 0;
+volatile bool passPending = false;            // флажок ушёл, ждём MERGE_US — не вернётся ли
 uint32_t passSeen = 0;
+void IRAM_ATTR passCommit() {
+  passWidth = passOffUs - passOnUs;
+  passUs = passOnUs + passWidth / 2;
+  passOnUs = 0;
+  passPending = false;
+  passCount++;
+}
 void IRAM_ATTR onHandSensor() {
   uint32_t now = micros();
   bool over = digitalRead(H.pin) == SENSOR_ACTIVE;
   if (over) {
-    if (now - passUs > PASS_MIN_US) passOnUs = now;
-  } else if (passOnUs) {
-    passWidth = now - passOnUs;
-    passUs = passOnUs + passWidth / 2;
-    passOnUs = 0;
-    passCount++;
+    if (passPending && now - passOffUs < MERGE_US) passPending = false;   // мигнул — проход продолжается
+    else {
+      if (passPending) passCommit();
+      if (!passOnUs) passOnUs = now;
+    }
+  } else if (passOnUs && !passPending) {
+    passOffUs = now;
+    passPending = true;
   }
 }
-bool newPass() { if (passCount != passSeen) { passSeen = passCount; return true; } return false; }
+void passPoll() {                             // из loop/ожиданий: засчитать проход, если флажок не вернулся
+  noInterrupts();
+  if (passPending && micros() - passOffUs >= MERGE_US) passCommit();
+  interrupts();
+}
+bool newPass() { passPoll(); if (passCount != passSeen) { passSeen = passCount; return true; } return false; }
 bool handOver() { return H.pin >= 0 && digitalRead(H.pin) == SENSOR_ACTIVE; }
 
 // ---------- серва ----------
@@ -106,7 +124,7 @@ void handSave() {
   p.putFloat("edge", H.edge);
   p.putBytes("bnd", H.bnd, sizeof(H.bnd));
   p.end();
-  Serial.printf("[стрелка %d] калибровка сохранена\n", H.ch);
+  Log.printf("[стрелка %d] калибровка сохранена\n", H.ch);
 }
 
 bool handLoadFrom(const char *ns) {
@@ -134,15 +152,15 @@ void handSelect(int ch, int pin) {
   H.calibrated = from[0];
   H.lastUs = micros();
   if (pin >= 0) attachInterrupt(digitalPinToInterrupt(pin), onHandSensor, CHANGE);
-  passSeen = passCount;
-  Serial.printf("[стрелка %d] датчик GPIO%d, калибровка: %s, граница секторов: %s\n", ch, pin,
+  passOnUs = 0; passPending = false; passSeen = passCount;
+  Log.printf("[стрелка %d] датчик GPIO%d, калибровка: %s, граница секторов: %s\n", ch, pin,
                 H.calibrated ? from : "нет — нужна cal", H.edge < 0 ? "не мерили (edge)" : (String(H.edge, 1) + "°").c_str());
 }
 
 void printTable() {
-  Serial.println("смещение  импульс −     °/с   |  импульс +     °/с");
+  Log.println("смещение  импульс −     °/с   |  импульс +     °/с");
   for (int i = 0; i < NOFF; i++)
-    Serial.printf("  %3d      %4d   %8.2f   |   %4d   %8.2f\n", OFFS[i], 1500 - OFFS[i], H.speed[0][i],
+    Log.printf("  %3d      %4d   %8.2f   |   %4d   %8.2f\n", OFFS[i], 1500 - OFFS[i], H.speed[0][i],
                   1500 + OFFS[i], H.speed[1][i]);
 }
 
@@ -159,7 +177,7 @@ uint32_t waitPass(uint32_t timeoutMs) {
 
 // cal: на каждом импульсе — время одного оборота между проходами датчика
 void handCalibrate() {
-  Serial.printf("[cal %d] калибровка: время оборота на каждом импульсе (несколько минут)\n", H.ch);
+  Log.printf("[cal %d] калибровка: время оборота на каждом импульсе (несколько минут)\n", H.ch);
   for (int side = 0; side < 2; side++)
     for (int i = 0; i < NOFF; i++) {
       int us = side ? 1500 + OFFS[i] : 1500 - OFFS[i];
@@ -173,7 +191,7 @@ void handCalibrate() {
         if (per >= 0.4f) v = 360.0f / per;              // быстрее 0,4 с на оборот серва не может — дребезг
       }
       H.speed[side][i] = side ? v : -v;
-      Serial.printf("[cal %d] %4d мкс: %s\n", H.ch, us, v ? (String(360.0f / v, 2) + " с/оборот").c_str() : "стоит");
+      Log.printf("[cal %d] %4d мкс: %s\n", H.ch, us, v ? (String(360.0f / v, 2) + " с/оборот").c_str() : "стоит");
     }
   handUs(1500);
   H.calibrated = true;
@@ -189,7 +207,7 @@ void handTrack() {
   H.lastUs = now;
   if (newPass()) {
     float err = wrap360(H.angle + 180) - 180;
-    if (H.angleKnown) Serial.printf("[стрелка %d] проход датчика, ошибка оценки %+.1f°\n", H.ch, err);
+    if (H.angleKnown) Log.printf("[стрелка %d] проход датчика, ошибка оценки %+.1f°\n", H.ch, err);
     H.angle = speedAt(H.us) * (micros() - passUs) / 1e6f;   // середина флажка была чуть раньше
     H.angleKnown = true;
   }
@@ -233,19 +251,19 @@ float tickThroughSensor() {
 
 // home: тиками вперёд до середины флажка — точный ноль
 bool handHome() {
-  if (tickThroughSensor() < 0) { Serial.printf("[home %d] датчик не увидел стрелку за 250 тиков\n", H.ch); return false; }
-  Serial.printf("[home %d] ноль найден, стою на %.1f° после него\n", H.ch, H.angle);
+  if (tickThroughSensor() < 0) { Log.printf("[home %d] датчик не увидел стрелку за 250 тиков\n", H.ch); return false; }
+  Log.printf("[home %d] ноль найден, стою на %.1f° после него\n", H.ch, H.angle);
   return true;
 }
 
 // edge: стрелка стоит РОВНО на границе двух секторов (поставили руками) — тикаем до датчика, считаем
 bool handEdge() {
-  Serial.printf("[edge %d] стрелка на границе секторов — тикаю вперёд до датчика\n", H.ch);
+  Log.printf("[edge %d] стрелка на границе секторов — тикаю вперёд до датчика\n", H.ch);
   float center = tickThroughSensor();
-  if (center < 0) { Serial.printf("[edge %d] за 250 тиков датчик не увидел стрелку\n", H.ch); return false; }
+  if (center < 0) { Log.printf("[edge %d] за 250 тиков датчик не увидел стрелку\n", H.ch); return false; }
   H.edge = wrap360(360.0f - center * H.tickDeg);
   for (int i = 0; i < SECTORS; i++) H.bnd[i] = -1;       // границы — заново по 36° от новой
-  Serial.printf("[edge %d] граница секторов на %.1f° от нуля датчика\n", H.ch, H.edge);
+  Log.printf("[edge %d] граница секторов на %.1f° от нуля датчика\n", H.ch, H.edge);
   handSave();
   return true;
 }
@@ -292,6 +310,6 @@ bool handGo(float a) {
 
 // rune: стрелку в середину сектора руны k
 bool handRuneGo(int k) {
-  if (H.edge < 0) { Serial.printf("[rune %d] границы секторов не мерили — сначала edge\n", H.ch); return false; }
+  if (H.edge < 0) { Log.printf("[rune %d] границы секторов не мерили — сначала edge\n", H.ch); return false; }
   return handGo(bndOf(k) + wrap360(bndOf(k + 1) - bndOf(k)) / 2);
 }
