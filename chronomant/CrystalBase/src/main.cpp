@@ -131,7 +131,7 @@ static Mode g_mode = M_AUTO;
 static float    cur[3], from[3];
 static uint8_t  target[3];
 static int      g_breath = 5000; // E: один вдох-выдох яйца, мс (BREATH)
-static int      g_work = 255;    // WORK n — уровень рабочего белого (не помнится)
+static int      g_work = 99;     // WORK n — уровень рабочего белого, помнится (NVS "work"); выше ~110 яйца греются и мигают
 static int      g_low = 3;       // % цвета, когда семя сняли («весь свет» не гаснет совсем)
 static uint8_t  crystal[3];      // последнее, что прислал кристалл
 static uint32_t fadeT0 = 0;
@@ -423,7 +423,7 @@ static void handleCmd(String s) {
   String k = sp < 0 ? s : s.substring(0, sp);
   String a = sp < 0 ? "" : s.substring(sp + 1);
   if      (k == "AUTO") { g_mode = M_AUTO; applyMode(); }
-  else if (k == "WORK") { g_work = a.length() ? constrain(a.toInt(), 0, 255) : 255; g_mode = M_WORK; applyMode(); }
+  else if (k == "WORK") { if (a.length()) { g_work = constrain(a.toInt(), 0, 255); prefs.putInt("work", g_work); } g_mode = M_WORK; applyMode(); }
   else if (k == "OFF" && !a.length()) { g_mode = M_OFF; applyMode(); }
   else if (k == "TEST") { g_mode = M_TEST; }
   else if (k == "BREATH" && a.toInt() >= 500) { g_breath = a.toInt(); prefs.putInt("breath", g_breath); }
@@ -530,6 +530,7 @@ void setup() {
   prefs.begin("crbase", false);
   g_n     = prefs.getInt("n", g_n);
   g_low   = prefs.getInt("low", g_low);
+  g_work  = prefs.getInt("work", g_work);
   if (prefs.getInt("neggs", 0) > 0) {
     g_nseg = prefs.getInt("neggs", g_nseg);
     prefs.getBytes("eggs", g_segEnd, sizeof(g_segEnd));
