@@ -16,14 +16,8 @@
 extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
 static bool g_ota_pending = false;
 
-// Имя и топик можно задать из platformio.ini (env:light — плата у ламп хрономага).
-// NO_HUB_TAB — в хаб не публикуемся (своей вкладки нет), MQTT только для подтверждения OTA.
-#ifndef OTA_HOSTNAME
 #define OTA_HOSTNAME "esp-a31438"
-#endif
-#ifndef TOPIC_BASE
 #define TOPIC_BASE   "quest/esp/a31438/"
-#endif
 
 static const char*    WIFI_SSID     = "weasgley";
 static const char*    WIFI_PASS     = "weasgley123";
@@ -71,7 +65,7 @@ void setup() {
   }
   Serial.begin(115200);
   delay(300);
-  Serial.println(F("\n=== C3 base (" OTA_HOSTNAME ") ==="));
+  Serial.println(F("\n=== C3 base (esp/a31438) ==="));
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -89,9 +83,7 @@ void setup() {
 
   mqtt.connected_callback = []() {
     Serial.println(F("[MQTT] connected"));
-#ifndef NO_HUB_TAB
     mqtt.publish(TOPIC_BASE "info", ("OTA base, " + WiFi.localIP().toString()).c_str());
-#endif
   };
   mqtt.begin();
 }
@@ -105,10 +97,6 @@ void loop() {
   static uint32_t last = 0;
   if (millis() - last >= 5000) {
     last = millis();
-#ifdef NO_HUB_TAB
-    Serial.printf("[%s] %s rssi %d, хаб %s\n", OTA_HOSTNAME, WiFi.localIP().toString().c_str(), WiFi.RSSI(), mqtt.connected() ? "да" : "нет");
-    return;
-#endif
     // rssi — признак "жив и в сети" для хаба
     mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str());
     mqtt.publish(TOPIC_BASE "info", ("OTA base, " + WiFi.localIP().toString()).c_str());
