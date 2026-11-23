@@ -61,15 +61,22 @@
 extern "C" bool verifyRollbackLater() { return true; }
 static bool g_ota_pending = false;
 
-// LIGHT_ONLY (env:light) — отдельная плата прямо у светильника (короткий DATA): тот же свет,
-// а «семя на зарядке» берёт из хаба quest/chronomage/crbase/seed, шунта нет.
+// Две платы, одна вкладка в хабе (quest/chronomage/crbase):
+//  • LIGHT_ONLY (env:light) — плата прямо у ламп (короткий DATA): только свет. Команды берёт из той же
+//    вкладки crbase/cmd (что не про свет — молча пропускает), «семя на зарядке» — из crbase/seed.
+//    Своей вкладки не заводит: свою строку состояния шлёт в crbase/light, её показывает стенд.
+//  • STAND_ONLY (env:stand) — стенд с зарядкой: только ток и «семя на месте», лентой не управляет;
+//    вкладка crbase (кнопки, info = «стенд | свет», state, rssi) — его.
+//  • без флагов (env:c3/ota) — как раньше: одна плата делает всё.
+#define TOPIC_BASE   "quest/chronomage/crbase/"
+#define T_LIGHTINFO  TOPIC_BASE "light"
+#define T_PRESENCE   TOPIC_BASE "seed"
 #ifdef LIGHT_ONLY
 #define OTA_HOSTNAME "chrono-light"
-#define TOPIC_BASE   "quest/chronomage/light/"
-#define T_PRESENCE   "quest/chronomage/crbase/seed"
+#define TOPIC_INFO   T_LIGHTINFO
 #else
 #define OTA_HOSTNAME "chrono-crbase"
-#define TOPIC_BASE   "quest/chronomage/crbase/"
+#define TOPIC_INFO   TOPIC_BASE "info"
 #endif
 #define T_CRYSTAL    "quest/chronomage/seed/color"     // цвет, который поймало семя
 #define T_HUE        "quest/chronomage/seed/hue"       // цвет, который семя держит сейчас (0,0,0 — нет)
@@ -87,7 +94,7 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 // дыхание: яркость g_plo..g_phi, скорость не больше g_rate единиц/с. Синус (hi-lo)/2·sin
 // меняется быстрее всего на (hi-lo)·π/T в секунду → период T ≥ (hi-lo)·π/rate; у каждого
 // отрезка свой период от T до 1,4·T. 185..250 при 5/с — ~41..57 с на вдох-выдох.
-static int   g_plo = 185, g_phi = 250;
+static int   g_plo = 32, g_phi = 110;     // настроено 2026-11 (PULSE 32 110): ярче ~110 яйца греются и мигают
 static float g_rate = 5;
 #define FRAME_MS    20
 #define SHUNT_PIN   1            // АЦП: напряжение на шунте
@@ -394,8 +401,27 @@ static void shuntTick() {
   }
 }
 
+#ifdef STAND_ONLY
+static String g_lightLine = "нет связи";                   // что прислала плата у ламп (crbase/light)
+static uint32_t g_lightAt = 0;
+#endif
 static String infoLine() {
   char b[64];
+#ifdef LIGHT_ONLY                                           // коротко: стенд допишет это к своей строке
+  if (g_mode == M_TEST)      snprintf(b, sizeof(b), "TEST %c", "RGB"[(millis() / 2000) % 3]);
+  else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %d", g_work);
+  else if (g_mode == M_OFF)  snprintf(b, sizeof(b), "OFF");
+  else if (g_mode == M_DEMO) snprintf(b, sizeof(b), "DEMO");
+  else snprintf(b, sizeof(b), "AUTO %u,%u,%u", crystal[0], crystal[1], crystal[2]);
+  return String(b) + " " + String(WiFi.RSSI());
+#endif
+#ifdef STAND_ONLY
+  if (!g_live) {
+    bool fresh = g_lightAt && millis() - g_lightAt < 10000;
+    snprintf(b, sizeof(b), "SEED %s %.0fmA | свет %s", g_seed ? "ON" : "off", g_ma, fresh ? g_lightLine.c_str() : "нет связи");
+    return b;
+  }
+#endif
   if (g_live) {
     snprintf(b, sizeof(b), "LIVE %.0f мА (пик %.0f) ON>%.0f OFF<%.0f семя %s", g_ma, g_maPeak, g_onMa, g_offMa, g_seed ? "ДА" : "нет");
     return b;
@@ -422,6 +448,9 @@ static void handleCmd(String s) {
   int sp = s.indexOf(' ');
   String k = sp < 0 ? s : s.substring(0, sp);
   String a = sp < 0 ? "" : s.substring(sp + 1);
+#ifdef LIGHT_ONLY
+  if (k == "LIVE" || k == "CAL" || k == "R" || k == "ZERO" || (k == "ON" && a.length()) || (k == "OFF" && a.length())) return;  // это стенду
+#endif
   if      (k == "AUTO") { g_mode = M_AUTO; applyMode(); }
   else if (k == "WORK") { if (a.length()) { g_work = constrain(a.toInt(), 0, 255); prefs.putInt("work", g_work); } g_mode = M_WORK; applyMode(); }
   else if (k == "OFF" && !a.length()) { g_mode = M_OFF; applyMode(); }
@@ -449,7 +478,7 @@ static void handleCmd(String s) {
   else if (k == "NOWIFI") {                                   // N с без Wi-Fi, лента в TEST, потом перезагрузка
     int sec = constrain(a.length() ? a.toInt() : 30, 5, 120);
     Serial.printf("[LED] Wi-Fi выключен на %d с, TEST — смотри мигает ли\n", sec);
-    mqtt.publish(TOPIC_BASE "info", ("NOWIFI " + String(sec) + " с, потом перезагрузка").c_str());
+    mqtt.publish(TOPIC_INFO, ("NOWIFI " + String(sec) + " с, потом перезагрузка").c_str());
     mqtt.loop(); delay(200);
     g_mode = M_TEST;
     WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
@@ -479,9 +508,14 @@ static void handleCmd(String s) {
     g_zeroMv = sum / 100; prefs.putFloat("zero", g_zeroMv);
     Serial.printf("[BASE] ноль АЦП %.1f мВ\n", g_zeroMv);
   }
-  else { Serial.println(F("? AUTO, WORK, OFF, TEST, ORDER, N, SEG, LIVE 0|1, CAL EMPTY|SEED, ON мА, OFF мА, R Ом, ZERO")); return; }
+  else {
+#ifndef LIGHT_ONLY
+    Serial.println(F("? AUTO, WORK, OFF, TEST, ORDER, N, SEG, LIVE 0|1, CAL EMPTY|SEED, ON мА, OFF мА, R Ом, ZERO"));
+#endif
+    return;
+  }
   Serial.printf("ok: %s\n", infoLine().c_str());
-  mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+  mqtt.publish(TOPIC_INFO, infoLine().c_str());
 }
 
 // ---------- сеть ----------
@@ -562,8 +596,10 @@ void setup() {
   strip.clear();
   g_t0h = prefs.getInt("t0h50", g_t0h);
   g_t1h = prefs.getInt("t1h50", g_t1h);
-  ledInit();
+#ifndef STAND_ONLY
+  ledInit();                                                // стенд лентой не управляет: DATA — у платы ламп
   ledShow();
+#endif
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -603,20 +639,11 @@ void setup() {
     Serial.printf("[LIGHT] семя %s (от базы)\n", on ? "на зарядке" : "сняли");
     if (g_mode == M_AUTO) applyMode();
   });
-  mqtt.connected_callback = []() {
-    Serial.println(F("[MQTT] connected"));
-    mqtt.publish(TOPIC_BASE "buttons",
-      "Auto:"  TOPIC_BASE "cmd:AUTO|"
-      "Work:"  TOPIC_BASE "cmd:WORK|"
-      "Off:"   TOPIC_BASE "cmd:OFF|"
-      "Test:"  TOPIC_BASE "cmd:TEST|"
-      "Demo:"  TOPIC_BASE "cmd:DEMO|"
-      "GRB:"   TOPIC_BASE "cmd:ORDER GRB|"
-      "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
-      "BRG:"   TOPIC_BASE "cmd:ORDER BRG|"
-      "NoWiFi 30s:" TOPIC_BASE "cmd:NOWIFI 30", 0, true);
-  };
+  mqtt.connected_callback = []() { Serial.println(F("[MQTT] connected")); };   // кнопки вкладки — у стенда
 #else
+#ifdef STAND_ONLY
+  mqtt.subscribe(T_LIGHTINFO, [](const char* t, const char* p) { g_lightLine = p; g_lightAt = millis(); });
+#endif
   mqtt.connected_callback = []() {
     Serial.println(F("[MQTT] connected"));
     mqtt.publish(TOPIC_BASE "seed", g_seed ? "ON" : "OFF", 0, true);
@@ -664,12 +691,16 @@ void loop() {
   static uint32_t lastPub = 0, lastRssi = 0;
   if (millis() - lastPub >= (g_live ? 250 : 1000)) {
     lastPub = millis();
+#ifndef LIGHT_ONLY
     mqtt.publish(TOPIC_BASE "state", lit() ? "ON" : "OFF");
-    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+#endif
+    mqtt.publish(TOPIC_INFO, infoLine().c_str());
   }
+#ifndef LIGHT_ONLY
   if (millis() - lastRssi >= 5000) {
     lastRssi = millis();
     mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str());
   }
+#endif
   delay(2);
 }
