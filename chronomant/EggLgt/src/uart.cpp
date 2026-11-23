@@ -6,7 +6,8 @@
  * Лампы обновляем только когда цвет поменялся (и раз в 2 с на всякий случай): меньше отправок —
  * меньше шансов на сбой; а пока FastLED шлёт (~1,4 мс, прерывания выключены), приём глухой —
  * основная плата шлёт кадры не чаще 20 раз/с, LGT зажигает в паузе.
- * Нет кадров 10 с — оставляем как было (не гасим: свет не должен моргать из-за связи).
+ * После включения, пока не пришёл ни один верный кадр, — белый 220 (видно, что LGT и лампы живы).
+ * Связь пропала — оставляем как было (не гасим: свет не должен моргать из-за связи).
  */
 #include <Arduino.h>
 #include <FastLED.h>
@@ -18,6 +19,7 @@ static const uint8_t EGG_END[] = {7, 14, 22, 30, 37, 45};
 #define N_EGG (sizeof(EGG_END))
 
 CRGB leds[LED_COUNT];
+#define BOOT_WHITE 220
 static uint8_t eggs[MAX_EGG][3];
 
 static void render() {
@@ -32,7 +34,8 @@ static void render() {
 void setup() {
   Serial.begin(19200);
   FastLED.addLeds<WS2811, LED_PIN, RGB>(leds, LED_COUNT);
-  FastLED.clear(true);
+  memset(eggs, BOOT_WHITE, sizeof(eggs));                     // до первого кадра — белый 220
+  render();
 }
 
 void loop() {
