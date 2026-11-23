@@ -214,12 +214,36 @@ static bool ledInit() {
   return false;
 }
 
+#ifdef OUT_LGT
+// OUT_LGT (env:lgt-ota): лампы не тут, а у LGT8F328P (5 В логика). GPIO3 — TX UART1, 19200, провод
+// GPIO3 → RX (D0) LGT + общая земля. Обратного провода нет: 5 В с LGT на C3 не заводим.
+// Кадр — цвета яиц (у каждого яйца один цвет): A5 5A N r g b ×N x, x = XOR(N и всех байт) ^ 0x55.
+// Не чаще 20 раз/с: LGT успевает зажечь лампы в паузе (пока FastLED шлёт, приём у LGT глухой).
+#define LGT_BAUD  19200
+#define LGT_EVERY 50
+static void ledShow() {
+  static uint32_t last = 0;
+  if (millis() - last < LGT_EVERY) return;
+  last = millis();
+  uint8_t pk[3 + 3 * MAX_SEG + 1], n = g_nseg, x = n;
+  int k = 0;
+  pk[k++] = 0xA5; pk[k++] = 0x5A; pk[k++] = n;
+  for (int e = 0; e < n; e++) {
+    uint32_t c = strip.getPixelColor(e ? g_segEnd[e - 1] : 0);   // первый пиксель яйца (RGB, порядок не важен)
+    uint8_t rgb[3] = {(uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
+    for (int j = 0; j < 3; j++) { pk[k++] = rgb[j]; x ^= rgb[j]; }
+  }
+  pk[k++] = x ^ 0x55;
+  Serial1.write(pk, k);
+}
+#else
 static void ledShow() {
   if (!g_rmt || !g_enc) return;
   rmt_transmit_config_t tc = {};
   rmt_transmit(g_rmt, g_enc, strip.getPixels(), (size_t)g_n * 3, &tc);
   rmt_tx_wait_all_done(g_rmt, 100);
 }
+#endif
 
 static uint32_t g_noWifiUntil = 0;                         // NOWIFI: тест без Wi-Fi
 
@@ -562,7 +586,12 @@ void setup() {
   strip.clear();
   g_t0h = prefs.getInt("t0h50", g_t0h);
   g_t1h = prefs.getInt("t1h50", g_t1h);
+#ifdef OUT_LGT
+  Serial1.begin(LGT_BAUD, SERIAL_8N1, -1, LED_PIN);           // только TX на GPIO3
+  g_ledInfo = "lgt";
+#else
   ledInit();
+#endif
   ledShow();
 
   WiFi.mode(WIFI_STA);
