@@ -11,7 +11,7 @@
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «уличный свет ON | ярк 160 | 16x16»
+ *   info    — «уличный свет ON | ярк 160 | 11x18»
  *   buttons — Вкл / Выкл / Ярче / Тусклее
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
  *             SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1
@@ -54,7 +54,7 @@ static bool    g_on    = true;
 static uint8_t g_bri   = 160;
 static uint8_t g_hue   = 0;     // сдвиг оттенка: 0 — красно-оранжевый, ~20 — оранжево-жёлтый
 static uint8_t g_speed = 20;    // мс на кадр
-static uint8_t g_w = 16, g_h = 16;
+static uint8_t g_w = 11, g_h = 18;
 static bool    g_zig = false, g_vert = false, g_flip = false;
 
 static uint32_t fb[MAX_LEDS];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
@@ -257,7 +257,7 @@ void setup() {
   g_vert  = prefs.getBool("vert", false);
   g_flip  = prefs.getBool("flip", false);
   strip.begin();
-  applySize(prefs.getUChar("w", 16), prefs.getUChar("h", 16));
+  applySize(prefs.getUChar("w", 11), prefs.getUChar("h", 18));
   if (nLeds() == 0 || nLeds() > MAX_LEDS) applySize(16, 16);
   randomSeed(esp_random());
   Serial.println(infoLine());
