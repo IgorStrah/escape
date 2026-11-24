@@ -180,6 +180,7 @@ static rmt_encoder_handle_t g_enc = nullptr;
 static int  g_t0h = 5, g_t1h = 12;   // ×50 нс
 #define LED_BIT 25                   // 1,25 мкс
 static String g_ledInfo = "-";
+static int  g_lead = 0;              // LEAD n — жертвенных пикселей перед яйцами (NVS "lead")
 
 static void ledEncoder() {
   if (g_enc) { rmt_del_encoder(g_enc); g_enc = nullptr; }
@@ -240,7 +241,13 @@ static void ledShow() {
 static void ledShow() {
   if (!g_rmt || !g_enc) return;
   rmt_transmit_config_t tc = {};
-  rmt_transmit(g_rmt, g_enc, strip.getPixels(), (size_t)g_n * 3, &tc);
+  // LEAD n: перед яйцами n «жертвенных» 5-вольтовых пикселей у самой платы — принимают 3,3 В и
+  // отдают яйцам чистые 5 В. Горят тем же цветом, что первый пиксель первого яйца (видно, что живые).
+  static uint8_t out[(MAX_PIX + 4) * 3];
+  const uint8_t* px = strip.getPixels();
+  for (int i = 0; i < g_lead; i++) memcpy(out + i * 3, px, 3);
+  memcpy(out + g_lead * 3, px, (size_t)g_n * 3);
+  rmt_transmit(g_rmt, g_enc, out, (size_t)(g_n + g_lead) * 3, &tc);
   rmt_tx_wait_all_done(g_rmt, 100);
 }
 #endif
@@ -425,7 +432,7 @@ static String infoLine() {
     return b;
   }
   if (g_mode == M_TEST)      snprintf(b, sizeof(b), "TEST %c %s %dpx t0h%d t1h%d %s", "RGB"[(millis() / 2000) % 3], g_order.c_str(), g_n, g_t0h, g_t1h, g_ledInfo.c_str());
-  else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %s %dpx", g_order.c_str(), g_n);
+  else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %d %s %dpx+%d", g_work, g_order.c_str(), g_n, g_lead);
   else if (g_mode == M_OFF)  snprintf(b, sizeof(b), "OFF");
   else if (g_mode == M_DEMO) snprintf(b, sizeof(b), "DEMO %d яиц", g_nseg);
   else snprintf(b, sizeof(b), "SEED %s %u,%u,%u %.0fmA %s %d яиц %dpx", g_seed ? "ON" : "off", crystal[0], crystal[1], crystal[2],
@@ -456,6 +463,7 @@ static void handleCmd(String s) {
     g_order = a; prefs.putString("order", g_order);
     strip.updateType(orderType(g_order));
   }
+  else if (k == "LEAD" && a.length()) { g_lead = constrain(a.toInt(), 0, 4); prefs.putInt("lead", g_lead); }
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
   else if (k == "EGGS") {                                     // EGGS 7 14 22 30 37 45 — концы яиц
     int v[MAX_SEG], n = 0; const char* q = a.c_str();
@@ -555,6 +563,7 @@ void setup() {
   g_n     = prefs.getInt("n", g_n);
   g_low   = prefs.getInt("low", g_low);
   g_work  = prefs.getInt("work", g_work);
+  g_lead  = prefs.getInt("lead", g_lead);
   if (prefs.getInt("neggs", 0) > 0) {
     g_nseg = prefs.getInt("neggs", g_nseg);
     prefs.getBytes("eggs", g_segEnd, sizeof(g_segEnd));
