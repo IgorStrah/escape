@@ -1,0 +1,317 @@
+/*
+ * УЛИЧНЫЙ СВЕТ — «огненный фонарь». ESP32-C3 SuperMini + матрица/лента WS2812.
+ * Эффект — «Огонь» из GyverLamp (AlexGyver): 8 нижних строк — пламя (маски яркости/оттенка,
+ * плавная прокрутка вверх случайной нижней строки), выше — искры, улетающие вверх.
+ *
+ * Подключение: DIN светодиодов → GPIO4 (через резистор 220–470 Ом), GND платы = GND блока питания светодиодов.
+ * Раскладка по умолчанию — матрица 16x16, змейка по строкам, начало в левом нижнем углу.
+ * Меняется командой с хаба / из монитора порта и запоминается:
+ *   SIZE w h — размер (w*h ≤ 512), ZIG 0|1 — змейка, VERT 0|1 — лента идёт столбцами снизу вверх.
+ *
+ * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
+ *   state   — ON / OFF
+ *   info    — «огонь ON | ярк 160 | 16x16 змейка»
+ *   buttons — Вкл / Выкл / Ярче / Тусклее
+ *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
+ *             SIZE w h, ZIG 0|1, VERT 0|1
+ * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
+ * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <PicoMQTT.h>
+#include <Preferences.h>
+#include <Adafruit_NeoPixel.h>
+#include "esp_ota_ops.h"
+
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
+static bool g_ota_pending = false;
+
+#define OTA_HOSTNAME "streetlight"
+#define TOPIC_BASE   "quest/power/streetlight/"
+
+static const char*    WIFI_SSID     = "weasgley";
+static const char*    WIFI_PASS     = "weasgley123";
+static const char*    HUB_HOST      = "quest-hub.local";
+static const uint16_t HUB_MQTT_PORT = 1883;
+
+#define LED_PIN   4
+#define MAX_LEDS  512
+#define MAX_W     64
+#define FIRE_ROWS 8          // высота самого пламени (как в GyverLamp), выше — искры
+#define SPARKLES  1
+#define FADE_MS   1500       // плавное включение/выключение
+
+Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+PicoMQTT::Client  mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
+Preferences       prefs;
+
+// --- настройки (NVS) ---
+static bool    g_on    = true;
+static uint8_t g_bri   = 160;
+static uint8_t g_hue   = 0;     // сдвиг оттенка: 0 — красно-оранжевый, ~20 — оранжево-жёлтый
+static uint8_t g_speed = 20;    // мс на кадр
+static uint8_t g_w = 16, g_h = 16;
+static bool    g_zig = true, g_vert = false;
+
+static uint32_t fb[MAX_LEDS];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
+static uint8_t  matrixValue[FIRE_ROWS][MAX_W];
+static uint8_t  line_[MAX_W];
+static int      pcnt = 0;
+static float    g_level = 0;    // текущая общая яркость 0..255 (плавно идёт к цели)
+
+static String g_pendingCmd;
+static bool   g_dirty = true;
+
+// ===== маски пламени из GyverLamp (повторяются каждые 16 столбцов) =====
+static const uint8_t valueMask[8][16] = {
+  {32 , 0  , 0  , 0  , 0  , 0  , 0  , 32 , 32 , 0  , 0  , 0  , 0  , 0  , 0  , 32 },
+  {64 , 0  , 0  , 0  , 0  , 0  , 0  , 64 , 64 , 0  , 0  , 0  , 0  , 0  , 0  , 64 },
+  {96 , 32 , 0  , 0  , 0  , 0  , 32 , 96 , 96 , 32 , 0  , 0  , 0  , 0  , 32 , 96 },
+  {128, 64 , 32 , 0  , 0  , 32 , 64 , 128, 128, 64 , 32 , 0  , 0  , 32 , 64 , 128},
+  {160, 96 , 64 , 32 , 32 , 64 , 96 , 160, 160, 96 , 64 , 32 , 32 , 64 , 96 , 160},
+  {192, 128, 96 , 64 , 64 , 96 , 128, 192, 192, 128, 96 , 64 , 64 , 96 , 128, 192},
+  {255, 160, 128, 96 , 96 , 128, 160, 255, 255, 160, 128, 96 , 96 , 128, 160, 255},
+  {255, 192, 160, 128, 128, 160, 192, 255, 255, 192, 160, 128, 128, 160, 192, 255}
+};
+static const uint8_t hueMask[8][16] = {
+  {1 , 11, 19, 25, 25, 22, 11, 1 , 1 , 11, 19, 25, 25, 22, 11, 1 },
+  {1 , 8 , 13, 19, 25, 19, 8 , 1 , 1 , 8 , 13, 19, 25, 19, 8 , 1 },
+  {1 , 8 , 13, 16, 19, 16, 8 , 1 , 1 , 8 , 13, 16, 19, 16, 8 , 1 },
+  {1 , 5 , 11, 13, 13, 13, 5 , 1 , 1 , 5 , 11, 13, 13, 13, 5 , 1 },
+  {1 , 5 , 11, 11, 11, 11, 5 , 1 , 1 , 5 , 11, 11, 11, 11, 5 , 1 },
+  {0 , 1 , 5 , 8 , 8 , 5 , 1 , 0 , 0 , 1 , 5 , 8 , 8 , 5 , 1 , 0 },
+  {0 , 0 , 1 , 5 , 5 , 1 , 0 , 0 , 0 , 0 , 1 , 5 , 5 , 1 , 0 , 0 },
+  {0 , 0 , 0 , 1 , 1 , 0 , 0 , 0 , 0 , 0 , 0 , 1 , 1 , 0 , 0 , 0 }
+};
+
+static inline uint16_t nLeds() { return (uint16_t)g_w * g_h; }
+
+// оттенок в шкале FastLED (32 — оранжевый, 64 — жёлтый) → 16-битный оттенок Adafruit
+static uint32_t hsv(uint8_t h, uint8_t v) {
+  uint16_t h16 = h <= 64 ? (uint16_t)(h * 171) : (uint16_t)(h * 256);
+  return Adafruit_NeoPixel::ColorHSV(h16, 255, v);
+}
+
+static void generateLine() { for (uint8_t x = 0; x < g_w; x++) line_[x] = random(64, 255); }
+
+static void shiftUp() {
+  for (uint8_t y = FIRE_ROWS - 1; y > 0; y--)
+    for (uint8_t x = 0; x < g_w; x++) matrixValue[y][x] = matrixValue[y - 1][x];
+  for (uint8_t x = 0; x < g_w; x++) matrixValue[0][x] = line_[x];
+}
+
+static void drawFrame() {
+  for (int y = g_h - 1; y > 0; y--) {
+    for (int x = 0; x < g_w; x++) {
+      uint8_t mx = x % 16;
+      if (y < FIRE_ROWS) {
+        int v = ((100 - pcnt) * matrixValue[y][x] + pcnt * matrixValue[y - 1][x]) / 100 - valueMask[y][mx];
+        fb[y * g_w + x] = hsv(g_hue + hueMask[y][mx], (uint8_t)max(0, v));
+      } else if (y == FIRE_ROWS && SPARKLES) {
+        uint32_t below = fb[(y - 1) * g_w + x];
+        fb[y * g_w + x] = (random(0, 20) == 0 && below) ? below : 0;
+      } else if (SPARKLES) {
+        fb[y * g_w + x] = fb[(y - 1) * g_w + x];
+      }
+    }
+  }
+  for (int x = 0; x < g_w; x++) {
+    uint8_t v = ((100 - pcnt) * matrixValue[0][x] + pcnt * line_[x]) / 100;
+    fb[x] = hsv(g_hue + hueMask[0][x % 16], v);
+  }
+}
+
+static void fireTick() {
+  if (pcnt >= 100) { shiftUp(); generateLine(); pcnt = 0; }
+  drawFrame();
+  pcnt += 30;
+}
+
+// логическая точка (x, y снизу) → номер светодиода
+static uint16_t pixIndex(uint8_t x, uint8_t y) {
+  if (g_vert) return x * g_h + ((g_zig && (x & 1)) ? g_h - 1 - y : y);
+  return y * g_w + ((g_zig && (y & 1)) ? g_w - 1 - x : x);
+}
+
+static void show() {
+  uint8_t lv = (uint8_t)g_level;
+  for (uint8_t y = 0; y < g_h; y++)
+    for (uint8_t x = 0; x < g_w; x++) {
+      uint32_t c = fb[y * g_w + x];
+      uint8_t r = ((c >> 16) & 0xFF) * lv / 255, g = ((c >> 8) & 0xFF) * lv / 255, b = (c & 0xFF) * lv / 255;
+      strip.setPixelColor(pixIndex(x, y), r, g, b);
+    }
+  strip.show();
+}
+
+static void resetFire() {
+  memset(fb, 0, sizeof(fb));
+  memset(matrixValue, 0, sizeof(matrixValue));
+  generateLine();
+  pcnt = 0;
+}
+
+static void saveAll() {
+  prefs.putBool("on", g_on);   prefs.putUChar("bri", g_bri);  prefs.putUChar("hue", g_hue);
+  prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUChar("h", g_h);
+  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert);
+}
+
+static void applySize(int w, int h) {
+  if (w < 1 || h < 1 || w > MAX_W || w * h > MAX_LEDS) { Serial.println(F("? SIZE: w ≤ 64, w*h ≤ 512")); return; }
+  strip.clear(); strip.show();         // погасить старую длину целиком
+  g_w = w; g_h = h;
+  strip.updateLength(nLeds());
+  resetFire();
+}
+
+static String infoLine() {
+  String s = String("огонь ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | " + g_w + "x" + g_h;
+  if (g_zig) s += " змейка";
+  if (g_vert) s += " столбцами";
+  if (g_hue) s += String(" | оттенок ") + g_hue;
+  return s;
+}
+
+static void handleCmd(String c) {
+  c.trim(); c.toUpperCase();
+  if (!c.length()) return;
+  int sp = c.indexOf(' ');
+  String k = sp < 0 ? c : c.substring(0, sp);
+  String a = sp < 0 ? "" : c.substring(sp + 1);
+  int v = a.toInt();
+  if      (k == "ON")     g_on = true;
+  else if (k == "OFF")    g_on = false;
+  else if (k == "TOGGLE") g_on = !g_on;
+  else if (k == "BRI+")   { g_bri = min(255, g_bri + 32); g_on = true; }
+  else if (k == "BRI-")   g_bri = max(8, g_bri - 32);
+  else if (k == "BRI")    g_bri = constrain(v, 1, 255);
+  else if (k == "HUE")    g_hue = constrain(v, 0, 200);
+  else if (k == "SPEED")  g_speed = constrain(v, 5, 200);
+  else if (k == "ZIG")    g_zig = v > 0;
+  else if (k == "VERT")   g_vert = v > 0;
+  else if (k == "SIZE") {
+    int sp2 = a.indexOf(' ');
+    if (sp2 < 0) { Serial.println(F("? SIZE w h")); return; }
+    applySize(a.substring(0, sp2).toInt(), a.substring(sp2 + 1).toInt());
+  } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n SIZE w h ZIG 0|1 VERT 0|1")); return; }
+  saveAll();
+  Serial.printf("[CMD] %s → %s\n", c.c_str(), infoLine().c_str());
+  g_dirty = true;
+}
+
+static void ota_confirm_or_rollback() {
+  if (!g_ota_pending) return;
+  if (WiFi.status() == WL_CONNECTED && mqtt.connected()) {
+    esp_ota_mark_app_valid_cancel_rollback();
+    g_ota_pending = false;
+    Serial.println("[OTA] сеть и хаб есть — прошивка ПОДТВЕРЖДЕНА");
+  } else if (millis() > ROLLBACK_TIMEOUT_MS) {
+    Serial.println("[OTA] нет сети/хаба 5 мин — ОТКАТ на предыдущую прошивку");
+    delay(200);
+    esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+}
+
+static void wifiBegin() {
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+}
+
+static void wifiCheck() {
+  static uint32_t downSince = 0;
+  if (WiFi.status() == WL_CONNECTED) { downSince = 0; return; }
+  if (!downSince) { downSince = millis(); return; }
+  if (millis() - downSince > 20000) {
+    Serial.println(F("[WiFi] нет связи 20 с — переподключаюсь"));
+    WiFi.disconnect();
+    wifiBegin();
+    downSince = millis();
+  }
+}
+
+void setup() {
+  {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
+  }
+  Serial.begin(115200);
+  delay(300);
+  Serial.println(F("\n=== Streetlight: огненный фонарь ==="));
+
+  prefs.begin("street", false);
+  g_on    = prefs.getBool("on", true);
+  g_bri   = prefs.getUChar("bri", 160);
+  g_hue   = prefs.getUChar("hue", 0);
+  g_speed = prefs.getUChar("spd", 20);
+  g_zig   = prefs.getBool("zig", true);
+  g_vert  = prefs.getBool("vert", false);
+  strip.begin();
+  applySize(prefs.getUChar("w", 16), prefs.getUChar("h", 16));
+  if (nLeds() == 0 || nLeds() > MAX_LEDS) applySize(16, 16);
+  randomSeed(esp_random());
+  Serial.println(infoLine());
+
+  // огонь не ждёт сети — фонарь горит сразу после подачи питания
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  wifiBegin();
+
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword("chrono");
+  ArduinoOTA.onStart([]() { strip.clear(); strip.show(); Serial.println(F("[OTA] start")); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", e); });
+  ArduinoOTA.begin();
+
+  mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { g_pendingCmd = p; });
+  mqtt.connected_callback = []() {
+    Serial.println(F("[MQTT] connected"));
+    mqtt.publish(TOPIC_BASE "buttons",
+      "Вкл:"      TOPIC_BASE "cmd:ON|"
+      "Выкл:"     TOPIC_BASE "cmd:OFF|"
+      "Ярче:"     TOPIC_BASE "cmd:BRI+|"
+      "Тусклее:"  TOPIC_BASE "cmd:BRI-", 0, true);
+    g_dirty = true;
+  };
+  mqtt.begin();
+}
+
+void loop() {
+  ArduinoOTA.handle();
+  ota_confirm_or_rollback();
+  mqtt.loop();
+  wifiCheck();
+  if (g_pendingCmd.length()) { String c = g_pendingCmd; g_pendingCmd = ""; handleCmd(c); }
+  if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
+
+  // плавная яркость к цели
+  static uint32_t lastFade = 0;
+  uint32_t now = millis();
+  float target = g_on ? g_bri : 0;
+  float step = 255.0f * (now - lastFade) / FADE_MS;
+  lastFade = now;
+  if (g_level < target) g_level = min(target, g_level + step);
+  else if (g_level > target) g_level = max(target, g_level - step);
+
+  static uint32_t lastFrame = 0;
+  static bool dark = false;
+  if (now - lastFrame >= g_speed) {
+    lastFrame = now;
+    if (g_level > 0) { fireTick(); show(); dark = false; }
+    else if (!dark) { strip.clear(); strip.show(); dark = true; }
+  }
+
+  static uint32_t lastPub = 0, lastRssi = 0;
+  if (g_dirty || now - lastPub >= 1000) {
+    g_dirty = false; lastPub = now;
+    mqtt.publish(TOPIC_BASE "state", g_on ? "ON" : "OFF");
+    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+  }
+  if (now - lastRssi >= 5000) { lastRssi = now; mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str()); }
+  delay(1);
+}
