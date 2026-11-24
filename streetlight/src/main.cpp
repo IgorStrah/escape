@@ -4,16 +4,17 @@
  * плавная прокрутка вверх случайной нижней строки), выше — искры, улетающие вверх.
  *
  * Подключение: DIN светодиодов → GPIO3 (через резистор 220–470 Ом), GND платы = GND блока питания светодиодов.
- * Раскладка по умолчанию — матрица 16x16, змейка по строкам, начало в левом нижнем углу.
+ * Раскладка по умолчанию — лента спиралью вокруг цилиндра: SIZE <светодиодов на витке> <витков>, без змейки, начало внизу.
  * Меняется командой с хаба / из монитора порта и запоминается:
- *   SIZE w h — размер (w*h ≤ 512), ZIG 0|1 — змейка, VERT 0|1 — лента идёт столбцами снизу вверх.
+ *   SIZE w h — размер (w*h ≤ 512), ZIG 0|1 — змейка, VERT 0|1 — лента идёт столбцами снизу вверх,
+ *   FLIP 0|1 — лента начинается сверху.
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «уличный свет ON | ярк 160 | 16x16 змейка»
+ *   info    — «уличный свет ON | ярк 160 | 16x16»
  *   buttons — Вкл / Выкл / Ярче / Тусклее
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
- *             SIZE w h, ZIG 0|1, VERT 0|1
+ *             SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -54,7 +55,7 @@ static uint8_t g_bri   = 160;
 static uint8_t g_hue   = 0;     // сдвиг оттенка: 0 — красно-оранжевый, ~20 — оранжево-жёлтый
 static uint8_t g_speed = 20;    // мс на кадр
 static uint8_t g_w = 16, g_h = 16;
-static bool    g_zig = true, g_vert = false;
+static bool    g_zig = false, g_vert = false, g_flip = false;
 
 static uint32_t fb[MAX_LEDS];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
 static uint8_t  matrixValue[FIRE_ROWS][MAX_W];
@@ -132,6 +133,7 @@ static void fireTick() {
 
 // логическая точка (x, y снизу) → номер светодиода
 static uint16_t pixIndex(uint8_t x, uint8_t y) {
+  if (g_flip) y = g_h - 1 - y;
   if (g_vert) return x * g_h + ((g_zig && (x & 1)) ? g_h - 1 - y : y);
   return y * g_w + ((g_zig && (y & 1)) ? g_w - 1 - x : x);
 }
@@ -157,7 +159,7 @@ static void resetFire() {
 static void saveAll() {
   prefs.putBool("on", g_on);   prefs.putUChar("bri", g_bri);  prefs.putUChar("hue", g_hue);
   prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUChar("h", g_h);
-  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert);
+  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip);
 }
 
 static void applySize(int w, int h) {
@@ -172,6 +174,7 @@ static String infoLine() {
   String s = String("уличный свет ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | " + g_w + "x" + g_h;
   if (g_zig) s += " змейка";
   if (g_vert) s += " столбцами";
+  if (g_flip) s += " сверху";
   if (g_hue) s += String(" | оттенок ") + g_hue;
   return s;
 }
@@ -193,11 +196,12 @@ static void handleCmd(String c) {
   else if (k == "SPEED")  g_speed = constrain(v, 5, 200);
   else if (k == "ZIG")    g_zig = v > 0;
   else if (k == "VERT")   g_vert = v > 0;
+  else if (k == "FLIP")   g_flip = v > 0;
   else if (k == "SIZE") {
     int sp2 = a.indexOf(' ');
     if (sp2 < 0) { Serial.println(F("? SIZE w h")); return; }
     applySize(a.substring(0, sp2).toInt(), a.substring(sp2 + 1).toInt());
-  } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n SIZE w h ZIG 0|1 VERT 0|1")); return; }
+  } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1")); return; }
   saveAll();
   Serial.printf("[CMD] %s → %s\n", c.c_str(), infoLine().c_str());
   g_dirty = true;
@@ -249,8 +253,9 @@ void setup() {
   g_bri   = prefs.getUChar("bri", 160);
   g_hue   = prefs.getUChar("hue", 0);
   g_speed = prefs.getUChar("spd", 20);
-  g_zig   = prefs.getBool("zig", true);
+  g_zig   = prefs.getBool("zig", false);
   g_vert  = prefs.getBool("vert", false);
+  g_flip  = prefs.getBool("flip", false);
   strip.begin();
   applySize(prefs.getUChar("w", 16), prefs.getUChar("h", 16));
   if (nLeds() == 0 || nLeds() > MAX_LEDS) applySize(16, 16);
