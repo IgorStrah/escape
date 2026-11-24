@@ -382,6 +382,31 @@ static void wifiCheck() {
   }
 }
 
+// ===== огонь в своей задаче: сеть (DNS, подключение к хабу) может висеть секундами — огонь не замирает =====
+static SemaphoreHandle_t g_ledMux;
+static inline void ledLock()   { xSemaphoreTake(g_ledMux, portMAX_DELAY); }
+static inline void ledUnlock() { xSemaphoreGive(g_ledMux); }
+
+static void fireTask(void*) {
+  uint32_t lastFade = millis();
+  bool dark = false;
+  for (;;) {
+    uint32_t t0 = millis();
+    ledLock();
+    float target = g_on ? g_bri : 0;
+    float step = 255.0f * (t0 - lastFade) / FADE_MS;
+    lastFade = t0;
+    if (g_level < target) g_level = min(target, g_level + step);
+    else if (g_level > target) g_level = max(target, g_level - step);
+    if (g_test) { showTest(); dark = false; }
+    else if (g_level > 0) { fireTick(); show(); dark = false; }
+    else if (!dark) { strip.clear(); strip.show(); dark = true; }
+    ledUnlock();
+    uint32_t used = millis() - t0;
+    vTaskDelay(pdMS_TO_TICKS(used < g_speed ? g_speed - used : 1));
+  }
+}
+
 void setup() {
   {
     const esp_partition_t* run = esp_ota_get_running_partition();
@@ -406,6 +431,7 @@ void setup() {
   g_fire  = prefs.getUChar("fire", 65);
   g_body  = prefs.getUChar("body", 70);
   g_ma    = prefs.getUShort("ma", 0);
+  g_ledMux = xSemaphoreCreateMutex();
   strip.begin();
   applyLayout(prefs.getUShort("n", 320), prefs.getUChar("w", 11));
   randomSeed(esp_random());
@@ -418,7 +444,7 @@ void setup() {
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword("chrono");
-  ArduinoOTA.onStart([]() { strip.clear(); strip.show(); Serial.println(F("[OTA] start")); });
+  ArduinoOTA.onStart([]() { ledLock(); strip.clear(); strip.show(); Serial.println(F("[OTA] start")); });   // огонь стоит до перезагрузки
   ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", e); });
   ArduinoOTA.begin();
 
@@ -436,6 +462,7 @@ void setup() {
     g_dirty = true;
   };
   mqtt.begin();
+  xTaskCreate(fireTask, "fire", 4096, nullptr, 2, nullptr);   // выше loop (1)
 }
 
 void loop() {
@@ -443,26 +470,10 @@ void loop() {
   ota_confirm_or_rollback();
   mqtt.loop();
   wifiCheck();
-  if (g_pendingCmd.length()) { String c = g_pendingCmd; g_pendingCmd = ""; handleCmd(c); }
-  if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
+  if (g_pendingCmd.length()) { String c = g_pendingCmd; g_pendingCmd = ""; ledLock(); handleCmd(c); ledUnlock(); }
+  if (Serial.available()) { String c = Serial.readStringUntil('\n'); ledLock(); handleCmd(c); ledUnlock(); }
 
-  // плавная яркость к цели
-  static uint32_t lastFade = 0;
   uint32_t now = millis();
-  float target = g_on ? g_bri : 0;
-  float step = 255.0f * (now - lastFade) / FADE_MS;
-  lastFade = now;
-  if (g_level < target) g_level = min(target, g_level + step);
-  else if (g_level > target) g_level = max(target, g_level - step);
-
-  static uint32_t lastFrame = 0;
-  static bool dark = false;
-  if (now - lastFrame >= g_speed) {
-    lastFrame = now;
-    if (g_test) { showTest(); dark = false; }
-    else if (g_level > 0) { fireTick(); show(); dark = false; }
-    else if (!dark) { strip.clear(); strip.show(); dark = true; }
-  }
 
   static uint32_t lastPub = 0, lastRssi = 0;
   if (g_dirty || now - lastPub >= 1000) {
