@@ -180,6 +180,7 @@ static rmt_encoder_handle_t g_enc = nullptr;
 static int  g_t0h = 5, g_t1h = 12;   // ×50 нс
 #define LED_BIT 25                   // 1,25 мкс
 static String g_ledInfo = "-";
+#define LEAD_LVL 8                   // 3 % из 255
 static int  g_lead = 0;              // LEAD n — жертвенных пикселей перед яйцами (NVS "lead")
 
 static void ledEncoder() {
@@ -242,10 +243,11 @@ static void ledShow() {
   if (!g_rmt || !g_enc) return;
   rmt_transmit_config_t tc = {};
   // LEAD n: перед яйцами n «жертвенных» 5-вольтовых пикселей у самой платы — принимают 3,3 В и
-  // отдают яйцам чистые 5 В. Горят тем же цветом, что первый пиксель первого яйца (видно, что живые).
+  // отдают яйцам чистые 5 В. Горят ровным белым 3 % (LEAD_LVL) — видно, что живые, и не мешают.
   static uint8_t out[(MAX_PIX + 4) * 3];
   const uint8_t* px = strip.getPixels();
-  for (int i = 0; i < g_lead; i++) memcpy(out + i * 3, px, 3);
+  memset(out, LEAD_LVL, g_lead * 3);                         // еле светится белым — видно, что жив
+
   memcpy(out + g_lead * 3, px, (size_t)g_n * 3);
   rmt_transmit(g_rmt, g_enc, out, (size_t)(g_n + g_lead) * 3, &tc);
   rmt_tx_wait_all_done(g_rmt, 100);
