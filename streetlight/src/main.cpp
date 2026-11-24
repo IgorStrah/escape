@@ -1,6 +1,6 @@
 /*
  * УЛИЧНЫЙ СВЕТ — «огненный фонарь». ESP32-C3 SuperMini + матрица/лента WS2812.
- * Эффект — «Огонь» из GyverLamp (AlexGyver): 8 нижних строк — пламя (маски яркости/оттенка,
+ * Эффект — «Огонь» из GyverLamp (AlexGyver): нижняя половина (8..40 строк) — пламя (маски яркости/оттенка,
  * плавная прокрутка вверх случайной нижней строки), выше — искры, улетающие вверх.
  *
  * Подключение: DIN светодиодов → GPIO3 (через резистор 220–470 Ом), GND платы = GND блока питания светодиодов.
@@ -16,10 +16,11 @@
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «уличный свет ON | ярк 160 | N300 11x28 сверху»
- *   buttons — Вкл / Выкл / Ярче / Тусклее
+ *   info    — «уличный свет ON | ярк 255 | N320 11x30 сверху | магия»
+ *   buttons — Вкл / Выкл / Ярче / Тусклее / Магия / Огонь
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
- *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST
+ *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST,
+ *             MAGIC 0|1 — синий магический огонь (по умолчанию) / обычный оранжевый
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -46,7 +47,8 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define LED_PIN   3
 #define MAX_LEDS  600
 #define MAX_W     64
-#define FIRE_ROWS 8          // высота самого пламени (как в GyverLamp), выше — искры
+#define FIRE_ROWS 8          // минимальная высота пламени (как в GyverLamp), выше — искры
+#define MAX_FIRE  40         // пламя = половина высоты, но 8..40 строк
 #define SPARKLES  1
 #define FADE_MS   1500       // плавное включение/выключение
 
@@ -56,17 +58,19 @@ Preferences       prefs;
 
 // --- настройки (NVS) ---
 static bool    g_on    = true;
-static uint8_t g_bri   = 160;
+static uint8_t g_bri   = 255;
 static uint8_t g_hue   = 0;     // сдвиг оттенка: 0 — красно-оранжевый, ~20 — оранжево-жёлтый
 static uint8_t g_speed = 20;    // мс на кадр
-static uint16_t g_n = 300;      // всего светодиодов
+static uint16_t g_n = 320;      // всего светодиодов
 static uint8_t  g_w = 11;       // на витке
 static uint16_t g_h = 28;       // витков (из N и W)
 static bool    g_zig = false, g_vert = false, g_flip = true;
 static bool    g_test = false;
+static bool    g_magic = true;  // синий магический огонь (MAGIC 0 — обычный)
 
 static uint32_t fb[MAX_LEDS + MAX_W];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
-static uint8_t  matrixValue[FIRE_ROWS][MAX_W];
+static uint8_t  matrixValue[MAX_FIRE][MAX_W];
+static int      g_fh = FIRE_ROWS;   // высота пламени в строках
 static uint8_t  line_[MAX_W];
 static int      pcnt = 0;
 static float    g_level = 0;    // текущая общая яркость 0..255 (плавно идёт к цели)
@@ -98,30 +102,47 @@ static const uint8_t hueMask[8][16] = {
 
 static inline uint16_t nLeds() { return g_n; }
 
-// оттенок в шкале FastLED (32 — оранжевый, 64 — жёлтый) → 16-битный оттенок Adafruit
-static uint32_t hsv(uint8_t h, uint8_t v) {
+// оттенок в шкале FastLED (32 — оранжевый, 64 — жёлтый, 128 — голубой, 160 — синий) → 16-битный оттенок Adafruit
+static uint32_t hsv(uint8_t h, uint8_t sat, uint8_t v) {
   uint16_t h16 = h <= 64 ? (uint16_t)(h * 171) : (uint16_t)(h * 256);
-  return Adafruit_NeoPixel::ColorHSV(h16, 255, v);
+  return Adafruit_NeoPixel::ColorHSV(h16, sat, v);
+}
+
+// цвет точки пламени: mask — «жар» из hueMask (0 — край, 25 — сердцевина)
+static uint32_t flameColor(uint8_t mask, uint8_t v) {
+  if (!g_magic) return hsv(g_hue + mask, 255, v);
+  // магия: край синий-фиолетовый, сердцевина голубая, самое яркое — почти белое; оттенок медленно дышит
+  static uint32_t lastT = 0; static int8_t drift = 0;
+  if (millis() - lastT > 50) { lastT = millis(); drift = (int8_t)(10.0f * sinf(millis() / 2200.0f)); }
+  uint8_t h = 170 + g_hue + drift - mask * 2;
+  uint8_t sat = v > 190 ? 255 - (v - 190) * 2 : 255;
+  return hsv(h, sat, v);
 }
 
 static void generateLine() { for (uint8_t x = 0; x < g_w; x++) line_[x] = random(64, 255); }
 
 static void shiftUp() {
-  for (uint8_t y = FIRE_ROWS - 1; y > 0; y--)
+  for (int y = g_fh - 1; y > 0; y--)
     for (uint8_t x = 0; x < g_w; x++) matrixValue[y][x] = matrixValue[y - 1][x];
   for (uint8_t x = 0; x < g_w; x++) matrixValue[0][x] = line_[x];
+}
+
+static uint32_t sparkColor(uint32_t below) {
+  if (!g_magic || random(0, 3)) return below;
+  uint8_t v = max((below >> 16) & 0xFF, max((below >> 8) & 0xFF, below & 0xFF));
+  return hsv(200 + random(0, 20), 140, max<uint8_t>(v, 120));   // фиолетово-белая искра
 }
 
 static void drawFrame() {
   for (int y = g_h - 1; y > 0; y--) {
     for (int x = 0; x < g_w; x++) {
-      uint8_t mx = x % 16;
-      if (y < FIRE_ROWS) {
-        int v = ((100 - pcnt) * matrixValue[y][x] + pcnt * matrixValue[y - 1][x]) / 100 - valueMask[y][mx];
-        fb[y * g_w + x] = hsv(g_hue + hueMask[y][mx], (uint8_t)max(0, v));
-      } else if (y == FIRE_ROWS && SPARKLES) {
+      uint8_t mx = x % 16, my = y * 8 / g_fh;   // маски растянуты на высоту пламени
+      if (y < g_fh) {
+        int v = ((100 - pcnt) * matrixValue[y][x] + pcnt * matrixValue[y - 1][x]) / 100 - valueMask[my][mx];
+        fb[y * g_w + x] = flameColor(hueMask[my][mx], (uint8_t)max(0, v));
+      } else if (y == g_fh && SPARKLES) {
         uint32_t below = fb[(y - 1) * g_w + x];
-        fb[y * g_w + x] = (random(0, 20) == 0 && below) ? below : 0;
+        fb[y * g_w + x] = (random(0, 20) == 0 && below) ? sparkColor(below) : 0;
       } else if (SPARKLES) {
         fb[y * g_w + x] = fb[(y - 1) * g_w + x];
       }
@@ -129,7 +150,7 @@ static void drawFrame() {
   }
   for (int x = 0; x < g_w; x++) {
     uint8_t v = ((100 - pcnt) * matrixValue[0][x] + pcnt * line_[x]) / 100;
-    fb[x] = hsv(g_hue + hueMask[0][x % 16], v);
+    fb[x] = flameColor(hueMask[0][x % 16], v);
   }
 }
 
@@ -169,13 +190,14 @@ static void resetFire() {
 static void saveAll() {
   prefs.putBool("on", g_on);   prefs.putUChar("bri", g_bri);  prefs.putUChar("hue", g_hue);
   prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUShort("n", g_n);
-  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip);
+  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip); prefs.putBool("mag", g_magic);
 }
 
 static void applyLayout(int n, int w) {
   if (n < 1 || n > MAX_LEDS || w < 1 || w > MAX_W) { Serial.println(F("? N 1..600, W 1..64")); return; }
   strip.clear(); strip.show();         // погасить старую длину целиком
   g_n = n; g_w = w; g_h = (n + w - 1) / w;
+  g_fh = constrain(g_h / 2, FIRE_ROWS, MAX_FIRE);
   strip.updateLength(g_n);
   strip.clear();
   resetFire();
@@ -198,6 +220,7 @@ static String infoLine() {
   if (g_zig) s += " змейка";
   if (g_vert) s += " столбцами";
   if (g_flip) s += " сверху";
+  if (g_magic) s += " | магия";
   if (g_test) s += " | ТЕСТ";
   if (g_hue) s += String(" | оттенок ") + g_hue;
   return s;
@@ -216,6 +239,7 @@ static void handleCmd(String c) {
   else if (k == "BRI+")   { g_bri = min(255, g_bri + 32); g_on = true; }
   else if (k == "BRI-")   g_bri = max(8, g_bri - 32);
   else if (k == "BRI")    g_bri = constrain(v, 1, 255);
+  else if (k == "MAGIC")  g_magic = v > 0;
   else if (k == "HUE")    g_hue = constrain(v, 0, 200);
   else if (k == "SPEED")  g_speed = constrain(v, 5, 200);
   else if (k == "ZIG")    g_zig = v > 0;
@@ -230,7 +254,7 @@ static void handleCmd(String c) {
   else if (k == "N")      applyLayout(v, g_w);
   else if (k == "W")      applyLayout(g_n, v);
   else if (k == "TEST")   { g_test = !g_test; if (!g_test) resetFire(); }
-  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 TEST ?")); return; }
+  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 MAGIC 0|1 TEST ?")); return; }
   saveAll();
   Serial.printf("[CMD] %s → %s\n", c.c_str(), infoLine().c_str());
   g_dirty = true;
@@ -279,14 +303,15 @@ void setup() {
 
   prefs.begin("street", false);
   g_on    = prefs.getBool("on", true);
-  g_bri   = prefs.getUChar("bri", 160);
+  g_bri   = prefs.getUChar("bri", 255);
   g_hue   = prefs.getUChar("hue", 0);
   g_speed = prefs.getUChar("spd", 20);
   g_zig   = prefs.getBool("zig", false);
   g_vert  = prefs.getBool("vert", false);
   g_flip  = prefs.getBool("flip", true);
+  g_magic = prefs.getBool("mag", true);
   strip.begin();
-  applyLayout(prefs.getUShort("n", 300), prefs.getUChar("w", 11));
+  applyLayout(prefs.getUShort("n", 320), prefs.getUChar("w", 11));
   randomSeed(esp_random());
   Serial.println(infoLine());
 
@@ -308,7 +333,9 @@ void setup() {
       "Вкл:"      TOPIC_BASE "cmd:ON|"
       "Выкл:"     TOPIC_BASE "cmd:OFF|"
       "Ярче:"     TOPIC_BASE "cmd:BRI+|"
-      "Тусклее:"  TOPIC_BASE "cmd:BRI-", 0, true);
+      "Тусклее:"  TOPIC_BASE "cmd:BRI-|"
+      "Магия:"    TOPIC_BASE "cmd:MAGIC 1|"
+      "Огонь:"    TOPIC_BASE "cmd:MAGIC 0", 0, true);
     g_dirty = true;
   };
   mqtt.begin();
