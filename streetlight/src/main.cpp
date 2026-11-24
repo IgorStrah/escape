@@ -16,10 +16,11 @@
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «уличный свет ON | ярк 255 | N320 11x30 сверху | радуга»
+ *   info    — «ON 255 радуга h65 b70 | 320/11v | rst питание»  (N/на витке, v — начало сверху; rst — причина перезагрузки)
  *   buttons — Вкл / Выкл / Ярче / Тусклее / Цвет ▶ (по кругу) / Огонь / Синий
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
  *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST,
+ *             MA n — предел тока ленты в мА (0 — нет), на хабе в info оценка тока «2.3A», «*» — предел включён
  *             FIRE n — высота пламени в % (65), BODY n — затухание кверху в % (70, меньше — плотнее),
  *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию)
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
@@ -32,6 +33,7 @@
 #include <Preferences.h>
 #include <Adafruit_NeoPixel.h>
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 
 #define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
 extern "C" bool verifyRollbackLater() { return true; }   // ядро не подтверждает само
@@ -79,6 +81,19 @@ static int      pcnt = 0;
 static float    g_level = 0;    // текущая общая яркость 0..255 (плавно идёт к цели)
 
 static String g_pendingCmd;
+static const char* g_rst = "?";     // причина последней перезагрузки (видно на хабе)
+
+static const char* resetName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "питание";
+    case ESP_RST_BROWNOUT: return "ПРОСАДКА";
+    case ESP_RST_PANIC:    return "СБОЙ";
+    case ESP_RST_INT_WDT:  case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "ЗАВИС";
+    case ESP_RST_SW:       return "прошивка";
+    case ESP_RST_USB:      return "usb";
+    default:               return "другое";
+  }
+}
 static bool   g_dirty = true;
 
 // ===== маски пламени из GyverLamp (повторяются каждые 16 столбцов) =====
@@ -192,8 +207,17 @@ static uint16_t pixIndex(int x, int y) {
   return y * g_w + ((g_zig && (y & 1)) ? g_w - 1 - x : x);
 }
 
+static uint16_t g_ma = 0;         // предел тока ленты, мА (MA n, 0 — без предела)
+static uint16_t g_maNow = 0;      // оценка тока последнего кадра
+
 static void show() {
-  uint8_t lv = (uint8_t)g_level;
+  uint32_t lv = (uint32_t)g_level;
+  // оценка тока: ~20 мА на канал при 255 + ~1 мА покоя на светодиод
+  uint32_t sum = 0;
+  for (int i = 0; i < g_w * g_h; i++) { uint32_t c = fb[i]; sum += ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF); }
+  uint32_t ma = sum * lv / 255 * 20 / 255 + g_n;
+  if (g_ma && ma > g_ma) { lv = lv * (g_ma - min<uint32_t>(g_n, g_ma - 1)) / (ma - g_n); ma = g_ma; }
+  g_maNow = ma;
   for (int y = 0; y < g_h; y++)
     for (int x = 0; x < g_w; x++) {
       uint16_t i = pixIndex(x, y);
@@ -215,7 +239,7 @@ static void resetFire() {
 static void saveAll() {
   prefs.putBool("on", g_on);   prefs.putUChar("bri", g_bri);  prefs.putUChar("hue", g_hue);
   prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUShort("n", g_n);
-  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip); prefs.putUChar("mode", g_mode); prefs.putUChar("fire", g_fire); prefs.putUChar("body", g_body);
+  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip); prefs.putUChar("mode", g_mode); prefs.putUChar("fire", g_fire); prefs.putUChar("body", g_body); prefs.putUShort("ma", g_ma);
 }
 
 static void applyLayout(int n, int w) {
@@ -240,14 +264,17 @@ static void showTest() {
   strip.show();
 }
 
+// коротко: в хабе info ≤ 63 байт (кириллица — 2 байта)
 static String infoLine() {
-  String s = String("уличный свет ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | N" + g_n + " " + g_w + "x" + g_h;
-  if (g_zig) s += " змейка";
-  if (g_vert) s += " столбцами";
-  if (g_flip) s += " сверху";
-  s += String(" | ") + MODE_NAME[g_mode] + " h" + g_fire + " b" + g_body;
-  if (g_test) s += " | ТЕСТ";
-  if (g_hue) s += String(" | оттенок ") + g_hue;
+  String s = String(g_on ? "ON " : "OFF ") + g_bri + " " + MODE_NAME[g_mode] + " h" + g_fire + " b" + g_body;
+  s += String(" | ") + g_n + "/" + g_w + (g_flip ? "v" : "^");
+  if (g_zig) s += "z";
+  if (g_vert) s += "c";
+  if (g_hue) s += String(" hue") + g_hue;
+  if (g_test) s += " ТЕСТ";
+  s += String(" ") + (g_maNow + 50) / 100 / 10.0f + "A";
+  if (g_ma) s += "*";
+  s += String(" | rst ") + g_rst;
   return s;
 }
 
@@ -265,6 +292,7 @@ static void handleCmd(String c) {
   else if (k == "BRI-")   g_bri = max(8, g_bri - 32);
   else if (k == "BRI")    g_bri = constrain(v, 1, 255);
   else if (k == "FIRE")   { g_fire = constrain(v, 20, 100); applyLayout(g_n, g_w); }
+  else if (k == "MA")     g_ma = constrain(v, 0, 20000);
   else if (k == "BODY")   g_body = constrain(v, 20, 150);
   else if (k == "MODE" || k == "MAGIC") {
     if (a == "+") g_mode = (g_mode + 1) % N_MODES;
@@ -284,7 +312,7 @@ static void handleCmd(String c) {
   else if (k == "N")      applyLayout(v, g_w);
   else if (k == "W")      applyLayout(g_n, v);
   else if (k == "TEST")   { g_test = !g_test; if (!g_test) resetFire(); }
-  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 MODE 0..5|+ FIRE % BODY % TEST ?")); return; }
+  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 MODE 0..5|+ FIRE % BODY % MA n TEST ?")); return; }
   saveAll();
   Serial.printf("[CMD] %s → %s\n", c.c_str(), infoLine().c_str());
   g_dirty = true;
@@ -309,8 +337,41 @@ static void wifiBegin() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 }
 
+// две точки с одним SSID: если сигнал слабый, раз в 30 с фоновый скан (огонь не замирает);
+// нашлась точка сильнее на 8 дБ — переходим на неё по BSSID
+static void roamCheck() {
+  static uint32_t lastScan = 0;
+  static bool scanning = false;
+  if (WiFi.status() != WL_CONNECTED) { scanning = false; return; }
+  if (!scanning) {
+    if (WiFi.RSSI() > -72 || millis() - lastScan < 30000) return;
+    lastScan = millis();
+    WiFi.scanNetworks(true, false, false, 120);
+    scanning = true;
+    return;
+  }
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  scanning = false;
+  if (n < 0) return;
+  int best = -1, bestRssi = -127, cur = WiFi.RSSI();
+  String curB = WiFi.BSSIDstr();
+  for (int i = 0; i < n; i++)
+    if (WiFi.SSID(i) == WIFI_SSID && WiFi.BSSIDstr(i) != curB && WiFi.RSSI(i) > bestRssi) { best = i; bestRssi = WiFi.RSSI(i); }
+  if (best >= 0 && bestRssi >= cur + 8) {
+    Serial.printf("[WiFi] перехожу на %s (%d дБм, было %s %d)\n", WiFi.BSSIDstr(best).c_str(), bestRssi, curB.c_str(), cur);
+    uint8_t bssid[6]; memcpy(bssid, WiFi.BSSID(best), 6);
+    int ch = WiFi.channel(best);
+    WiFi.scanDelete();
+    WiFi.begin(WIFI_SSID, WIFI_PASS, ch, bssid);
+    return;
+  }
+  WiFi.scanDelete();
+}
+
 static void wifiCheck() {
   static uint32_t downSince = 0;
+  roamCheck();
   if (WiFi.status() == WL_CONNECTED) { downSince = 0; return; }
   if (!downSince) { downSince = millis(); return; }
   if (millis() - downSince > 20000) {
@@ -329,7 +390,9 @@ void setup() {
   }
   Serial.begin(115200);
   delay(300);
-  Serial.println(F("\n=== Streetlight: огненный фонарь ==="));
+  esp_reset_reason_t rr = esp_reset_reason();
+  g_rst = resetName(rr);
+  Serial.printf("\n=== Streetlight: огненный фонарь === (перезагрузка: %s, код %d)\n", g_rst, (int)rr);
 
   prefs.begin("street", false);
   g_on    = prefs.getBool("on", true);
@@ -342,6 +405,7 @@ void setup() {
   g_mode  = min<uint8_t>(prefs.getUChar("mode", 5), N_MODES - 1);
   g_fire  = prefs.getUChar("fire", 65);
   g_body  = prefs.getUChar("body", 70);
+  g_ma    = prefs.getUShort("ma", 0);
   strip.begin();
   applyLayout(prefs.getUShort("n", 320), prefs.getUChar("w", 11));
   randomSeed(esp_random());
