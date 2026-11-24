@@ -20,6 +20,7 @@
  *   buttons — Вкл / Выкл / Ярче / Тусклее / Цвет ▶ (по кругу) / Огонь / Синий
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
  *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST,
+ *             FIRE n — высота пламени в % (65), BODY n — затухание кверху в % (70, меньше — плотнее),
  *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию)
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
@@ -48,7 +49,7 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define MAX_LEDS  600
 #define MAX_W     64
 #define FIRE_ROWS 8          // минимальная высота пламени (как в GyverLamp), выше — искры
-#define MAX_FIRE  40         // пламя = половина высоты, но 8..40 строк
+#define MAX_FIRE  40         // пламя = FIRE % высоты, но 8..40 строк
 #define SPARKLES  1
 #define FADE_MS   1500       // плавное включение/выключение
 
@@ -66,6 +67,8 @@ static uint8_t  g_w = 11;       // на витке
 static uint16_t g_h = 28;       // витков (из N и W)
 static bool    g_zig = false, g_vert = false, g_flip = true;
 static bool    g_test = false;
+static uint8_t g_fire = 65;      // высота пламени, % от высоты фонаря (FIRE n)
+static uint8_t g_body = 70;      // сила затухания кверху, % от маски Гайвера (BODY n, меньше — «мяснее»)
 static uint8_t g_mode = 5;       // вариант огня (MODE), 5 — радуга
 
 static uint32_t fb[MAX_LEDS + MAX_W];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
@@ -120,7 +123,7 @@ static const Pal PAL[N_MODES] = {
   {100, -12, 230,  64,  8},   // изумрудный край → жёлто-зелёная сердцевина, жёлтые искры
   {195,  12, 230, 160, 10},   // фиолетовый край → розово-малиновая сердцевина, синие искры
   {240,   6,   0,  20,  6},   // малиново-багровый край → тёмно-красная сердцевина, оранжевые искры
-  {  0,  -8, 240,   0,  0},   // радуга: весь огонь медленно проходит по кругу цветов
+  {  0,  -8,   0,   0,  0},   // радуга: весь огонь медленно проходит по кругу цветов
 };
 
 static int16_t g_driftNow = 0;
@@ -140,7 +143,7 @@ static uint32_t flameColor(uint8_t mask, uint8_t v) {
   return hsv(h, sat, v);
 }
 
-static void generateLine() { for (uint8_t x = 0; x < g_w; x++) line_[x] = random(64, 255); }
+static void generateLine() { for (uint8_t x = 0; x < g_w; x++) line_[x] = random(110, 255); }   // у Гайвера 64..255
 
 static void shiftUp() {
   for (int y = g_fh - 1; y > 0; y--)
@@ -159,7 +162,7 @@ static void drawFrame() {
     for (int x = 0; x < g_w; x++) {
       uint8_t mx = x % 16, my = y * 8 / g_fh;   // маски растянуты на высоту пламени
       if (y < g_fh) {
-        int v = ((100 - pcnt) * matrixValue[y][x] + pcnt * matrixValue[y - 1][x]) / 100 - valueMask[my][mx];
+        int v = ((100 - pcnt) * matrixValue[y][x] + pcnt * matrixValue[y - 1][x]) / 100 - valueMask[my][mx] * g_body / 100;
         fb[y * g_w + x] = flameColor(hueMask[my][mx], (uint8_t)max(0, v));
       } else if (y == g_fh && SPARKLES) {
         uint32_t below = fb[(y - 1) * g_w + x];
@@ -212,14 +215,14 @@ static void resetFire() {
 static void saveAll() {
   prefs.putBool("on", g_on);   prefs.putUChar("bri", g_bri);  prefs.putUChar("hue", g_hue);
   prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUShort("n", g_n);
-  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip); prefs.putUChar("mode", g_mode);
+  prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip); prefs.putUChar("mode", g_mode); prefs.putUChar("fire", g_fire); prefs.putUChar("body", g_body);
 }
 
 static void applyLayout(int n, int w) {
   if (n < 1 || n > MAX_LEDS || w < 1 || w > MAX_W) { Serial.println(F("? N 1..600, W 1..64")); return; }
   strip.clear(); strip.show();         // погасить старую длину целиком
   g_n = n; g_w = w; g_h = (n + w - 1) / w;
-  g_fh = constrain(g_h / 2, FIRE_ROWS, MAX_FIRE);
+  g_fh = constrain(g_h * g_fire / 100, FIRE_ROWS, MAX_FIRE);
   strip.updateLength(g_n);
   strip.clear();
   resetFire();
@@ -242,7 +245,7 @@ static String infoLine() {
   if (g_zig) s += " змейка";
   if (g_vert) s += " столбцами";
   if (g_flip) s += " сверху";
-  s += String(" | ") + MODE_NAME[g_mode];
+  s += String(" | ") + MODE_NAME[g_mode] + " h" + g_fire + " b" + g_body;
   if (g_test) s += " | ТЕСТ";
   if (g_hue) s += String(" | оттенок ") + g_hue;
   return s;
@@ -261,6 +264,8 @@ static void handleCmd(String c) {
   else if (k == "BRI+")   { g_bri = min(255, g_bri + 32); g_on = true; }
   else if (k == "BRI-")   g_bri = max(8, g_bri - 32);
   else if (k == "BRI")    g_bri = constrain(v, 1, 255);
+  else if (k == "FIRE")   { g_fire = constrain(v, 20, 100); applyLayout(g_n, g_w); }
+  else if (k == "BODY")   g_body = constrain(v, 20, 150);
   else if (k == "MODE" || k == "MAGIC") {
     if (a == "+") g_mode = (g_mode + 1) % N_MODES;
     else if (v >= 0 && v < N_MODES) g_mode = v;
@@ -279,7 +284,7 @@ static void handleCmd(String c) {
   else if (k == "N")      applyLayout(v, g_w);
   else if (k == "W")      applyLayout(g_n, v);
   else if (k == "TEST")   { g_test = !g_test; if (!g_test) resetFire(); }
-  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 MODE 0..5|+ TEST ?")); return; }
+  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 MODE 0..5|+ FIRE % BODY % TEST ?")); return; }
   saveAll();
   Serial.printf("[CMD] %s → %s\n", c.c_str(), infoLine().c_str());
   g_dirty = true;
@@ -335,6 +340,8 @@ void setup() {
   g_vert  = prefs.getBool("vert", false);
   g_flip  = prefs.getBool("flip", true);
   g_mode  = min<uint8_t>(prefs.getUChar("mode", 5), N_MODES - 1);
+  g_fire  = prefs.getUChar("fire", 65);
+  g_body  = prefs.getUChar("body", 70);
   strip.begin();
   applyLayout(prefs.getUShort("n", 320), prefs.getUChar("w", 11));
   randomSeed(esp_random());
