@@ -4,17 +4,22 @@
  * плавная прокрутка вверх случайной нижней строки), выше — искры, улетающие вверх.
  *
  * Подключение: DIN светодиодов → GPIO3 (через резистор 220–470 Ом), GND платы = GND блока питания светодиодов.
- * Раскладка по умолчанию — лента спиралью вокруг цилиндра: SIZE <светодиодов на витке> <витков>, без змейки, начало внизу.
- * Меняется командой с хаба / из монитора порта и запоминается:
- *   SIZE w h — размер (w*h ≤ 512), ZIG 0|1 — змейка, VERT 0|1 — лента идёт столбцами снизу вверх,
- *   FLIP 0|1 — лента начинается сверху.
+ * Раскладка по умолчанию — лента спиралью вокруг цилиндра, начало СВЕРХУ (FLIP 1), без змейки.
+ * Меняется командой с хаба / из монитора порта (UART 115200, USB) и запоминается сразу:
+ *   N n      — всего светодиодов (≤ 600), витков = n / W с округлением вверх
+ *   W n      — светодиодов на одном витке
+ *   SIZE w h — то же парой (N = w*h), ZIG 0|1 — змейка, VERT 0|1 — лента идёт столбцами,
+ *   FLIP 0|1 — 1: светодиод 0 наверху.
+ *   TEST     — режим подсчёта (повторно — назад к огню): 0-й зелёный, каждый 10-й красный, каждый 50-й синий,
+ *              последний (N-1) жёлтый, остальные тускло-белые. Подбираешь N, пока жёлтый не встанет на последний диод.
+ *   ?        — текущие настройки.
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «уличный свет ON | ярк 160 | 11x18»
+ *   info    — «уличный свет ON | ярк 160 | N300 11x28 сверху»
  *   buttons — Вкл / Выкл / Ярче / Тусклее
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
- *             SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1
+ *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -39,7 +44,7 @@ static const char*    HUB_HOST      = "quest-hub.local";
 static const uint16_t HUB_MQTT_PORT = 1883;
 
 #define LED_PIN   3
-#define MAX_LEDS  512
+#define MAX_LEDS  600
 #define MAX_W     64
 #define FIRE_ROWS 8          // высота самого пламени (как в GyverLamp), выше — искры
 #define SPARKLES  1
@@ -54,10 +59,13 @@ static bool    g_on    = true;
 static uint8_t g_bri   = 160;
 static uint8_t g_hue   = 0;     // сдвиг оттенка: 0 — красно-оранжевый, ~20 — оранжево-жёлтый
 static uint8_t g_speed = 20;    // мс на кадр
-static uint8_t g_w = 11, g_h = 18;
-static bool    g_zig = false, g_vert = false, g_flip = false;
+static uint16_t g_n = 300;      // всего светодиодов
+static uint8_t  g_w = 11;       // на витке
+static uint16_t g_h = 28;       // витков (из N и W)
+static bool    g_zig = false, g_vert = false, g_flip = true;
+static bool    g_test = false;
 
-static uint32_t fb[MAX_LEDS];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
+static uint32_t fb[MAX_LEDS + MAX_W];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
 static uint8_t  matrixValue[FIRE_ROWS][MAX_W];
 static uint8_t  line_[MAX_W];
 static int      pcnt = 0;
@@ -88,7 +96,7 @@ static const uint8_t hueMask[8][16] = {
   {0 , 0 , 0 , 1 , 1 , 0 , 0 , 0 , 0 , 0 , 0 , 1 , 1 , 0 , 0 , 0 }
 };
 
-static inline uint16_t nLeds() { return (uint16_t)g_w * g_h; }
+static inline uint16_t nLeds() { return g_n; }
 
 // оттенок в шкале FastLED (32 — оранжевый, 64 — жёлтый) → 16-битный оттенок Adafruit
 static uint32_t hsv(uint8_t h, uint8_t v) {
@@ -132,7 +140,7 @@ static void fireTick() {
 }
 
 // логическая точка (x, y снизу) → номер светодиода
-static uint16_t pixIndex(uint8_t x, uint8_t y) {
+static uint16_t pixIndex(int x, int y) {
   if (g_flip) y = g_h - 1 - y;
   if (g_vert) return x * g_h + ((g_zig && (x & 1)) ? g_h - 1 - y : y);
   return y * g_w + ((g_zig && (y & 1)) ? g_w - 1 - x : x);
@@ -140,11 +148,13 @@ static uint16_t pixIndex(uint8_t x, uint8_t y) {
 
 static void show() {
   uint8_t lv = (uint8_t)g_level;
-  for (uint8_t y = 0; y < g_h; y++)
-    for (uint8_t x = 0; x < g_w; x++) {
+  for (int y = 0; y < g_h; y++)
+    for (int x = 0; x < g_w; x++) {
+      uint16_t i = pixIndex(x, y);
+      if (i >= g_n) continue;                    // неполный последний виток
       uint32_t c = fb[y * g_w + x];
       uint8_t r = ((c >> 16) & 0xFF) * lv / 255, g = ((c >> 8) & 0xFF) * lv / 255, b = (c & 0xFF) * lv / 255;
-      strip.setPixelColor(pixIndex(x, y), r, g, b);
+      strip.setPixelColor(i, r, g, b);
     }
   strip.show();
 }
@@ -158,23 +168,37 @@ static void resetFire() {
 
 static void saveAll() {
   prefs.putBool("on", g_on);   prefs.putUChar("bri", g_bri);  prefs.putUChar("hue", g_hue);
-  prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUChar("h", g_h);
+  prefs.putUChar("spd", g_speed); prefs.putUChar("w", g_w);   prefs.putUShort("n", g_n);
   prefs.putBool("zig", g_zig); prefs.putBool("vert", g_vert); prefs.putBool("flip", g_flip);
 }
 
-static void applySize(int w, int h) {
-  if (w < 1 || h < 1 || w > MAX_W || w * h > MAX_LEDS) { Serial.println(F("? SIZE: w ≤ 64, w*h ≤ 512")); return; }
+static void applyLayout(int n, int w) {
+  if (n < 1 || n > MAX_LEDS || w < 1 || w > MAX_W) { Serial.println(F("? N 1..600, W 1..64")); return; }
   strip.clear(); strip.show();         // погасить старую длину целиком
-  g_w = w; g_h = h;
-  strip.updateLength(nLeds());
+  g_n = n; g_w = w; g_h = (n + w - 1) / w;
+  strip.updateLength(g_n);
+  strip.clear();
   resetFire();
 }
 
+static void showTest() {
+  for (uint16_t i = 0; i < g_n; i++) {
+    uint32_t c = strip.Color(8, 8, 8);
+    if (i % 50 == 0)      c = strip.Color(0, 0, 120);
+    else if (i % 10 == 0) c = strip.Color(120, 0, 0);
+    if (i == 0)           c = strip.Color(0, 120, 0);
+    if (i == g_n - 1)     c = strip.Color(120, 100, 0);
+    strip.setPixelColor(i, c);
+  }
+  strip.show();
+}
+
 static String infoLine() {
-  String s = String("уличный свет ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | " + g_w + "x" + g_h;
+  String s = String("уличный свет ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | N" + g_n + " " + g_w + "x" + g_h;
   if (g_zig) s += " змейка";
   if (g_vert) s += " столбцами";
   if (g_flip) s += " сверху";
+  if (g_test) s += " | ТЕСТ";
   if (g_hue) s += String(" | оттенок ") + g_hue;
   return s;
 }
@@ -200,8 +224,13 @@ static void handleCmd(String c) {
   else if (k == "SIZE") {
     int sp2 = a.indexOf(' ');
     if (sp2 < 0) { Serial.println(F("? SIZE w h")); return; }
-    applySize(a.substring(0, sp2).toInt(), a.substring(sp2 + 1).toInt());
-  } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1")); return; }
+    int w = a.substring(0, sp2).toInt();
+    applyLayout(w * a.substring(sp2 + 1).toInt(), w);
+  }
+  else if (k == "N")      applyLayout(v, g_w);
+  else if (k == "W")      applyLayout(g_n, v);
+  else if (k == "TEST")   { g_test = !g_test; if (!g_test) resetFire(); }
+  else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 TEST ?")); return; }
   saveAll();
   Serial.printf("[CMD] %s → %s\n", c.c_str(), infoLine().c_str());
   g_dirty = true;
@@ -255,10 +284,9 @@ void setup() {
   g_speed = prefs.getUChar("spd", 20);
   g_zig   = prefs.getBool("zig", false);
   g_vert  = prefs.getBool("vert", false);
-  g_flip  = prefs.getBool("flip", false);
+  g_flip  = prefs.getBool("flip", true);
   strip.begin();
-  applySize(prefs.getUChar("w", 11), prefs.getUChar("h", 18));
-  if (nLeds() == 0 || nLeds() > MAX_LEDS) applySize(16, 16);
+  applyLayout(prefs.getUShort("n", 300), prefs.getUChar("w", 11));
   randomSeed(esp_random());
   Serial.println(infoLine());
 
@@ -307,7 +335,8 @@ void loop() {
   static bool dark = false;
   if (now - lastFrame >= g_speed) {
     lastFrame = now;
-    if (g_level > 0) { fireTick(); show(); dark = false; }
+    if (g_test) { showTest(); dark = false; }
+    else if (g_level > 0) { fireTick(); show(); dark = false; }
     else if (!dark) { strip.clear(); strip.show(); dark = true; }
   }
 
