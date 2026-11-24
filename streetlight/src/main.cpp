@@ -10,7 +10,7 @@
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «огонь ON | ярк 160 | 16x16 змейка»
+ *   info    — «уличный свет ON | ярк 160 | 16x16 змейка»
  *   buttons — Вкл / Выкл / Ярче / Тусклее
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
  *             SIZE w h, ZIG 0|1, VERT 0|1
@@ -169,7 +169,7 @@ static void applySize(int w, int h) {
 }
 
 static String infoLine() {
-  String s = String("огонь ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | " + g_w + "x" + g_h;
+  String s = String("уличный свет ") + (g_on ? "ON" : "OFF") + " | ярк " + g_bri + " | " + g_w + "x" + g_h;
   if (g_zig) s += " змейка";
   if (g_vert) s += " столбцами";
   if (g_hue) s += String(" | оттенок ") + g_hue;
