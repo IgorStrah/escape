@@ -16,11 +16,11 @@
  *
  * Хаб: quest/power/streetlight/  (вкладка «Power» → «уличный свет»)
  *   state   — ON / OFF
- *   info    — «уличный свет ON | ярк 255 | N320 11x30 сверху | синий»
+ *   info    — «уличный свет ON | ярк 255 | N320 11x30 сверху | радуга»
  *   buttons — Вкл / Выкл / Ярче / Тусклее / Цвет ▶ (по кругу) / Огонь / Синий
  *   cmd     — ON, OFF, TOGGLE, BRI n (1..255), BRI+, BRI-, HUE n (оттенок 0..40), SPEED n (мс на кадр),
  *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST,
- *             MODE n|+ — вариант: 0 огонь, 1 синий (по умолчанию), 2 зелёный, 3 фиолет, 4 адский, 5 радуга
+ *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию)
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -66,7 +66,7 @@ static uint8_t  g_w = 11;       // на витке
 static uint16_t g_h = 28;       // витков (из N и W)
 static bool    g_zig = false, g_vert = false, g_flip = true;
 static bool    g_test = false;
-static uint8_t g_mode = 1;       // вариант огня (MODE), 1 — синий магический
+static uint8_t g_mode = 5;       // вариант огня (MODE), 5 — радуга
 
 static uint32_t fb[MAX_LEDS + MAX_W];   // кадр в полной яркости, индекс y*W+x (y=0 — низ)
 static uint8_t  matrixValue[MAX_FIRE][MAX_W];
@@ -334,7 +334,7 @@ void setup() {
   g_zig   = prefs.getBool("zig", false);
   g_vert  = prefs.getBool("vert", false);
   g_flip  = prefs.getBool("flip", true);
-  g_mode  = min<uint8_t>(prefs.getUChar("mode", 1), N_MODES - 1);
+  g_mode  = min<uint8_t>(prefs.getUChar("mode", 5), N_MODES - 1);
   strip.begin();
   applyLayout(prefs.getUShort("n", 320), prefs.getUChar("w", 11));
   randomSeed(esp_random());
