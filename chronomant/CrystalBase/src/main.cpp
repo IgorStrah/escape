@@ -17,6 +17,10 @@
  *   D семя приняло цвет — короткая вспышка всеми, дальше 1-е яйцо пульсирует им 0..20 %
  *   E поставили с цветом — яйца цветом на PULSE hi; одновременно дышат 2 случайных яйца
  *     (каждое: hi → lo → hi за BREATH мс, плавно), остальные ровно
+ *   F поставили с СИНИМ — бегущая волна синего по яйцам 1→6 за WAVE мс (6000), внахлёст:
+ *     яйцо разгорается за U, гаснет за 2U, следующее стартует, когда предыдущее на пике.
+ *     Когда последнее погасло на 20 % — Пентаграмме «UV FADE 1000» (УФ плавно за 1 с).
+ *     После волны яйца тёмные. Сняли семя — Пентаграмме «UV 0».
  * (ниже — старое описание:) В AUTO лента горит цветом семени, пока семя
  * стоит; сняли — тем же цветом на LOW % (3, символически). Цвет семя шлёт один раз,
  * когда его ставят на зарядку. Состояние — quest/chronomage/crbase/seed (ON/OFF, retained).
@@ -40,6 +44,7 @@
  *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей, EGGS концы яиц (7 14 22 30 37 45),
  *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
  *           LOW % (сколько цвета оставить, когда семя сняли),
+ *           WAVE мс — длительность синей волны (6000), REWAVE — прогнать волну ещё раз,
  *           PULSE lo hi [ед/с] — дыхание (185 250 5; ровно — PULSE 250 250),
  *           T0H / T1H — длительность «0»/«1» ×50 нс (5 / 12 — WS2811; WS2812B — 8 / 16),
  *           NOWIFI с — Wi-Fi выключен на N с, лента в TEST (мигает ли без Wi-Fi), потом перезагрузка
@@ -74,6 +79,7 @@ static bool g_ota_pending = false;
 #define T_CRYSTAL    "quest/chronomage/seed/color"     // цвет, который поймало семя
 #define T_HUE        "quest/chronomage/seed/hue"       // цвет, который семя держит сейчас (0,0,0 — нет)
 #define T_PHASE      "quest/chronomage/seed/phase"     // NOTE <цвет> — семя принимает свет, IDLE
+#define T_PENTA_CMD  "quest/chronomage/pentagram/cmd"  // УФ-свет на Пентаграмме
 
 static const char*    WIFI_SSID     = "weasgley";
 static const char*    WIFI_PASS     = "weasgley123";
@@ -154,6 +160,12 @@ static const float EGG1_IDLE[3] = {0.25f * 13, 0.55f * 13, 13};   // A: 1-е я�
 #define CALL_MAX   0.20f                              // D: 1-е яйцо пульсирует 0..20 %
 #define CALL_S     4.0f
 static bool hasHue() { return g_hue[0] + g_hue[1] + g_hue[2] > 0; }
+static bool hueBlue() { return g_hue[2] >= 100 && g_hue[2] > 2 * max(g_hue[0], g_hue[1]); }
+// F: волна синего + УФ
+static int      g_waveMs = 6000;                      // WAVE мс, помнится (NVS "wave")
+static uint32_t g_waveT0 = 0;                         // 0 — волны не было с тех пор, как поставили
+static bool     g_uvSent = false;                     // УФ уже включили
+static float smooth01(float x) { x = constrain(x, 0.0f, 1.0f); return x * x * (3 - 2 * x); }
 static void parseRGB(const String& p, uint8_t out[3]) {
   int r, g, b;
   if (sscanf(p.c_str(), "%d,%d,%d", &r, &g, &b) == 3) { out[0] = constrain(r, 0, 255); out[1] = constrain(g, 0, 255); out[2] = constrain(b, 0, 255); }
@@ -331,8 +343,27 @@ static void frame() {
     bool flash = g_flashT0 && now - g_flashT0 < FLASH_MS;
     static uint32_t lastFlick = 0; static float flick[MAX_SEG];
     if (now - lastFlick > 90) { lastFlick = now; for (int e = 0; e < MAX_SEG; e++) flick[e] = random(0, 100) < 35 ? random(2, 9) / 100.0f : 0; }
+    // F: синее семя — волна, потом темно, УФ на Пентаграмме
+    if (!g_seed) {
+      g_waveT0 = 0;
+      if (g_uvSent) { g_uvSent = false; mqtt.publish(T_PENTA_CMD, "UV 0"); Serial.println(F("[WAVE] семя сняли — УФ выкл")); }
+    } else if (hueBlue() && !g_waveT0) {
+      g_waveT0 = now | 1; Serial.println(F("[WAVE] синее семя — волна"));
+    }
+    bool wave = g_seed && hueBlue() && g_waveT0;
+    float U = g_waveMs / (float)(g_nseg + 2);             // шаг = разгон; гаснет 2U; всего (n-1)U + 3U
     for (int e = 0; e < g_nseg; e++) {
       float tg[3] = {0, 0, 0};
+      if (wave) {
+        float x = (now - g_waveT0) - e * U, env = 0;
+        if (x > 0 && x < U)          env = smooth01(x / U);
+        else if (x >= U && x < 3 * U) env = smooth01(1 - (x - U) / (2 * U));
+        if (e == g_nseg - 1 && x >= U && env <= 0.8f && !g_uvSent) {
+          g_uvSent = true; mqtt.publish(T_PENTA_CMD, "UV FADE 1000"); Serial.println(F("[WAVE] УФ плавно вкл"));
+        }
+        for (int c = 0; c < 3; c++) eggCur[e][c] = g_hue[c] * env * g_phi / 255.0f;   // волна — без сглаживания
+        continue;
+      }
       if (g_seed) {
         if (hasHue()) {                                         // E: цвет, дышат по два яйца
           float lvl = eggLvl[e] / 255.0f;
@@ -465,6 +496,8 @@ static void handleCmd(String s) {
     g_order = a; prefs.putString("order", g_order);
     strip.updateType(orderType(g_order));
   }
+  else if (k == "WAVE" && a.toInt() >= 500) { g_waveMs = a.toInt(); prefs.putInt("wave", g_waveMs); }
+  else if (k == "REWAVE") { g_waveT0 = 0; g_uvSent = false; mqtt.publish(T_PENTA_CMD, "UV 0"); }   // ещё раз волну (семя стоит)
   else if (k == "LEAD" && a.length()) { g_lead = constrain(a.toInt(), 0, 4); prefs.putInt("lead", g_lead); }
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
   else if (k == "EGGS") {                                     // EGGS 7 14 22 30 37 45 — концы яиц
@@ -566,6 +599,7 @@ void setup() {
   g_low   = prefs.getInt("low", g_low);
   g_work  = prefs.getInt("work", g_work);
   g_lead  = prefs.getInt("lead", g_lead);
+  g_waveMs = prefs.getInt("wave", g_waveMs);
   if (prefs.getInt("neggs", 0) > 0) {
     g_nseg = prefs.getInt("neggs", g_nseg);
     prefs.getBytes("eggs", g_segEnd, sizeof(g_segEnd));
@@ -669,6 +703,7 @@ void setup() {
       "Live:"  TOPIC_BASE "cmd:LIVE 1|"
       "Cal empty:" TOPIC_BASE "cmd:CAL EMPTY|"
       "Cal seed:"  TOPIC_BASE "cmd:CAL SEED|"
+      "Волна ещё раз:" TOPIC_BASE "cmd:REWAVE|"
       "GRB:"   TOPIC_BASE "cmd:ORDER GRB|"
       "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
       "BRG:"   TOPIC_BASE "cmd:ORDER BRG|"

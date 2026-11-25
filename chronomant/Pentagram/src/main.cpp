@@ -12,7 +12,8 @@
  *   info    — «нажаты: 1 3 5 | налив off дверь off УФ off»
  *   state   — ON, пока зажат хоть один символ
  *   buttons — Налив / Дверь / УФ вкл-выкл (проверка выходов)
- *   cmd     — POUR 0|1, DOOR 0|1, UV 0|1, ALL 0
+ *   cmd     — POUR 0|1, DOOR 0|1, UV 0|1, UV FADE мс (плавно 0→100 %), ALL 0
+ *             УФ — ШИМ 5 кГц на GPIO2; «UV FADE 1000» шлёт база кристалла после синей волны, «UV 0» — когда сняли семя
  *   touch   — при каждом изменении: строка из 6 цифр, например «101000» (символы 1 и 3 зажаты)
  * Wi-Fi weasgley, OTA chrono-pentagram / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -48,9 +49,28 @@ static String g_pendingCmd;
 static bool   g_touch[6];
 static bool   g_dirty = true;
 
-static void setOut(int i, bool on) {
+// УФ — ШИМ: плавный разгон
+#define UV_BITS  10
+#define UV_MAX   ((1 << UV_BITS) - 1)
+static float    g_uvFrom = 0, g_uvTo = 0, g_uvNow = 0;    // 0..1
+static uint32_t g_uvT0 = 0, g_uvMs = 0;
+static void uvWrite(float v) { g_uvNow = v; ledcWrite(OUT_PIN[OUT_UV], (uint32_t)(v * v * UV_MAX + 0.5f)); }   // квадрат — на глаз ровнее
+static void uvFade(float to, uint32_t ms) {
+  g_uvFrom = g_uvNow; g_uvTo = to; g_uvT0 = millis(); g_uvMs = ms;
+  if (!ms) uvWrite(to);
+  Serial.printf("[OUT] УФ → %d%% за %u мс\n", (int)(to * 100), ms);
+}
+static void uvTick() {
+  if (!g_uvMs) return;
+  float k = min(1.0f, (millis() - g_uvT0) / (float)g_uvMs);
+  uvWrite(g_uvFrom + (g_uvTo - g_uvFrom) * k);
+  if (k >= 1) g_uvMs = 0;
+}
+
+static void setOut(int i, bool on, uint32_t fadeMs = 0) {
   g_out[i] = on;
-  digitalWrite(OUT_PIN[i], on ? HIGH : LOW);
+  if (i == OUT_UV) uvFade(on ? 1 : 0, fadeMs);
+  else digitalWrite(OUT_PIN[i], on ? HIGH : LOW);
   Serial.printf("[OUT] %s %s\n", OUT_NAME[i], on ? "ВКЛ" : "выкл");
   g_dirty = true;
 }
@@ -71,9 +91,11 @@ static void handleCmd(String c) {
   c.trim(); c.toUpperCase();
   int sp = c.indexOf(' ');
   String k = sp < 0 ? c : c.substring(0, sp);
-  int v = sp < 0 ? -1 : c.substring(sp + 1).toInt();
+  String a = sp < 0 ? "" : c.substring(sp + 1);
+  int v = sp < 0 ? -1 : a.toInt();
   int idx = k == "POUR" ? OUT_POUR : k == "DOOR" ? OUT_DOOR : k == "UV" ? OUT_UV : -1;
-  if (idx >= 0) setOut(idx, v < 0 ? !g_out[idx] : v > 0);      // без числа — переключить
+  if (idx == OUT_UV && a.startsWith("FADE")) setOut(OUT_UV, true, max(0L, a.substring(4).toInt()));
+  else if (idx >= 0) setOut(idx, v < 0 ? !g_out[idx] : v > 0);      // без числа — переключить
   else if (k == "ALL") for (int i = 0; i < N_OUT; i++) setOut(i, v > 0);
   else Serial.println(F("? POUR 0|1, DOOR 0|1, UV 0|1, ALL 0"));
 }
@@ -126,6 +148,7 @@ static void wifiCheck() {
 
 void setup() {
   for (int i = 0; i < N_OUT; i++) { pinMode(OUT_PIN[i], OUTPUT); digitalWrite(OUT_PIN[i], LOW); }  // первым делом — выходы выкл
+  ledcAttach(OUT_PIN[OUT_UV], 5000, UV_BITS); ledcWrite(OUT_PIN[OUT_UV], 0);
   {
     const esp_partition_t* run = esp_ota_get_running_partition();
     esp_ota_img_states_t st;
@@ -145,7 +168,7 @@ void setup() {
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword("chrono");
-  ArduinoOTA.onStart([]() { for (int i = 0; i < N_OUT; i++) digitalWrite(OUT_PIN[i], LOW); Serial.println(F("[OTA] start")); });
+  ArduinoOTA.onStart([]() { g_uvMs = 0; uvWrite(0); for (int i = 0; i < N_OUT; i++) if (i != OUT_UV) digitalWrite(OUT_PIN[i], LOW); Serial.println(F("[OTA] start")); });
   ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", e); });
   ArduinoOTA.begin();
 
@@ -159,6 +182,7 @@ void setup() {
       "Дверь выкл:" TOPIC_BASE "cmd:DOOR 0|"
       "УФ вкл:"     TOPIC_BASE "cmd:UV 1|"
       "УФ выкл:"    TOPIC_BASE "cmd:UV 0|"
+      "УФ плавно:"  TOPIC_BASE "cmd:UV FADE 1000|"
       "Всё выкл:"   TOPIC_BASE "cmd:ALL 0", 0, true);
     g_dirty = true;
   };
@@ -173,6 +197,7 @@ void loop() {
   if (g_pendingCmd.length()) { String c = g_pendingCmd; g_pendingCmd = ""; handleCmd(c); }
   if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
   touchTick();
+  uvTick();
 
   static uint32_t lastPub = 0, lastRssi = 0;
   if (g_dirty || millis() - lastPub >= 1000) {
