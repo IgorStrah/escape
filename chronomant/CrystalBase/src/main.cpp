@@ -44,6 +44,7 @@
  *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей, EGGS концы яиц (7 14 22 30 37 45),
  *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
  *           LOW % (сколько цвета оставить, когда семя сняли),
+ *           LEADPCT % — жертвенный пиксель повторяет цвет яиц × % (3), LORDER GRB|RGB — его порядок цветов,
  *           WAVE мс — длительность синей волны (6000), REWAVE — прогнать волну ещё раз,
  *           PULSE lo hi [ед/с] — дыхание (185 250 5; ровно — PULSE 250 250),
  *           T0H / T1H — длительность «0»/«1» ×50 нс (5 / 12 — WS2811; WS2812B — 8 / 16),
@@ -192,7 +193,8 @@ static rmt_encoder_handle_t g_enc = nullptr;
 static int  g_t0h = 5, g_t1h = 12;   // ×50 нс
 #define LED_BIT 25                   // 1,25 мкс
 static String g_ledInfo = "-";
-#define LEAD_LVL 8                   // 3 % из 255
+static int  g_leadPct = 3;            // LEADPCT % — жертвенный пиксель = цвет яиц × % (NVS "leadpct")
+static bool g_leadGrb = true;         // LORDER GRB|RGB — порядок цветов жертвенного (WS2812 — GRB)
 static int  g_lead = 0;              // LEAD n — жертвенных пикселей перед яйцами (NVS "lead")
 
 static void ledEncoder() {
@@ -255,10 +257,23 @@ static void ledShow() {
   if (!g_rmt || !g_enc) return;
   rmt_transmit_config_t tc = {};
   // LEAD n: перед яйцами n «жертвенных» 5-вольтовых пикселей у самой платы — принимают 3,3 В и
-  // отдают яйцам чистые 5 В. Горят ровным белым 3 % (LEAD_LVL) — видно, что живые, и не мешают.
+  // отдают яйцам чистые 5 В. Эталон: горят тем, что сейчас на яйцах (самый яркий R, G, B среди яиц)
+  // × LEADPCT %; канал, который на яйцах горит хоть чуть-чуть, — не меньше 1.
   static uint8_t out[(MAX_PIX + 4) * 3];
   const uint8_t* px = strip.getPixels();
-  memset(out, LEAD_LVL, g_lead * 3);                         // еле светится белым — видно, что жив
+  uint8_t mx[3] = {0, 0, 0};
+  for (int i = 0; i < g_n; i++) {
+    uint32_t c = strip.getPixelColor(i);
+    uint8_t v[3] = {(uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
+    for (int j = 0; j < 3; j++) mx[j] = max(mx[j], v[j]);
+  }
+  uint8_t ld[3];
+  for (int j = 0; j < 3; j++) ld[j] = mx[j] ? max(1, (mx[j] * g_leadPct + 50) / 100) : 0;
+  for (int i = 0; i < g_lead; i++) {
+    uint8_t* o = out + i * 3;
+    if (g_leadGrb) { o[0] = ld[1]; o[1] = ld[0]; } else { o[0] = ld[0]; o[1] = ld[1]; }
+    o[2] = ld[2];
+  }
 
   memcpy(out + g_lead * 3, px, (size_t)g_n * 3);
   rmt_transmit(g_rmt, g_enc, out, (size_t)(g_n + g_lead) * 3, &tc);
@@ -498,6 +513,8 @@ static void handleCmd(String s) {
   }
   else if (k == "WAVE" && a.toInt() >= 500) { g_waveMs = a.toInt(); prefs.putInt("wave", g_waveMs); }
   else if (k == "REWAVE") { g_waveT0 = 0; g_uvSent = false; mqtt.publish(T_PENTA_CMD, "UV 0"); }   // ещё раз волну (семя стоит)
+  else if (k == "LEADPCT" && a.length()) { g_leadPct = constrain(a.toInt(), 1, 100); prefs.putInt("leadpct", g_leadPct); }
+  else if (k == "LORDER" && (a == "GRB" || a == "RGB")) { g_leadGrb = a == "GRB"; prefs.putBool("lgrb", g_leadGrb); }
   else if (k == "LEAD" && a.length()) { g_lead = constrain(a.toInt(), 0, 4); prefs.putInt("lead", g_lead); }
   else if (k == "N" && a.toInt() > 0)   { g_n = constrain(a.toInt(), 1, MAX_PIX); prefs.putInt("n", g_n); }
   else if (k == "EGGS") {                                     // EGGS 7 14 22 30 37 45 — концы яиц
@@ -599,6 +616,8 @@ void setup() {
   g_low   = prefs.getInt("low", g_low);
   g_work  = prefs.getInt("work", g_work);
   g_lead  = prefs.getInt("lead", g_lead);
+  g_leadPct = prefs.getInt("leadpct", g_leadPct);
+  g_leadGrb = prefs.getBool("lgrb", g_leadGrb);
   g_waveMs = prefs.getInt("wave", g_waveMs);
   if (prefs.getInt("neggs", 0) > 0) {
     g_nseg = prefs.getInt("neggs", g_nseg);
