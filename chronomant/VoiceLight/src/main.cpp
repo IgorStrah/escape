@@ -44,7 +44,11 @@
  *           BRI 0..255, N диодов, ORDER GRBW|RGBW|GRB|RGB|..., LIVE 0|1
  *   LISTEN AUTO|ON|OFF — AUTO: слушает только пока семя поднято со стенда (crbase/seed OFF);
  *   в info тогда SLEEP. FORCE работает всегда (для CAL семени).
- *   BANDS/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/FADE/COLORS/BRI/N/ORDER помнятся после перезагрузки.
+ *   АВТО-РЕГИСТР (REG AUTO, по умолчанию): по первым REGMS мс голоса (600) берётся медиана тона.
+ *   Ниже SPLIT Гц (170) — мужской голос, шкала BANDSM (150/210/400), выше — женский, BANDSF (190/260/400).
+ *   Решение держится, пока поют; 4 с тишины или семя вернули на стенд — следующий голос определяется заново.
+ *   REG M|F — всегда мужская/женская шкала, REG OFF — одна шкала BANDS. В info: AUTO-M / AUTO-F / AUTO-? .
+ *   BANDS/BANDSM/BANDSF/SPLIT/REG/GATE/SNR/CLEAR/HOLD/MAJ/RELEASE/FADE/COLORS/BRI/N/ORDER помнятся после перезагрузки.
  */
 #include <Arduino.h>
 #include <WiFi.h>
@@ -93,6 +97,14 @@ Preferences prefs;
 
 // ---- настройки ----
 static float  g_b1 = 180, g_b2 = 235, g_b3 = 400;   // границы диапазонов, Гц (2026-11-26: середина — мужчины до белого, женщины до красного)
+// авто-регистр: мужская / женская шкала (см. шапку)
+static float  g_bm[3] = {150, 210, 400}, g_bf[3] = {190, 260, 400};
+static float  g_split = 170;                         // медиана ниже — мужской голос
+static int    g_regMs = 600;                         // мс голоса на определение
+static int    g_regMode = 0;                         // 0 AUTO, 1 M, 2 F, 3 OFF (одна шкала BANDS)
+#define REG_RESET_MS 4000                            // столько тишины — новый человек
+static char   g_reg = '?';                           // '?' ещё не понятно, 'M', 'F'
+static float  regF[32]; static int regN = 0;
 static int    g_gate = 80;                           // мин. порог громкости (RMS отсчётов)
 static float  g_snr = 3;                             // голос громче фона во столько раз
 static float  g_clear = 0.25;                        // YIN: тон чище этого (0..1)
@@ -164,8 +176,15 @@ static Col colOfLetter(char ch) {
   return ch == 'R' ? C_RED : ch == 'G' ? C_GREEN : ch == 'B' ? C_BLUE : ch == 'W' ? C_WHITE : C_OFF;
 }
 
+static const float* curBands() {
+  static float one[3];
+  if (g_regMode == 3) { one[0] = g_b1; one[1] = g_b2; one[2] = g_b3; return one; }
+  char r = g_regMode == 1 ? 'M' : g_regMode == 2 ? 'F' : g_reg;
+  return r == 'M' ? g_bm : g_bf;                     // пока не понятно — женская (выше), не засчитываем всё равно
+}
 static Col bandOf(float f) {                          // диапазон → цвет по карте COLORS
-  int i = f < g_b1 ? 0 : f < g_b2 ? 1 : f < g_b3 ? 2 : 3;
+  const float* b = curBands();
+  int i = f < b[0] ? 0 : f < b[1] ? 1 : f < b[2] ? 2 : 3;
   return colOfLetter(g_colors[i]);
 }
 
@@ -242,13 +261,25 @@ static void micTick() {
     // считаем, в какой диапазон попал каждый кадр; диапазон, набравший MAJ % кадров
     // с тоном, и есть цвет. Скачки на октаву и плавание у границы просто проигрывают.
     uint32_t now = millis();
+    if (g_reg != '?' && (now - g_lastVoice > REG_RESET_MS || !listening())) { g_reg = '?'; regN = 0; }
     if (g_pitch > 0) {
       if (now - g_lastVoice > GAP_MS && !g_locked) { ringN = 0; g_noteT0 = now; }  // новая попытка
       g_lastVoice = now;
+      if (g_reg == '?' && regN < 32) {                 // авто-регистр: копим тон, потом медиана
+        regF[regN++] = g_pitch;
+        if (regN >= constrain(g_regMs / 32, 3, 32)) {
+          float t[32]; memcpy(t, regF, sizeof(float) * regN);
+          for (int i = 1; i < regN; i++) for (int j = i; j > 0 && t[j] < t[j - 1]; j--) { float x = t[j]; t[j] = t[j - 1]; t[j - 1] = x; }
+          float med = t[regN / 2];
+          g_reg = med < g_split ? 'M' : 'F';
+          Serial.printf("[VOICE] голос %s (медиана %.0f Гц)\n", g_reg == 'M' ? "МУЖСКОЙ" : "ЖЕНСКИЙ", med);
+          mqtt.publish(TOPIC_BASE "reg", g_reg == 'M' ? "M" : "F");
+        }
+      }
     }
     if (now - g_lastVoice <= GAP_MS || g_locked) {
-      ringB[ringI] = g_pitch > 0 ? bandOf(g_pitch) : 0;
-      ringF[ringI] = g_pitch;
+      ringB[ringI] = g_pitch > 0 ? 1 : 0;              // есть тон; диапазон считаем при голосовании —
+      ringF[ringI] = g_pitch;                          // шкала могла смениться после авто-регистра
       ringI = (ringI + 1) % RING;
       if (ringN < RING) ringN++;
     }
@@ -257,13 +288,15 @@ static void micTick() {
     int m = min(ringN, k);
     for (int j = 1; j <= m; j++) {
       int i = (ringI - j + RING) % RING;
-      cnt[ringB[i]]++; sum[ringB[i]] += ringF[i];
+      int c = ringB[i] ? bandOf(ringF[i]) : 0;
+      cnt[c]++; sum[c] += ringF[i];
     }
     int voiced = m - cnt[0], top = 1;
     for (int c = 2; c <= 4; c++) if (cnt[c] > cnt[top]) top = c;
     g_topPct = voiced ? cnt[top] * 100 / voiced : 0;
     if (cnt[top]) g_ref = sum[top] / cnt[top];
-    if (!g_locked && m >= k && voiced * 100 >= m * 60 && g_topPct >= g_maj) {
+    bool regReady = g_regMode != 0 || g_reg != '?';
+    if (!g_locked && regReady && m >= k && voiced * 100 >= m * 60 && g_topPct >= g_maj) {
       g_locked = true;
       g_lockCol = (Col)top;
       Serial.printf("[VOICE] засчитано: %.0f Гц %s, %d%% в диапазоне → %s\n",
@@ -310,7 +343,10 @@ static String infoLine() {
   int pk = g_peak > 0 ? (int)lroundf(20 * log10f(g_peak / 32767.0f)) : -99;
   g_peak = 0;
   bool clip = millis() - g_clipT < 1000 && g_clipT;
-  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d %s%d%% >%s", g_force ? "FORCE" : listening() ? "AUTO" : "SLEEP",
+  char mode[8];
+  if (g_force) strcpy(mode, "FORCE"); else if (!listening()) strcpy(mode, "SLEEP");
+  else snprintf(mode, sizeof(mode), "AUTO-%c", g_regMode == 1 ? 'M' : g_regMode == 2 ? 'F' : g_regMode == 3 ? '1' : g_reg);
+  snprintf(b, sizeof(b), "%s %.0fHz %s r%d/g%d q%.2f %s%d %s%d%% >%s", mode,
            g_pitch, noteName(g_pitch), g_rms, gate, g_clar, clip ? "CLIP" : "pk", pk,
            COL_NAME[g_topPct ? bandOf(g_ref) : C_OFF], g_topPct, COL_NAME[g_col]);
   return b;
@@ -334,6 +370,19 @@ static void handleCmd(String s) {
       prefs.putFloat("b1", g_b1); prefs.putFloat("b2", g_b2); prefs.putFloat("b3", g_b3);
     }
   }
+  else if (k == "BANDSM" || k == "BANDSF") {
+    float a1, a2, a3;
+    if (sscanf(a.c_str(), "%f %f %f", &a1, &a2, &a3) == 3 && a1 < a2 && a2 < a3) {
+      float* d = k == "BANDSM" ? g_bm : g_bf; d[0] = a1; d[1] = a2; d[2] = a3;
+      prefs.putBytes(k == "BANDSM" ? "bm" : "bf", d, sizeof(float) * 3);
+    }
+  }
+  else if (k == "SPLIT"   && v > 50) { g_split = v; prefs.putFloat("split", g_split); }
+  else if (k == "REGMS"   && v >= 100) { g_regMs = v; prefs.putInt("regms", g_regMs); }
+  else if (k == "REG") {
+    int m = a == "M" ? 1 : a == "F" ? 2 : a == "OFF" ? 3 : 0;
+    g_regMode = m; prefs.putInt("reg", m); g_reg = '?'; regN = 0;
+  }
   else if (k == "GATE"    && v >= 0) { g_gate = v;    prefs.putInt("gate", g_gate); }
   else if (k == "SNR"     && v >= 1) { g_snr = v;     prefs.putFloat("snr", g_snr); }
   else if (k == "CLEAR"   && v > 0 && v < 1) { g_clear = v; prefs.putFloat("clear", g_clear); }
@@ -352,9 +401,10 @@ static void handleCmd(String s) {
   else if (k == "LIVE")              g_live = v > 0;
   else if (k == "LISTEN")            g_listenMode = a == "ON" ? 1 : a == "OFF" ? 2 : 0;
   else { Serial.println(F("? AUTO, FORCE RED|GREEN|BLUE|WHITE|OFF, BANDS b1 b2 b3, GATE, SNR, CLEAR, HOLD, MAJ, RELEASE, FADE, COLORS RGWB, BRI, N, ORDER, LIVE 0|1")); return; }
-  char b[150];
-  snprintf(b, sizeof(b), "bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d maj%d rel%d fade%d %s bri%d n%d %s",
-           g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_maj, g_release, g_fade, g_colors.c_str(), g_bri, g_n, g_order.c_str());
+  char b[200];
+  snprintf(b, sizeof(b), "reg %s split%.0f M %.0f/%.0f/%.0f F %.0f/%.0f/%.0f | bands %.0f/%.0f/%.0f gate%d snr%.1f clr%.2f hold%d maj%d rel%d fade%d %s bri%d n%d %s",
+           g_regMode == 1 ? "M" : g_regMode == 2 ? "F" : g_regMode == 3 ? "OFF" : "AUTO", g_split,
+           g_bm[0], g_bm[1], g_bm[2], g_bf[0], g_bf[1], g_bf[2], g_b1, g_b2, g_b3, g_gate, g_snr, g_clear, g_hold, g_maj, g_release, g_fade, g_colors.c_str(), g_bri, g_n, g_order.c_str());
   Serial.printf("ok: %s\n", b);
   mqtt.publish(TOPIC_BASE "info", b);
 }
@@ -405,6 +455,11 @@ void setup() {
   g_b1      = prefs.getFloat("b1", g_b1);
   g_b2      = prefs.getFloat("b2", g_b2);
   g_b3      = prefs.getFloat("b3", g_b3);
+  prefs.getBytes("bm", g_bm, sizeof(g_bm));
+  prefs.getBytes("bf", g_bf, sizeof(g_bf));
+  g_split   = prefs.getFloat("split", g_split);
+  g_regMs   = prefs.getInt("regms", g_regMs);
+  g_regMode = prefs.getInt("reg", g_regMode);
   g_gate    = prefs.getInt("gate", g_gate);
   g_snr     = prefs.getFloat("snr", g_snr);
   g_clear   = prefs.getFloat("clear", g_clear);
