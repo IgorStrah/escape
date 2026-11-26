@@ -312,7 +312,16 @@ static void ota_confirm_or_rollback() {
 }
 
 // hue — цвет, который семя держит сейчас (для подсказок базы), retained; phase — принимает ли свет
+// Цвет, который семя держит, помнится в NVS ("held"): после перезагрузки — приветствие как
+// обычно, потом семя возвращается в этот цвет. Сбросить — только с хаба (STANDBY / OFF).
+static bool    g_restore = false;
+static uint8_t g_held[3];
+static void saveHeld(const uint8_t* c) {
+  uint8_t z[3] = {0, 0, 0};
+  prefs.putBytes("held", c ? c : z, 3);
+}
 static void publishHue(const uint8_t* c) {
+  saveHeld(c);
   char b[16];
   if (c) snprintf(b, sizeof(b), "%u,%u,%u", c[0], c[1], c[2]); else snprintf(b, sizeof(b), "0,0,0");
   mqtt.publish(TOPIC_BASE "hue", b, 0, true);
@@ -412,6 +421,7 @@ static void onSample() {
   }
   Serial.printf("[SEED] принят %s → %u,%u,%u\n", nameOf(avg), to[0], to[1], to[2]);
   startFade(to);
+  saveHeld(to);                                               // помнить и после перезагрузки
 }
 
 // ---------- нота от светильника ----------
@@ -703,11 +713,16 @@ void setup() {
     failAndSleep(why);                                        // не возвращается
   }
 
-  g_diag = "OK: Wi-Fi " + String(WiFi.RSSI()) + " dBm, хаб, датчик ID 0x" + String(g_apdsId, HEX);
+  static const char* RR[] = {"?", "питание", "внеш", "прог", "сбой", "wdt-int", "wdt-task", "wdt", "сон", "просадка", "sdio"};
+  int rr = (int)esp_reset_reason();
+  g_diag = "OK: Wi-Fi " + String(WiFi.RSSI()) + " dBm, хаб, датчик ID 0x" + String(g_apdsId, HEX) +
+           ", старт: " + (rr >= 0 && rr <= 10 ? RR[rr] : "?");
   Serial.printf("[SEED] %s — белый 15 с\n", g_diag.c_str());
   mqtt.publish(TOPIC_BASE "diag", g_diag.c_str(), 0, true);
-  mqtt.publish(TOPIC_BASE "color", "0,0,0", 0, true);
-  publishHue(nullptr); publishPhase("IDLE");
+  g_restore = prefs.getBytes("held", g_held, 3) == 3 && g_held[0] + g_held[1] + g_held[2] > 0;
+  if (g_restore) Serial.printf("[SEED] помню цвет %u,%u,%u — верну после приветствия\n", g_held[0], g_held[1], g_held[2]);
+  else { mqtt.publish(TOPIC_BASE "color", "0,0,0", 0, true); publishHue(nullptr); }
+  publishPhase("IDLE");
   mqtt.publish(TOPIC_BASE "buttons",
     "Standby:" TOPIC_BASE "cmd:STANDBY|"
     "Off:"     TOPIC_BASE "cmd:OFF|"
@@ -743,6 +758,14 @@ void loop() {
   if (g_state == S_HELLO && millis() - g_stateT0 > HELLO_MS + HELLO_FADE_MS) {
     g_state = S_STANDBY;                                      // сразу дежурный тусклый свет — семя видно
     Serial.println(F("[SEED] приветствие окончено — дежурный свет"));
+    if (g_restore) {                                          // перезагрузились с цветом — возвращаемся в него
+      g_restore = false;
+      cur[0] = cur[1] = cur[2] = 0; g_hasColor = true;
+      startFade(g_held);
+      publishHue(g_held);
+      g_pubPending = true;                                    // «весь свет» получит, как обычно, на зарядке
+      Serial.printf("[SEED] вернул цвет %u,%u,%u\n", g_held[0], g_held[1], g_held[2]);
+    }
   }
 
   static uint32_t lastSample = 0, lastFrame = 0;
