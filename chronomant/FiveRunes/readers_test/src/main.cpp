@@ -1,6 +1,6 @@
 // Тест стендов «5 рун»: считыватели PN532 на каналах мультиплексора TCA9548A, сервы стрелок на PCA9685,
 // фотодатчики «нуля» стрелок. Всё видно в мониторе и на хабе (runes/room1).
-// Стенд N: считыватель — канал N мультиплексора, серва — канал N PCA9685, датчик — SENSOR_PIN[N].
+// Стенд N: считыватель — канал READER_MUX[N] мультиплексора, серва — канал N PCA9685, датчик — SENSOR_PIN[N].
 // Библиотеки: Adafruit PN532, Adafruit PWM Servo Driver, TCA9548 (Rob Tillaart), PicoMQTT.
 //
 // Опрос карт — по одному считывателю, по очереди, без пауз. Каждая команда PN532 доходит до конца
@@ -64,6 +64,9 @@ const int SCL_PIN = 5;
 const int CHANNELS = 8;                 // каналы мультиплексора и PCA9685 0..7
 // фотодатчик стрелки каждого стенда (-1 — нет). Стенд 2 — GPIO0, как в основной прошивке.
 const int SENSOR_PIN[CHANNELS] = { 1, 3, 0, 6, 7, -1, -1, -1 };
+// Канал мультиплексора для считывателя стенда N (если канал мукса сдохнет — переставить здесь).
+const int READER_MUX[CHANNELS] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+int watchCh = 4;                         // watch K: раз в секунду проверять считыватель стенда K, писать «появился/пропал»; -1 — выкл
 const int SENSOR_ACTIVE = 0;            // уровень «стрелка над датчиком»
 const int STOP_US = 1500;               // серва 360°: стоп
 const int FWD_US  = 1560;               // «вперёд» без калибровки — медленно
@@ -154,33 +157,58 @@ void sendSetting(const uint8_t *cmd, uint8_t len) {
   while (Wire.available()) Wire.read();
 }
 
+void hubLog(const char *fmt, ...);
+// Настроить PN532 стенда ch (канал мукса уже выбран): true — считыватель есть и отвечает.
+bool initReader(int ch, bool quiet = false) {
+  present[ch] = false; card[ch] = ""; misses[ch] = 0;
+  Wire.beginTransmission(0x24);           // спрашиваем только адрес PN532: перебор всех адресов его вешал
+  if (Wire.endTransmission() != 0) { if (!quiet) Log.printf("канал %d (мукс %d): пусто\n", ch, READER_MUX[ch]); return false; }
+  nfc.begin();
+  uint32_t v = nfc.getFirmwareVersion();
+  if (!v) { Log.printf("канал %d (мукс %d): на 0x24 кто-то есть, но PN532 не ответил\n", ch, READER_MUX[ch]); return false; }
+  nfc.SAMConfig();
+  sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
+  sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
+  present[ch] = true;
+  Log.printf("канал %d (мукс %d): PN532, прошивка %d.%d\n", ch, READER_MUX[ch], (int)(v >> 16) & 0xFF, (int)(v >> 8) & 0xFF);
+  return true;
+}
+
 void findReaders() {
   int n = 0;
   for (int ch = 0; ch < CHANNELS; ch++) {
-    mux.selectChannel(ch);
-    present[ch] = false;
-    card[ch] = "";
-    misses[ch] = 0;
-    Wire.beginTransmission(0x24);           // спрашиваем только адрес PN532: перебор всех адресов его вешал
-    if (Wire.endTransmission() != 0) { Log.printf("канал %d: пусто\n", ch); continue; }
-    nfc.begin();
-    uint32_t v = nfc.getFirmwareVersion();
-    if (!v) { Log.printf("канал %d: на 0x24 кто-то есть, но PN532 не ответил\n", ch); continue; }
-    nfc.SAMConfig();
-    sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
-    sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
-    present[ch] = true;
-    n++;
-    Log.printf("канал %d: PN532, прошивка %d.%d\n", ch, (int)(v >> 16) & 0xFF, (int)(v >> 8) & 0xFF);
+    mux.selectChannel(READER_MUX[ch]);
+    if (initReader(ch)) n++;
   }
   mux.disableAllChannels();
   Log.printf("считывателей: %d\n", n);
   infoDirty = true;
 }
 
+// watch: отвечает ли считыватель стенда watchCh на шине. Пишем только изменения; появился — сразу настраиваем.
+int watchState = -1;                     // -1 неизвестно, 0 нет, 1 есть
+uint32_t watchSince = 0;
+void watchReader() {
+  if (watchCh < 0 || watchCh >= CHANNELS) return;
+  mux.selectChannel(READER_MUX[watchCh]);
+  Wire.beginTransmission(0x24);
+  bool ack = Wire.endTransmission() == 0;
+  bool ok = ack && (present[watchCh] || initReader(watchCh, true));
+  if (!ack) present[watchCh] = false;
+  mux.disableAllChannels();
+  int st = ok ? 1 : 0;
+  if (st != watchState) {
+    uint32_t was = (millis() - watchSince) / 1000;
+    if (watchState >= 0) hubLog("watch: стенд %d (мукс %d): %s (до этого %s %lu с)", watchCh, READER_MUX[watchCh],
+                                ok ? "PN532 ЕСТЬ" : ack ? "0x24 отвечает, PN532 нет" : "ПРОПАЛ", watchState ? "был" : "не было", (unsigned long)was);
+    else hubLog("watch: стенд %d (мукс %d): %s", watchCh, READER_MUX[watchCh], ok ? "PN532 ЕСТЬ" : "нет");
+    watchState = st; watchSince = millis(); infoDirty = true;
+  }
+}
+
 // Один считыватель: прочитать карту, сообщить, если что-то поменялось.
 void pollReader(int ch) {
-  mux.selectChannel(ch);
+  mux.selectChannel(READER_MUX[ch]);
   uint8_t uid[10], len = 0;
   uint32_t t0 = millis();
   String now = "";
@@ -316,6 +344,7 @@ void busCheck() {
 String busy = "";                       // что делает стрелка сейчас (home, edge, cal, rune K)
 String info() {
   String s = !busOk ? "I2C! " : !pcaOk ? "PCA! " : "";   // поломка — в начале, чтобы не обрезалась
+  if (watchCh >= 0) s += "м" + String(READER_MUX[watchCh]) + (watchState == 1 ? "✓ " : "✗ ");
   s += "ст" + String(selected);
   int r = handRune();
   if (r >= 0) s += " руна " + String(r);
@@ -436,6 +465,7 @@ void command(String c) {
     } else Log.println("формат: s N мкс (N 0..7, мкс 500..2500)");
   }
   else if (c == "r") findReaders();
+  else if (c.startsWith("watch")) { watchCh = c.length() > 6 ? c.substring(6).toInt() : -1; watchState = -1; hubLog("watch: %s", watchCh >= 0 ? ("стенд " + String(watchCh)).c_str() : "выкл"); }
   else Log.println("команды: st N, next, fwd, back, stop, home, edge, cal, tab, rune K, check 0|1, cards?, s N мкс, r");
   infoDirty = true;
 }
@@ -546,7 +576,7 @@ void loop() {
   }
 
   static uint32_t lastCheck = 0;
-  if (millis() - lastCheck >= 1000) { lastCheck = millis(); busCheck(); }
+  if (millis() - lastCheck >= 1000) { lastCheck = millis(); busCheck(); if (busOk) watchReader(); }
 
   static uint32_t lastInfo = 0, lastAlive = 0;
   if (infoDirty && millis() - lastInfo >= 300) {          // на хаб — при изменениях, не чаще ~3 раз в секунду
