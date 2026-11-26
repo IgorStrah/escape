@@ -16,6 +16,7 @@
 //   cal         — снять таблицу «импульс → скорость» (несколько минут, сохраняется); tab — показать
 //   rune K      — стрелку на руну K (0..9)
 //   shift D     — сдвинуть все руны на D° (плюс — вперёд по ходу стрелки), сохраняется
+//   roff K D    — поправка точки остановки руны K на D° (roff K-L D — для рун K..L), сохраняется у стенда
 //   check 0|1   — (check без числа — переключить) проверка: карту положили на считыватель выбранного стенда → стрелка едет на её руну (по умолчанию 1)
 //   cards?      — какие карты каким рунам принадлежат (в монитор, число — на хаб)
 //   learn K     — карту на считывателе выбранного стенда записать за руной K; learn без числа — за руной под стрелкой
@@ -402,6 +403,15 @@ void command(String c) {
     servoUs[selected] = H.us;
   }
   else if (c == "tab") printTable();
+  else if (c.startsWith("roff ")) {              // roff K D — руне K поправка D° (плюс — вперёд), сохраняется; roff K-L D — для рун K..L
+    int k1 = -1, k2 = -1; float d = 0;
+    if (sscanf(c.c_str() + 5, "%d-%d %f", &k1, &k2, &d) != 3) { k2 = -1; if (sscanf(c.c_str() + 5, "%d %f", &k1, &d) != 2) k1 = -1; k2 = k1; }
+    if (k1 < 0 || k2 < k1 || k2 >= SECTORS) { hubLog("roff: формат roff K D или roff K-L D (руны 0..9)"); return; }
+    for (int k = k1; k <= k2; k++) H.roff[k] = d;
+    handSave();
+    String t; for (int k = 0; k < SECTORS; k++) t += " " + String((int)H.roff[k]);
+    hubLog("roff: стенд %d, поправки рун 0..9:%s", selected, t.c_str());
+  }
   else if (c.startsWith("shift ")) {             // все руны сдвинуть на D° вперёд (стрелка вставала в начало руны)
     if (H.edge < 0) { hubLog("shift: границы не мерили — сначала edge"); return; }
     float d = c.substring(6).toFloat();

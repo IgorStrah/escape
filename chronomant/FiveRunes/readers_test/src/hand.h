@@ -29,6 +29,7 @@ struct Hand {
   float tickDeg = 3.33f;                      // на сколько градусов уходит стрелка за толчок
   float edge = -1;                            // граница секторов от нуля датчика, -1 — не мерили
   float bnd[SECTORS];                         // обученные границы секторов, <0 — по 36°
+  float roff[SECTORS] = {0};                  // поправка точки остановки для каждой руны, ° (roff K D)
   float angle = 0;                            // где стрелка сейчас (градусы вперёд от нуля датчика)
   bool  angleKnown = false;                   // был проход датчика или home/edge
   uint32_t lastUs = 0;
@@ -123,6 +124,7 @@ void handSave() {
   p.putFloat("tick", H.tickDeg);
   p.putFloat("edge", H.edge);
   p.putBytes("bnd", H.bnd, sizeof(H.bnd));
+  p.putBytes("roff", H.roff, sizeof(H.roff));
   p.end();
   Log.printf("[стрелка %d] калибровка сохранена\n", H.ch);
 }
@@ -135,6 +137,7 @@ bool handLoadFrom(const char *ns) {
     H.tickDeg = p.getFloat("tick", 3.33f);
     H.edge = p.getFloat("edge", -1);
     p.getBytes("bnd", H.bnd, sizeof(H.bnd));
+    p.getBytes("roff", H.roff, sizeof(H.roff));
   }
   p.end();
   return ok;
@@ -311,5 +314,5 @@ bool handGo(float a) {
 // rune: стрелку в середину сектора руны k
 bool handRuneGo(int k) {
   if (H.edge < 0) { Log.printf("[rune %d] границы секторов не мерили — сначала edge\n", H.ch); return false; }
-  return handGo(bndOf(k) + wrap360(bndOf(k + 1) - bndOf(k)) / 2);
+  return handGo(bndOf(k) + wrap360(bndOf(k + 1) - bndOf(k)) / 2 + H.roff[k]);
 }
