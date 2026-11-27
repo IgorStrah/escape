@@ -26,7 +26,8 @@
  *             FIRE n — высота пламени в % (65), BODY n — затухание кверху в % (70, меньше — плотнее),
  *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию),
  *               6 огонёк — статичная 8-битная картинка (SPRITE), нужна геометрия GEO 1,
- *               7 мячик — один яркий мячик скачет по кругу трубки
+ *               7 мячик — один яркий мячик скачет по кругу трубки,
+ *               8 мышь — летучая мышь машет крыльями и летает по кругу
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -131,8 +132,8 @@ static uint32_t hsv(uint8_t h, uint8_t sat, uint8_t v) {
 }
 
 // варианты огня: 0 классика, 1 синий магический, 2 зелёный ведьмин, 3 фиолетовый, 4 адский багровый, 5 радужный
-#define N_MODES 8
-static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк", "мячик"};
+#define N_MODES 9
+static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк", "мячик", "мышь"};
 struct Pal { int16_t edge; int8_t core; uint8_t white; uint8_t spark; uint8_t drift; };
 // edge — оттенок края (шкала FastLED), core — сдвиг оттенка к сердцевине на единицу hueMask (x0.1),
 // white — с какой яркости точка начинает выцветать в белый (0 — никогда), spark — оттенок особых искр, drift — размах «дыхания» оттенка
@@ -145,6 +146,7 @@ static const Pal PAL[N_MODES] = {
   {  0,  -8,   0,   0,  0},   // радуга: весь огонь медленно проходит по кругу цветов
   {  0,   0,   0,   0,  0},   // огонёк — свой рисунок (spriteTick)
   {  0,   0,   0,   0,  0},   // мячик — fliesTick
+  {  0,   0,   0,   0,  0},   // мышь — batTick
 };
 
 static int16_t g_driftNow = 0;
@@ -299,6 +301,46 @@ static void fliesTick() {
     }
   for (int i = 0; i < n; i++)
     fb[i] = ((uint32_t)acc[i * 3] << 16) | ((uint32_t)acc[i * 3 + 1] << 8) | (uint32_t)acc[i * 3 + 2];
+}
+
+// ===== MODE 8 «мышь»: летучая мышь машет крыльями и летает по кругу. Узнаётся по взмахам. =====
+// B тело, W крыло, E глаз. Кадры выровнены по ряду глаз (BAT_EYE[кадр]).
+static const char* BAT_UP[]   = {"W.......W", "WW.B.B.WW", ".WWEBEWW.", "...BBB...", "....B...."};
+static const char* BAT_MID[]  = {"...B.B...", "WWWEBEWWW", ".W.BBB.W.", "....B...."};
+static const char* BAT_DOWN[] = {"...B.B...", "..WEBEW..", ".WWBBBWW.", "WW..B..WW", "W.......W"};
+static const char* const* BAT_F[4] = {BAT_UP, BAT_MID, BAT_DOWN, BAT_MID};
+static const uint8_t BAT_H[4] = {5, 4, 5, 4}, BAT_EYE[4] = {2, 1, 1, 1};
+
+static void batTick() {
+  uint32_t now = millis();
+  static uint32_t last = now;
+  float dt = (now - last) / 1000.0f; if (dt > 0.1f) dt = 0.1f; last = now;
+  static float bx = 0, vx = 3.0f, vxT = 3.0f, yc = 9, yT = 9;
+  static uint32_t nextChange = 0;
+  if (now >= nextChange) {
+    vxT = (random(0, 5) == 0 ? -1 : 1) * (vx >= 0 ? 1 : -1) * (2.0f + frnd() * 2.5f);
+    yT = 5 + frnd() * (g_h - 10);
+    nextChange = now + 2000 + random(0, 3000);
+  }
+  vx += (vxT - vx) * fminf(1, dt * 1.5f);
+  bx += vx * dt; if (bx >= g_w) bx -= g_w; if (bx < 0) bx += g_w;
+  yc += (yT - yc) * fminf(1, dt * 0.8f);
+  int f = (now / 110) % 4;                            // взмах ~0.45 с
+  float bob = (f == 2) ? 0.6f : (f == 0) ? -0.4f : 0;  // на махе вниз чуть подлетает
+  int ey = (int)floorf(yc + bob + 0.5f);
+  int cx = (int)floorf(bx + 0.5f);
+  for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
+  const char* const* rows = BAT_F[f];
+  for (int r = 0; r < BAT_H[f]; r++) {
+    int y = ey + BAT_EYE[f] - r;                       // r=0 — верхний ряд кадра
+    if (y < 0 || y >= g_h) continue;
+    for (int c = 0; c < 9; c++) {
+      char ch = rows[r][c];
+      if (ch == '.') continue;
+      int x = ((cx + 4 - c) % g_w + g_w) % g_w;
+      fb[y * g_w + x] = ch == 'E' ? 0xFFD000 : ch == 'B' ? 0x8C28FF : 0x5014C8;
+    }
+  }
 }
 
 static void fireTick() {
@@ -582,7 +624,7 @@ static void fireTask(void*) {
     else if (g_level > target) g_level = max(target, g_level - step);
     if (g_map >= 0) { showMap(); dark = false; }
     else if (g_test) { showTest(); dark = false; }
-    else if (g_level > 0) { if (g_mode == 6) spriteTick(); else if (g_mode == 7) fliesTick(); else fireTick(); show(); dark = false; }
+    else if (g_level > 0) { if (g_mode == 6) spriteTick(); else if (g_mode == 7) fliesTick(); else if (g_mode == 8) batTick(); else fireTick(); show(); dark = false; }
     else if (!dark) { strip.clear(); strip.show(); dark = true; }
     ledUnlock();
     uint32_t used = millis() - t0;
