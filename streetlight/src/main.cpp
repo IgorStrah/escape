@@ -306,44 +306,58 @@ static void fliesTick() {
 }
 
 // ===== MODE 8 «мышь»: летучая мышь машет крыльями и летает по кругу. Узнаётся по взмахам. =====
-// B тело, W крыло, E глаз. Кадры выровнены по ряду глаз (BAT_EYE[кадр]).
-static const char* BAT_UP[]   = {"W.......W", "WW.B.B.WW", ".WWEBEWW.", "...BBB...", "....B...."};
-static const char* BAT_MID[]  = {"...B.B...", "WWWEBEWWW", ".W.BBB.W.", "....B...."};
-static const char* BAT_DOWN[] = {"...B.B...", "..WEBEW..", ".WWBBBWW.", "WW..B..WW", "W.......W"};
+// B тело, W крыло, E глаз. Кадры 11 шириной, выровнены по ряду глаз (BAT_EYE[кадр]); рисуются с поворотом (крен).
+static const char* BAT_UP[]   = {"W.........W", "WW.......WW", "WWW.B.B.WWW", ".WWWEBEWWW.", "...WBBBW...", "....BBB....", ".....B....."};
+static const char* BAT_MID[]  = {"....B.B....", "WWWWEBEWWWW", "WWWWBBBWWWW", "W.W.BBB.W.W", ".....B....."};
+static const char* BAT_DOWN[] = {"....B.B....", "...WEBEW...", "..WWBBBWW..", ".WWW.B.WWW.", "WW.......WW", "W.........W"};
 static const char* const* BAT_F[4] = {BAT_UP, BAT_MID, BAT_DOWN, BAT_MID};
-static const uint8_t BAT_H[4] = {5, 4, 5, 4}, BAT_EYE[4] = {2, 1, 1, 1};
+static const uint8_t BAT_H[4] = {7, 5, 6, 5}, BAT_EYE[4] = {3, 1, 1, 1};
+#define BAT_W 11
+
+static inline float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
 
 static void batTick(bool inv) {
   uint32_t now = millis();
   static uint32_t last = now;
   float dt = (now - last) / 1000.0f; if (dt > 0.1f) dt = 0.1f; last = now;
-  static float bx = 0, vx = 3.0f, vxT = 3.0f, yc = 9, yT = 9;
-  static uint32_t nextChange = 0;
-  if (now >= nextChange) {
-    vxT = (random(0, 5) == 0 ? -1 : 1) * (vx >= 0 ? 1 : -1) * (2.0f + frnd() * 2.5f);
-    yT = 5 + frnd() * (g_h - 10);
-    nextChange = now + 2000 + random(0, 3000);
+  static float bx = 0, vx = 3.0f, vxT = 3.0f, yc = 9, vy = 0, yT = 9, ang = 0;
+  static uint32_t nextTurn = 0, nextY = 0;
+  if (now >= nextTurn) {
+    vxT = (random(0, 5) == 0 ? -1 : 1) * (vx >= 0 ? 1 : -1) * (2.0f + frnd() * 2.0f);
+    nextTurn = now + 3000 + random(0, 3000);
   }
+  if (now >= nextY) { yT = 5 + frnd() * (g_h - 10); nextY = now + 1200 + random(0, 1300); }   // наискосок вверх-вниз
   vx += (vxT - vx) * fminf(1, dt * 1.5f);
   bx += vx * dt; if (bx >= g_w) bx -= g_w; if (bx < 0) bx += g_w;
-  yc += (yT - yc) * fminf(1, dt * 0.8f);
+  vy += (clampf((yT - yc) * 1.5f, -4, 4) - vy) * fminf(1, dt * 3);
+  yc += vy * dt;
+  // крен: вперёд по ходу (~25°) + сильнее на подъёме/спуске. Столбцы растут влево, поэтому «вправо» = vx < 0.
+  float dir = vx < 0 ? 1.0f : -1.0f;
+  float angT = clampf(dir * 0.45f - dir * vy * 0.12f, -0.8f, 0.8f);
+  ang += (angT - ang) * fminf(1, dt * 4);
+  float ca = cosf(ang), sa = sinf(ang);
+
   int f = (now / 110) % 4;                            // взмах ~0.45 с
-  float bob = (f == 2) ? 0.6f : (f == 0) ? -0.4f : 0;  // на махе вниз чуть подлетает
-  int ey = (int)floorf(yc + bob + 0.5f);
-  int cx = (int)floorf(bx + 0.5f);
+  float bob = (f == 2) ? 0.6f : (f == 0) ? -0.4f : 0;
+  float ey = yc + bob;
   if (inv) {                                           // выворотка: всё переливается, мышь — тень
     for (int y = 0; y < g_h; y++)
       for (int x = 0; x < g_w; x++)
         fb[y * g_w + x] = Adafruit_NeoPixel::ColorHSV((uint16_t)(now * 6 + x * 4096 + y * 1500), 230, 200);
   } else for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
   const char* const* rows = BAT_F[f];
-  for (int r = 0; r < BAT_H[f]; r++) {
-    int y = ey + BAT_EYE[f] - r;                       // r=0 — верхний ряд кадра
+  int H = BAT_H[f], E = BAT_EYE[f];
+  for (int y = (int)ey - 8; y <= (int)ey + 8; y++) {
     if (y < 0 || y >= g_h) continue;
-    for (int c = 0; c < 9; c++) {
+    for (int dxi = -7; dxi <= 7; dxi++) {
+      float dx = dxi + (floorf(bx + 0.5f) - bx);       // смещение клетки от центра мыши
+      float u = -dx, v = y - ey;                        // u — вправо, v — вверх (как смотрим)
+      float su = u * ca + v * sa, sv = -u * sa + v * ca; // поворот обратно в рисунок
+      int c = (int)floorf(BAT_W / 2 + su + 0.5f), r = (int)floorf(E - sv + 0.5f);
+      if (c < 0 || c >= BAT_W || r < 0 || r >= H) continue;
       char ch = rows[r][c];
       if (ch == '.') continue;
-      int x = ((cx + 4 - c) % g_w + g_w) % g_w;
+      int x = (((int)floorf(bx + 0.5f) + dxi) % g_w + g_w) % g_w;
       if (inv) fb[y * g_w + x] = ch == 'E' ? 0xFFFFFF : 0;
       else fb[y * g_w + x] = ch == 'E' ? 0xFFD000 : ch == 'B' ? 0x8C28FF : 0x5014C8;
     }
