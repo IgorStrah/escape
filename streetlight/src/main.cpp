@@ -198,24 +198,43 @@ static void drawFrame() {
 }
 
 // ===== MODE 6 «огонёк»: статичная 8-битная картинка, один светодиод = одна клетка =====
-// Рисунок как видно спереди, слева направо; низ рисунка — на ряду SPR_Y (0 — нижний виток).
+// Рисунки как их видно снаружи, слева направо; низ рисунка — на ряду SPR_Y (0 — нижний виток).
 // . пусто  R красный контур  O оранжевый  Y жёлтый  K чёрный (глаза, рот — просто погашено)
-static const char* SPRITE[] = {
-  "...R...",
-  "..RR...",
-  "..ROR..",
-  ".RORR..",
-  ".ROYOR.",
-  "ROYYYOR",
-  "ROYYYOR",
-  "RYKYKYR",
-  "RYKYKYR",
-  "RYYYYYR",
-  "ROYKYOR",
-  ".ROOOR.",
-  "..RRR..",
+static const char* SPRITE_BIG[] = {      // спереди: крупный, глаза 2x2
+  "....R....",
+  "...RR....",
+  "...ROR...",
+  "..RORR...",
+  "..ROYOR..",
+  ".ROYYYOR.",
+  "ROYYYYYOR",
+  "RYKKYKKYR",
+  "RYKKYKKYR",
+  "RYYYYYYYR",
+  "RYYKKKYYR",
+  ".RYYYYYR.",
+  "..ROOOR..",
+  "...RRR...",
 };
-#define SPR_H (int)(sizeof(SPRITE) / sizeof(SPRITE[0]))
+static const char* SPRITE_SMALL[] = {    // сзади: узкий, весь на одной стороне
+  "..R..",
+  "..R..",
+  ".ROR.",
+  ".ROR.",
+  "ROYOR",
+  "RYYYR",
+  "RKYKR",
+  "RKYKR",
+  "RYYYR",
+  "RYKYR",
+  "ROYOR",
+  ".RRR.",
+};
+struct SprDef { const char* const* rows; int h; int cx; };   // cx — столбец экрана, куда встаёт середина
+static const SprDef SPRITES[] = {
+  {SPRITE_BIG,   sizeof(SPRITE_BIG) / sizeof(SPRITE_BIG[0]),     0},
+  {SPRITE_SMALL, sizeof(SPRITE_SMALL) / sizeof(SPRITE_SMALL[0]), 8},   // 8 из 16 — ровно сзади
+};
 #define SPR_Y 1
 
 static uint32_t sprColor(char c) {
@@ -230,15 +249,16 @@ static uint32_t sprColor(char c) {
 
 static void spriteTick() {
   for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
-  for (int r = 0; r < SPR_H; r++) {
-    int y = SPR_Y + (SPR_H - 1 - r);
-    if (y < 0 || y >= g_h) continue;
-    int w = strlen(SPRITE[r]);
-    for (int c = 0; c < w; c++) {
-      int x = ((w / 2 - c) % g_w + g_w) % g_w;        // столбец 0 — перед; номера растут влево
-      fb[y * g_w + x] = sprColor(SPRITE[r][c]);
+  for (const SprDef& d : SPRITES)
+    for (int r = 0; r < d.h; r++) {
+      int y = SPR_Y + (d.h - 1 - r);
+      if (y < 0 || y >= g_h) continue;
+      int w = strlen(d.rows[r]);
+      for (int c = 0; c < w; c++) {
+        int x = ((d.cx + w / 2 - c) % g_w + g_w) % g_w;   // номера столбцов растут влево (если смотреть на рисунок)
+        if (d.rows[r][c] != '.') fb[y * g_w + x] = sprColor(d.rows[r][c]);
+      }
     }
-  }
 }
 
 static void fireTick() {
