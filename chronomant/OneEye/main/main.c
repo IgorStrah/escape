@@ -21,7 +21,7 @@
 //
 // Белый свет = семя с белым (seed/hue 255,255,255) стоит на стенде (crbase/seed ON). Без него глаза следят
 //   за лицом/движением, но нет ни подсветки, ни захвата; захват при белом дошёл до спирали — quest/noblink/room1/runes ON.
-// Подсветка лица (рамка вокруг камеры): GPIO14 → транзистор, ШИМ. Горит только при белом свете: сначала BLLO % (18), после первого лица или движения — BLHI % (65),
+// Подсветка лица (рамка вокруг камеры): GPIO14 → транзистор, ШИМ. Горит только при белом свете: сначала BLLO % (18), после первого лица или движения — BLHI % (85),
 //   плавно со скоростью BLSPD %/с (30: 0→60 за 2 с). Белый пропал — плавно гаснет, «поимка» сбрасывается.
 //   BL -1 — автоматика, BL 0..100 — вручную; BLINV 1 — инверсия (если транзистор открывается нулём); BLHZ — частота ШИМ.
 // Два глаза (ESP32-C3, chronomant/TwoEyes) — провод UART1: S3 GPIO21 (TX) → C3 GPIO1, S3 GPIO47 (RX) ← C3 GPIO0, GND.
@@ -164,7 +164,7 @@ static volatile int   s_cap_bad      = 0;     // битых кадров за з
 #define BL_TOPIC_HUE   "quest/chronomage/seed/hue"
 #define BL_TOPIC_SEED  "quest/chronomage/crbase/seed"   // ON — семя стоит на стенде (зарядке)
 static volatile int   s_bl_lo        = 18;    // BLLO: белый горит, лица ещё не было, %
-static volatile int   s_bl_hi        = 65;    // BLHI: после первого лица/движения, %
+static volatile int   s_bl_hi        = 85;    // BLHI: после первого лица/движения, % (2026-11-27: 85)
 static volatile int   s_bl_spd       = 30;    // BLSPD: скорость изменения, % в секунду
 static volatile int   s_bl_manual    = -1;    // BL: -1 — автоматика, 0..100 — вручную
 static volatile int   s_bl_inv       = 0;     // BLINV 1: открывается нулём
