@@ -10,6 +10,8 @@
  *   W n      — светодиодов на одном витке
  *   SIZE w h — то же парой (N = w*h), ZIG 0|1 — змейка, VERT 0|1 — лента идёт столбцами,
  *   FLIP 0|1 — 1: светодиод 0 наверху.
+ *   MAP ...  — разметка камерой (map_scan.py): MAP ALL | MAP BIT k [INV] | MAP PIX i | MAP COL x | MAP ROW y | MAP V n | MAP OFF
+ *   GEO 0|1  — 1: экран 16 x витки по снятой камерой геометрии (GEO_CROSS), 0: старая раскладка N/W
  *   TEST     — режим подсчёта (повторно — назад к огню): 0-й зелёный, каждый 10-й красный, каждый 50-й синий,
  *              последний (N-1) жёлтый, остальные тускло-белые. Подбираешь N, пока жёлтый не встанет на последний диод.
  *   ?        — текущие настройки.
@@ -200,6 +202,40 @@ static void fireTick() {
   pcnt += 30;
 }
 
+// ===== геометрия, снятая камерой (map_scan.py + map_fit.py) =====
+// Номера светодиодов (дробные), которые смотрят ровно «вперёд», по виткам сверху вниз. Витки неравные:
+// фонарь книзу шире (16.5 → 18.9 на виток). Между соседними — угол растёт равномерно.
+static const float GEO_CROSS[] = {8.8, 25.3, 41.8, 58.4, 75.1, 91.8, 108.4, 124.9, 141.5, 158.4,
+                                  175.1, 192.6, 210.9, 229.8, 248.6, 267.1, 285.6, 304.1};
+#define GEO_NC (sizeof(GEO_CROSS) / sizeof(GEO_CROSS[0]))
+#define GEO_W  16                     // точек по кругу у виртуального экрана
+static bool    g_geo = true;          // GEO 1 — рисовать по снятой геометрии, GEO 0 — по N/W
+static uint8_t geoX[MAX_LEDS], geoY[MAX_LEDS];   // для каждого светодиода — точка экрана (y=0 — низ)
+
+// «номер витка» светодиода: целое — перед цилиндра, дробная часть — доля оборота
+static float geoTurn(float i) {
+  int k = 0;
+  if (i < GEO_CROSS[0]) k = 0;
+  else if (i >= GEO_CROSS[GEO_NC - 1]) k = GEO_NC - 2;
+  else while (k < (int)GEO_NC - 2 && i >= GEO_CROSS[k + 1]) k++;
+  return k + (i - GEO_CROSS[k]) / (GEO_CROSS[k + 1] - GEO_CROSS[k]);
+}
+
+static int geoRows() {                // сколько рядов у экрана при текущем N
+  return (int)floorf(geoTurn(g_n - 1)) - (int)floorf(geoTurn(0)) + 1;
+}
+
+static void geoBuild() {
+  int top = (int)floorf(geoTurn(0));
+  for (uint16_t i = 0; i < g_n; i++) {
+    float t = geoTurn(i);
+    int row = (int)floorf(t) - top;                   // 0 — верхний ряд
+    float u = t - floorf(t);
+    geoX[i] = (uint8_t)((int)(u * GEO_W + 0.5f) % GEO_W);
+    geoY[i] = (uint8_t)(g_h - 1 - row);
+  }
+}
+
 // логическая точка (x, y снизу) → номер светодиода
 static uint16_t pixIndex(int x, int y) {
   if (g_flip) y = g_h - 1 - y;
@@ -218,6 +254,14 @@ static void show() {
   uint32_t ma = sum * lv / 255 * 20 / 255 + g_n;
   if (g_ma && ma > g_ma) { lv = lv * (g_ma - min<uint32_t>(g_n, g_ma - 1)) / (ma - g_n); ma = g_ma; }
   g_maNow = ma;
+  if (g_geo) {
+    for (uint16_t i = 0; i < g_n; i++) {
+      uint32_t c = fb[geoY[i] * g_w + geoX[i]];
+      strip.setPixelColor(i, ((c >> 16) & 0xFF) * lv / 255, ((c >> 8) & 0xFF) * lv / 255, (c & 0xFF) * lv / 255);
+    }
+    strip.show();
+    return;
+  }
   for (int y = 0; y < g_h; y++)
     for (int x = 0; x < g_w; x++) {
       uint16_t i = pixIndex(x, y);
@@ -246,10 +290,26 @@ static void applyLayout(int n, int w) {
   if (n < 1 || n > MAX_LEDS || w < 1 || w > MAX_W) { Serial.println(F("? N 1..600, W 1..64")); return; }
   strip.clear(); strip.show();         // погасить старую длину целиком
   g_n = n; g_w = w; g_h = (n + w - 1) / w;
+  if (g_geo) { g_w = GEO_W; g_h = geoRows(); geoBuild(); }
   g_fh = constrain(g_h * g_fire / 100, FIRE_ROWS, MAX_FIRE);
   strip.updateLength(g_n);
   strip.clear();
   resetFire();
+}
+
+// режим разметки камерой (MAP ...): светодиоды горят белым по шаблону, огонь стоит
+static int8_t  g_map = -1;          // -1 выкл; 0 все; 1 бит; 2 один светодиод
+static int16_t g_mapArg = 0;        // номер бита или светодиода
+static bool    g_mapInv = false;
+static uint8_t g_mapV = 40;
+
+static void showMap() {
+  for (uint16_t i = 0; i < g_n; i++) {
+    bool on = g_map == 0 || (g_map == 1 && (((i >> g_mapArg) & 1) != g_mapInv)) || (g_map == 2 && i == g_mapArg) ||
+              (g_map == 3 && geoX[i] == g_mapArg) || (g_map == 4 && geoY[i] == g_mapArg);
+    strip.setPixelColor(i, on ? strip.Color(g_mapV, g_mapV, g_mapV) : 0);
+  }
+  strip.show();
 }
 
 static void showTest() {
@@ -292,6 +352,7 @@ static void handleCmd(String c) {
   else if (k == "BRI-")   g_bri = max(8, g_bri - 32);
   else if (k == "BRI")    g_bri = constrain(v, 1, 255);
   else if (k == "FIRE")   { g_fire = constrain(v, 20, 100); applyLayout(g_n, g_w); }
+  else if (k == "GEO")    { g_geo = v > 0; applyLayout(g_n, g_geo ? GEO_W : 11); }
   else if (k == "MA")     g_ma = constrain(v, 0, 20000);
   else if (k == "BODY")   g_body = constrain(v, 20, 150);
   else if (k == "MODE" || k == "MAGIC") {
@@ -311,6 +372,19 @@ static void handleCmd(String c) {
   }
   else if (k == "N")      applyLayout(v, g_w);
   else if (k == "W")      applyLayout(g_n, v);
+  else if (k == "MAP") {           // MAP OFF | MAP ALL | MAP BIT k [INV] | MAP PIX i | MAP V n  (не сохраняется)
+    String m = a; int sp2 = m.indexOf(' ');
+    String w = sp2 < 0 ? m : m.substring(0, sp2), r = sp2 < 0 ? "" : m.substring(sp2 + 1);
+    if (w == "OFF") { g_map = -1; resetFire(); }
+    else if (w == "ALL") g_map = 0;
+    else if (w == "BIT") { g_map = 1; g_mapArg = r.toInt(); g_mapInv = r.indexOf("INV") >= 0; }
+    else if (w == "PIX") { g_map = 2; g_mapArg = r.toInt(); }
+    else if (w == "COL") { g_map = 3; g_mapArg = r.toInt(); }   // вертикальная линия экрана (0 — перед)
+    else if (w == "ROW") { g_map = 4; g_mapArg = r.toInt(); }   // кольцо экрана (0 — низ)
+    else if (w == "V")   g_mapV = constrain(r.toInt(), 1, 255);
+    Serial.printf("MAPOK %d %d %d\n", g_map, g_mapArg, g_mapInv);
+    return;
+  }
   else if (k == "TEST")   { g_test = !g_test; if (!g_test) resetFire(); }
   else if (k == "?")      { Serial.println(infoLine()); return; } else { Serial.println(F("? ON OFF TOGGLE BRI n BRI+ BRI- HUE n SPEED n N n W n SIZE w h ZIG 0|1 VERT 0|1 FLIP 0|1 MODE 0..5|+ FIRE % BODY % MA n TEST ?")); return; }
   saveAll();
@@ -398,7 +472,8 @@ static void fireTask(void*) {
     lastFade = t0;
     if (g_level < target) g_level = min(target, g_level + step);
     else if (g_level > target) g_level = max(target, g_level - step);
-    if (g_test) { showTest(); dark = false; }
+    if (g_map >= 0) { showMap(); dark = false; }
+    else if (g_test) { showTest(); dark = false; }
     else if (g_level > 0) { fireTick(); show(); dark = false; }
     else if (!dark) { strip.clear(); strip.show(); dark = true; }
     ledUnlock();
