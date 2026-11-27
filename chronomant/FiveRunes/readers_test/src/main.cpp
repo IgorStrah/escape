@@ -388,6 +388,30 @@ void command(String c) {
     pcaInit(); stopAll();
     hubLog("pca: настроил заново, PRESCALE %d, все 1500", rd(0xFE));
   }
+  else if (c == "i2c" || c.startsWith("i2c ")) {   // i2c [N] — скан шины: общие адреса + каждый канал мукса; N проходов — стабильность
+    int passes = c.length() > 4 ? max(1, (int)c.substring(4).toInt()) : 1;
+    auto ping = [](uint8_t a) { Wire.beginTransmission(a); return Wire.endTransmission() == 0; };
+    hubLog("i2c: линии в покое SDA=%d SCL=%d (должно 1 1), сервы: %d %d %d %d %d мкс", digitalRead(SDA_PIN), digitalRead(SCL_PIN),
+           servoUs[0], servoUs[1], servoUs[2], servoUs[3], servoUs[4]);
+    mux.disableAllChannels();
+    String root;
+    for (int a = 1; a < 127; a++) if (ping(a)) root += " " + String(a, HEX);
+    hubLog("i2c: без канала отвечают:%s (ждём 40 PCA, 70 мукс)", root.length() ? root.c_str() : " НИКТО");
+    int ok24[8] = {0}, errMux = 0;
+    for (int p = 0; p < passes; p++)
+      for (int ch = 0; ch < 8; ch++) {
+        if (!mux.selectChannel(ch)) { errMux++; continue; }
+        if (ping(0x24)) ok24[ch]++;
+        if (p == 0) {
+          String l;
+          for (int a = 1; a < 127; a++) if (a != 0x40 && a != 0x70 && ping(a)) l += " " + String(a, HEX);
+          hubLog("i2c: канал %d:%s", ch, l.length() ? l.c_str() : " пусто");
+        }
+      }
+    mux.disableAllChannels();
+    if (passes > 1) hubLog("i2c: %d проходов, PN532 (0x24) ответил: к0 %d к1 %d к2 %d к3 %d к4 %d | мукс не переключился %d раз",
+                           passes, ok24[0], ok24[1], ok24[2], ok24[3], ok24[4], errMux);
+  }
   else if (c == "off") {                  // снять импульс со всех серв (360° без сигнала стоят)
     for (int ch = 0; ch < 16; ch++) pca.setPWM(ch, 0, 4096);
     hubLog("off: импульс снят со всех каналов");
