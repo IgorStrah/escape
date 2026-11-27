@@ -200,49 +200,41 @@ static void drawFrame() {
 // ===== MODE 6 «огонёк»: статичная 8-битная картинка, один светодиод = одна клетка =====
 // Рисунки как их видно снаружи, слева направо; низ рисунка — на ряду SPR_Y (0 — нижний виток).
 // . пусто  R красный контур  O оранжевый  Y жёлтый  K чёрный (глаза, рот — просто погашено)
-static const char* SPRITE_BIG[] = {      // спереди: крупный, глаза 2x2
-  "....R....",
-  "...RR....",
-  "...ROR...",
-  "..RORR...",
-  "..ROYOR..",
-  ".ROYYYOR.",
-  "ROYYYYYOR",
-  "RYKKYKKYR",
-  "RYKKYKKYR",
-  "RYYYYYYYR",
-  "RYYKKKYYR",
-  ".RYYYYYR.",
-  "..ROOOR..",
-  "...RRR...",
+// Трубка рассеивает свет: тёмные детали на ярком пропадают, а яркие на тёмном читаются.
+// Поэтому тело тусклое (r/o/y — строчные = тусклые), глаза яркие (W).
+static const char* SPRITE_FRONT[] = {    // спереди: тусклый огонёк с яркими глазами
+  "...r...",
+  "..rr...",
+  "..ror..",
+  ".rorr..",
+  ".royor.",
+  "royyyor",
+  "ryWyWyr",
+  "ryWyWyr",
+  "ryyyyyr",
+  "royyyor",
+  ".rooor.",
+  "..rrr..",
 };
-static const char* SPRITE_SMALL[] = {    // сзади: узкий, весь на одной стороне
-  "..R..",
-  "..R..",
-  ".ROR.",
-  ".ROR.",
-  "ROYOR",
-  "RYYYR",
-  "RKYKR",
-  "RKYKR",
-  "RYYYR",
-  "RYKYR",
-  "ROYOR",
-  ".RRR.",
+static const char* SPRITE_BACK[] = {     // сзади: только глаза в темноте
+  "W.W",
+  "W.W",
 };
-struct SprDef { const char* const* rows; int h; int cx; };   // cx — столбец экрана, куда встаёт середина
+struct SprDef { const char* const* rows; int h; int cx; int y; };   // cx — столбец середины, y — ряд низа
 static const SprDef SPRITES[] = {
-  {SPRITE_BIG,   sizeof(SPRITE_BIG) / sizeof(SPRITE_BIG[0]),     0},
-  {SPRITE_SMALL, sizeof(SPRITE_SMALL) / sizeof(SPRITE_SMALL[0]), 8},   // 8 из 16 — ровно сзади
+  {SPRITE_FRONT, sizeof(SPRITE_FRONT) / sizeof(SPRITE_FRONT[0]), 0, 1},
+  {SPRITE_BACK,  sizeof(SPRITE_BACK) / sizeof(SPRITE_BACK[0]),   8, 9},   // 8 из 16 — ровно сзади
 };
-#define SPR_Y 1
 
 static uint32_t sprColor(char c) {
   switch (c) {
     case 'R': return 0xFF1000;
     case 'O': return 0xFF6000;
     case 'Y': return 0xFFD000;
-    case 'W': return 0xFFFFC0;
+    case 'W': return 0xFFFFFF;            // глаза — полная яркость
+    case 'r': return 0x280200;            // тусклое тело (~1/6)
+    case 'o': return 0x2C0E00;
+    case 'y': return 0x2C2000;
     default:  return 0;
   }
 }
@@ -251,7 +243,7 @@ static void spriteTick() {
   for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
   for (const SprDef& d : SPRITES)
     for (int r = 0; r < d.h; r++) {
-      int y = SPR_Y + (d.h - 1 - r);
+      int y = d.y + (d.h - 1 - r);
       if (y < 0 || y >= g_h) continue;
       int w = strlen(d.rows[r]);
       for (int c = 0; c < w; c++) {
