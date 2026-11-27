@@ -27,7 +27,8 @@
  *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию),
  *               6 огонёк — статичная 8-битная картинка (SPRITE), нужна геометрия GEO 1,
  *               7 мячик — один яркий мячик скачет по кругу трубки,
- *               8 мышь — летучая мышь машет крыльями и летает по кругу
+ *               8 мышь — летучая мышь машет крыльями и летает по кругу,
+ *               9 тень — выворотка: трубка переливается радугой, мышь тёмная (глаза светятся)
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -132,8 +133,8 @@ static uint32_t hsv(uint8_t h, uint8_t sat, uint8_t v) {
 }
 
 // варианты огня: 0 классика, 1 синий магический, 2 зелёный ведьмин, 3 фиолетовый, 4 адский багровый, 5 радужный
-#define N_MODES 9
-static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк", "мячик", "мышь"};
+#define N_MODES 10
+static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк", "мячик", "мышь", "тень"};
 struct Pal { int16_t edge; int8_t core; uint8_t white; uint8_t spark; uint8_t drift; };
 // edge — оттенок края (шкала FastLED), core — сдвиг оттенка к сердцевине на единицу hueMask (x0.1),
 // white — с какой яркости точка начинает выцветать в белый (0 — никогда), spark — оттенок особых искр, drift — размах «дыхания» оттенка
@@ -147,6 +148,7 @@ static const Pal PAL[N_MODES] = {
   {  0,   0,   0,   0,  0},   // огонёк — свой рисунок (spriteTick)
   {  0,   0,   0,   0,  0},   // мячик — fliesTick
   {  0,   0,   0,   0,  0},   // мышь — batTick
+  {  0,   0,   0,   0,  0},   // тень — batTick(inv)
 };
 
 static int16_t g_driftNow = 0;
@@ -311,7 +313,7 @@ static const char* BAT_DOWN[] = {"...B.B...", "..WEBEW..", ".WWBBBWW.", "WW..B..
 static const char* const* BAT_F[4] = {BAT_UP, BAT_MID, BAT_DOWN, BAT_MID};
 static const uint8_t BAT_H[4] = {5, 4, 5, 4}, BAT_EYE[4] = {2, 1, 1, 1};
 
-static void batTick() {
+static void batTick(bool inv) {
   uint32_t now = millis();
   static uint32_t last = now;
   float dt = (now - last) / 1000.0f; if (dt > 0.1f) dt = 0.1f; last = now;
@@ -329,7 +331,11 @@ static void batTick() {
   float bob = (f == 2) ? 0.6f : (f == 0) ? -0.4f : 0;  // на махе вниз чуть подлетает
   int ey = (int)floorf(yc + bob + 0.5f);
   int cx = (int)floorf(bx + 0.5f);
-  for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
+  if (inv) {                                           // выворотка: всё переливается, мышь — тень
+    for (int y = 0; y < g_h; y++)
+      for (int x = 0; x < g_w; x++)
+        fb[y * g_w + x] = Adafruit_NeoPixel::ColorHSV((uint16_t)(now * 6 + x * 4096 + y * 1500), 230, 200);
+  } else for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
   const char* const* rows = BAT_F[f];
   for (int r = 0; r < BAT_H[f]; r++) {
     int y = ey + BAT_EYE[f] - r;                       // r=0 — верхний ряд кадра
@@ -338,7 +344,8 @@ static void batTick() {
       char ch = rows[r][c];
       if (ch == '.') continue;
       int x = ((cx + 4 - c) % g_w + g_w) % g_w;
-      fb[y * g_w + x] = ch == 'E' ? 0xFFD000 : ch == 'B' ? 0x8C28FF : 0x5014C8;
+      if (inv) fb[y * g_w + x] = ch == 'E' ? 0xFFFFFF : 0;
+      else fb[y * g_w + x] = ch == 'E' ? 0xFFD000 : ch == 'B' ? 0x8C28FF : 0x5014C8;
     }
   }
 }
@@ -624,7 +631,7 @@ static void fireTask(void*) {
     else if (g_level > target) g_level = max(target, g_level - step);
     if (g_map >= 0) { showMap(); dark = false; }
     else if (g_test) { showTest(); dark = false; }
-    else if (g_level > 0) { if (g_mode == 6) spriteTick(); else if (g_mode == 7) fliesTick(); else if (g_mode == 8) batTick(); else fireTick(); show(); dark = false; }
+    else if (g_level > 0) { if (g_mode == 6) spriteTick(); else if (g_mode == 7) fliesTick(); else if (g_mode == 8) batTick(false); else if (g_mode == 9) batTick(true); else fireTick(); show(); dark = false; }
     else if (!dark) { strip.clear(); strip.show(); dark = true; }
     ledUnlock();
     uint32_t used = millis() - t0;
