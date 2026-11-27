@@ -66,7 +66,7 @@ const int CHANNELS = 8;                 // каналы мультиплексо
 const int SENSOR_PIN[CHANNELS] = { 1, 3, 0, 6, 7, -1, -1, -1 };
 // Канал мультиплексора для считывателя стенда N (если канал мукса сдохнет — переставить здесь).
 const int READER_MUX[CHANNELS] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-int watchCh = 4;                         // watch K: раз в секунду проверять считыватель стенда K, писать «появился/пропал»; -1 — выкл
+int watchCh = -1;                        // watch K: раз в секунду проверять считыватель стенда K, писать «появился/пропал»; -1 — выкл
 const int SENSOR_ACTIVE = 0;            // уровень «стрелка над датчиком»
 const int STOP_US = 1500;               // серва 360°: стоп
 const int FWD_US  = 1560;               // «вперёд» без калибровки — медленно
@@ -112,6 +112,7 @@ String   pendingCmd;
 // Привязку записала основная прошивка при обучении: раздел NVS "cards", ключ — UID (hex), значение — руна 0..9.
 bool checkMode = true;
 int  pendingRune = -1;                  // руна, на которую надо поехать (после круга опроса)
+int  pendingStand = -1;                 // карту положили на другой стенд — сначала переключиться на него
 
 int cardRune(const String &uid) {
   if (uid == "") return -1;
@@ -241,7 +242,11 @@ void pollReader(int ch) {
   card[ch] = now;
   int r = cardRune(now);
   if (now != "") Log.printf("           это руна %s\n", r >= 0 ? String(r).c_str() : "? (карта не обучена)");
-  if (checkMode && ch == selected && r >= 0) pendingRune = r;
+  if (checkMode && now != "") {                    // калибровка: карту положили — этот стенд, стрелка на её руну
+    if (ch != selected) pendingStand = ch;
+    pendingRune = r;                               // -1 — карта не обучена: ждём learn K
+    if (r < 0) hubLog("stand %d: card %s unknown - learn K", ch + 1, now.c_str());
+  }
   mqtt.publish(TOPIC "card", (String(ch) + " " + (now == "" ? "-" : now) + (r >= 0 ? " " + String(r) : "")).c_str());
   infoDirty = true;
 }
@@ -344,21 +349,21 @@ void busCheck() {
 String busy = "";                       // что делает стрелка сейчас (home, edge, cal, rune K)
 String info() {
   String s = !busOk ? "I2C! " : !pcaOk ? "PCA! " : "";   // поломка — в начале, чтобы не обрезалась
-  if (watchCh >= 0) s += "м" + String(READER_MUX[watchCh]) + (watchState == 1 ? "✓ " : "✗ ");
-  s += "ст" + String(selected);
+  if (watchCh >= 0) s += "r" + String(READER_MUX[watchCh]) + (watchState == 1 ? "✓ " : "✗ ");
+  s += "S" + String(selected + 1);
   int r = handRune();
-  if (r >= 0) s += " руна " + String(r);
-  s += H.angleKnown ? " · " + String((int)H.angle) + "°" : " · угол?";
+  if (r >= 0) s += " rune " + String(r);
+  s += H.angleKnown ? " · " + String((int)H.angle) + "°" : " · angle?";
   int us = servoUs[selected];
   s += busy.length() ? " " + busy : us > STOP_US ? " ⟳" : us < STOP_US ? " ⟲" : "";
   if (present[selected] && card[selected] != "") {
     int r = cardRune(card[selected]);
-    s += " | карта " + card[selected].substring(card[selected].length() - 4) + (r >= 0 ? "→" + String(r) : "→?");
+    s += " | card " + card[selected].substring(card[selected].length() - 4) + (r >= 0 ? "→" + String(r) : "→?");
   }
-  else if (present[selected]) s += " | карты нет";
-  else s += " | нет NFC";
+  else if (present[selected]) s += " | no card";
+  else s += " | no NFC";
   if (overSensor(selected)) s += " | ●";
-  s += " | " + String(cycleMs) + " мс";
+  s += " | " + String(cycleMs) + " ms";
   // хаб берёт 64 байта: длиннее — режем по границе символа (русская буква — 2 байта, значки — 3)
   int n = s.length();
   if (n > 64) { n = 64; while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--; s = s.substring(0, n); }
@@ -367,14 +372,14 @@ String info() {
 
 void publishButtons() {
   mqtt.publish(TOPIC "buttons",
-    "Стрелка вперёд:" TOPIC "cmd:fwd|"
-    "Стрелка назад:"  TOPIC "cmd:back|"
-    "Стоп:"           TOPIC "cmd:stop|"
-    "Домой:"          TOPIC "cmd:home|"
-    "Руна 0:"         TOPIC "cmd:rune 0|"
-    "Проверка вкл/выкл:" TOPIC "cmd:check|"
-    "След. стенд:"    TOPIC "cmd:next|"
-    "Записать:"       TOPIC "cmd:learn", 0, true);   // за руной под стрелкой
+    "Fwd:"          TOPIC "cmd:fwd|"
+    "Back:"         TOPIC "cmd:back|"
+    "Stop:"         TOPIC "cmd:stop|"
+    "Home:"         TOPIC "cmd:home|"
+    "-2 deg:"       TOPIC "cmd:adj -2|"
+    "+2 deg:"       TOPIC "cmd:adj 2|"
+    "Check on/off:" TOPIC "cmd:check|"
+    "Next stand:"   TOPIC "cmd:next", 0, true);
 }
 
 // ---------- команды ----------
@@ -420,7 +425,7 @@ void command(String c) {
   else if (c == "back") { setServo(selected, H.calibrated ? usFor(-140) : BACK_US); Log.printf("стенд %d: назад\n", selected); }
   else if (c == "next" || c.startsWith("st ")) {
     int n = c == "next" ? (selected + 1) % CHANNELS : c.substring(3).toInt();
-    if (n >= 0 && n < CHANNELS) { stopAll(); selected = n; handSelect(n, SENSOR_PIN[n]); }
+    if (n >= 0 && n < CHANNELS) { stopAll(); selected = n; handSelect(n, SENSOR_PIN[n]); lastRune = -1; }
   }
   else if (c == "home" || c == "edge" || c == "cal" || c.startsWith("rune ")) {
     if (SENSOR_PIN[selected] < 0) { Log.printf("стенд %d: нет датчика\n", selected); return; }
@@ -467,6 +472,12 @@ void command(String c) {
     servoUs[selected] = H.us;
   }
   else if (c == "tab") printTable();
+  else if (c.startsWith("adj ")) {               // adj D — поправка последней руны выбранного стенда +D° (вперёд), сохранить и переехать; adj K D — руны K
+    int k = lastRune; float d = 0;
+    if (sscanf(c.c_str() + 4, "%d %f", &k, &d) != 2) { k = lastRune; d = atof(c.c_str() + 4); }
+    if (k < 0 || k >= SECTORS) hubLog("adj: no rune yet - place a card first");
+    else { H.roff[k] += d; handSave(); hubLog("adj: stand %d rune %d offset %+.0f (total %+.0f)", selected + 1, k, d, H.roff[k]); command("rune " + String(k)); }
+  }
   else if (c.startsWith("roff ")) {              // roff K D — руне K поправка D° (плюс — вперёд), сохраняется; roff K-L D — для рун K..L
     int k1 = -1, k2 = -1; float d = 0;
     if (sscanf(c.c_str() + 5, "%d-%d %f", &k1, &k2, &d) != 3) { k2 = -1; if (sscanf(c.c_str() + 5, "%d %f", &k1, &d) != 2) k1 = -1; k2 = k1; }
@@ -489,7 +500,8 @@ void command(String c) {
     int r = c == "learn" ? handRune() : c.substring(6).toInt();
     if (card[selected] == "") Log.printf("стенд %d: на считывателе нет карты\n", selected);
     else if (r < 0 || r >= SECTORS) Log.println("руна под стрелкой неизвестна — сначала «Домой» или learn K");
-    else { learnCard(card[selected], r); mqtt.publish(TOPIC "card", (String(selected) + " " + card[selected] + " " + String(r)).c_str()); }
+    else { learnCard(card[selected], r); mqtt.publish(TOPIC "card", (String(selected) + " " + card[selected] + " " + String(r)).c_str());
+           if (checkMode) pendingRune = r; }
   }
   else if (c == "check" || c.startsWith("check ")) { checkMode = c == "check" ? !checkMode : c.substring(6).toInt(); Log.printf("проверка %s\n", checkMode ? "вкл" : "выкл"); }
   else if (c.startsWith("s ")) {
@@ -604,6 +616,7 @@ void loop() {
   mux.disableAllChannels();
   sensorsPoll();
   cycleMs = millis() - t0;
+  if (pendingStand >= 0) { int n = pendingStand; pendingStand = -1; command("st " + String(n)); }
   if (pendingRune >= 0) {                                 // карту положили — стрелка на её руну
     int r = pendingRune; pendingRune = -1;
     Log.printf("проверка: стенд %d → руна %d\n", selected, r);

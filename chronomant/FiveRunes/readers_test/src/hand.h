@@ -315,7 +315,12 @@ bool handGo(float a) {
 }
 
 // rune: стрелку в середину сектора руны k
+// Стрелка встаёт в НАЧАЛО руны: граница сектора + AIM_DEG + своя поправка руны (adj/roff).
+// Руна в игре «живёт» 5–10 с, пока стрелка тикает дальше, поэтому целимся в начало, а не в середину.
+const float AIM_DEG = 5;
+int lastRune = -1;                            // на какую руну стрелка ехала последней (для adj)
 bool handRuneGo(int k) {
   if (H.edge < 0) { Log.printf("[rune %d] границы секторов не мерили — сначала edge\n", H.ch); return false; }
-  return handGo(bndOf(k) + wrap360(bndOf(k + 1) - bndOf(k)) / 2 + H.roff[k]);
+  lastRune = k;
+  return handGo(bndOf(k) + AIM_DEG + H.roff[k]);
 }
