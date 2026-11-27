@@ -24,7 +24,8 @@
  *             N n, W n, SIZE w h, ZIG 0|1, VERT 0|1, FLIP 0|1, TEST,
  *             MA n — предел тока ленты в мА (0 — нет), на хабе в info оценка тока «2.3A», «*» — предел включён
  *             FIRE n — высота пламени в % (65), BODY n — затухание кверху в % (70, меньше — плотнее),
- *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию)
+ *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию),
+ *               6 огонёк — статичная 8-битная картинка (SPRITE), нужна геометрия GEO 1
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -129,8 +130,8 @@ static uint32_t hsv(uint8_t h, uint8_t sat, uint8_t v) {
 }
 
 // варианты огня: 0 классика, 1 синий магический, 2 зелёный ведьмин, 3 фиолетовый, 4 адский багровый, 5 радужный
-#define N_MODES 6
-static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга"};
+#define N_MODES 7
+static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк"};
 struct Pal { int16_t edge; int8_t core; uint8_t white; uint8_t spark; uint8_t drift; };
 // edge — оттенок края (шкала FastLED), core — сдвиг оттенка к сердцевине на единицу hueMask (x0.1),
 // white — с какой яркости точка начинает выцветать в белый (0 — никогда), spark — оттенок особых искр, drift — размах «дыхания» оттенка
@@ -141,6 +142,7 @@ static const Pal PAL[N_MODES] = {
   {195,  12, 230, 160, 10},   // фиолетовый край → розово-малиновая сердцевина, синие искры
   {240,   6,   0,  20,  6},   // малиново-багровый край → тёмно-красная сердцевина, оранжевые искры
   {  0,  -8,   0,   0,  0},   // радуга: весь огонь медленно проходит по кругу цветов
+  {  0,   0,   0,   0,  0},   // огонёк — свой рисунок (spriteTick)
 };
 
 static int16_t g_driftNow = 0;
@@ -195,6 +197,50 @@ static void drawFrame() {
   }
 }
 
+// ===== MODE 6 «огонёк»: статичная 8-битная картинка, один светодиод = одна клетка =====
+// Рисунок как видно спереди, слева направо; низ рисунка — на ряду SPR_Y (0 — нижний виток).
+// . пусто  R красный контур  O оранжевый  Y жёлтый  K чёрный (глаза, рот — просто погашено)
+static const char* SPRITE[] = {
+  "...R...",
+  "..RR...",
+  "..ROR..",
+  ".RORR..",
+  ".ROYOR.",
+  "ROYYYOR",
+  "ROYYYOR",
+  "RYKYKYR",
+  "RYKYKYR",
+  "RYYYYYR",
+  "ROYKYOR",
+  ".ROOOR.",
+  "..RRR..",
+};
+#define SPR_H (int)(sizeof(SPRITE) / sizeof(SPRITE[0]))
+#define SPR_Y 1
+
+static uint32_t sprColor(char c) {
+  switch (c) {
+    case 'R': return 0xFF1000;
+    case 'O': return 0xFF6000;
+    case 'Y': return 0xFFD000;
+    case 'W': return 0xFFFFC0;
+    default:  return 0;
+  }
+}
+
+static void spriteTick() {
+  for (int i = 0; i < g_w * g_h; i++) fb[i] = 0;
+  for (int r = 0; r < SPR_H; r++) {
+    int y = SPR_Y + (SPR_H - 1 - r);
+    if (y < 0 || y >= g_h) continue;
+    int w = strlen(SPRITE[r]);
+    for (int c = 0; c < w; c++) {
+      int x = ((w / 2 - c) % g_w + g_w) % g_w;        // столбец 0 — перед; номера растут влево
+      fb[y * g_w + x] = sprColor(SPRITE[r][c]);
+    }
+  }
+}
+
 static void fireTick() {
   driftTick();
   if (pcnt >= 100) { shiftUp(); generateLine(); pcnt = 0; }
@@ -221,17 +267,19 @@ static float geoTurn(float i) {
   return k + (i - GEO_CROSS[k]) / (GEO_CROSS[k + 1] - GEO_CROSS[k]);
 }
 
+// ряд светодиода = ближайший «перед» (round), чтобы шов спирали ушёл назад, а не резал картинку спереди
 static int geoRows() {                // сколько рядов у экрана при текущем N
-  return (int)floorf(geoTurn(g_n - 1)) - (int)floorf(geoTurn(0)) + 1;
+  return (int)floorf(geoTurn(g_n - 1) + 0.5f) - (int)floorf(geoTurn(0) + 0.5f) + 1;
 }
 
 static void geoBuild() {
-  int top = (int)floorf(geoTurn(0));
+  int top = (int)floorf(geoTurn(0) + 0.5f);
   for (uint16_t i = 0; i < g_n; i++) {
     float t = geoTurn(i);
-    int row = (int)floorf(t) - top;                   // 0 — верхний ряд
-    float u = t - floorf(t);
-    geoX[i] = (uint8_t)((int)(u * GEO_W + 0.5f) % GEO_W);
+    float rt = floorf(t + 0.5f);
+    int row = (int)rt - top;                          // 0 — верхний ряд
+    float u = t - rt;                                 // -0.5..0.5, 0 — перед
+    geoX[i] = (uint8_t)(((int)floorf(u * GEO_W + 0.5f) % GEO_W + GEO_W) % GEO_W);
     geoY[i] = (uint8_t)(g_h - 1 - row);
   }
 }
@@ -474,7 +522,7 @@ static void fireTask(void*) {
     else if (g_level > target) g_level = max(target, g_level - step);
     if (g_map >= 0) { showMap(); dark = false; }
     else if (g_test) { showTest(); dark = false; }
-    else if (g_level > 0) { fireTick(); show(); dark = false; }
+    else if (g_level > 0) { if (g_mode == 6) spriteTick(); else fireTick(); show(); dark = false; }
     else if (!dark) { strip.clear(); strip.show(); dark = true; }
     ledUnlock();
     uint32_t used = millis() - t0;
