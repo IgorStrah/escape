@@ -12,6 +12,9 @@
 #include <Preferences.h>
 
 extern Adafruit_PWMServoDriver pca;
+// 1500 = стоп: импульс снимаем совсем — у разных PCA9685 частота чуть разная, и «1500» у сервы
+// может оказаться медленным вращением. Без импульса серва 360° стоит всегда.
+inline void servoOut(int ch, int us) { if (us == 1500) pca.setPWM(ch, 0, 4096); else pca.writeMicroseconds(ch, us); }
 void idle();                                  // хаб и монитор, пока стрелка едет (определено в main.cpp)
 void hubLog(const char *fmt, ...);            // строка в монитор и на хаб (топик log)
 
@@ -75,7 +78,7 @@ bool handOver() { return H.pin >= 0 && digitalRead(H.pin) == SENSOR_ACTIVE; }
 // ---------- серва ----------
 void handUs(int us) {
   H.us = constrain(us, 500, 2500);
-  pca.writeMicroseconds(H.ch, H.us);
+  servoOut(H.ch, H.us);
 }
 
 float wrap360(float a) { a = fmodf(a, 360.0f); return a < 0 ? a + 360.0f : a; }

@@ -259,7 +259,7 @@ void pcaAllCallOff() {
 void setServo(int ch, int us) {
   servoUs[ch] = us;
   if (ch == H.ch) handUs(us);             // выбранная стрелка — через hand.h, чтобы угол считался
-  else pca.writeMicroseconds(ch, us);
+  else servoOut(ch, us);
   infoDirty = true;
 }
 
@@ -298,7 +298,7 @@ void pcaInit() {
   pca.setOscillatorFrequency(27000000);
   pca.setPWMFreq(50);
   pcaAllCallOff();                      // begin() включает ALLCALL обратно
-  for (int ch = 0; ch < CHANNELS; ch++) pca.writeMicroseconds(ch, servoUs[ch]);   // вернуть сервам их импульсы
+  for (int ch = 0; ch < CHANNELS; ch++) servoOut(ch, servoUs[ch]);   // вернуть сервам их импульсы
 }
 
 // Освободить шину: 9 тактов SCL (кто держал SDA — отпустит), потом STOP
@@ -381,6 +381,17 @@ void publishButtons() {
 void command(String c) {
   c.trim();
   if (c == "stop") { stopAll(); Log.println("все сервы стоп"); }
+  else if (c == "pca") {                  // диагностика PCA9685: регистры, потом настроить заново и стоп
+    auto rd = [](uint8_t r) -> int { Wire.beginTransmission(0x40); Wire.write(r); if (Wire.endTransmission() != 0) return -1;
+                                     return Wire.requestFrom(0x40, 1) == 1 ? Wire.read() : -1; };
+    hubLog("pca: MODE1 %02X MODE2 %02X PRESCALE %d (50 Гц ≈ 121)", rd(0x00) & 0xFF, rd(0x01) & 0xFF, rd(0xFE));
+    pcaInit(); stopAll();
+    hubLog("pca: настроил заново, PRESCALE %d, все 1500", rd(0xFE));
+  }
+  else if (c == "off") {                  // снять импульс со всех серв (360° без сигнала стоят)
+    for (int ch = 0; ch < 16; ch++) pca.setPWM(ch, 0, 4096);
+    hubLog("off: импульс снят со всех каналов");
+  }
   else if (c == "fwd")  { setServo(selected, H.calibrated ? usFor(140) : FWD_US);  Log.printf("стенд %d: вперёд\n", selected); }
   else if (c == "back") { setServo(selected, H.calibrated ? usFor(-140) : BACK_US); Log.printf("стенд %d: назад\n", selected); }
   else if (c == "next" || c.startsWith("st ")) {
