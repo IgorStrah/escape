@@ -8,6 +8,6 @@ def setc(cid, v):
     try: fcntl.ioctl(fd, VIDIOC_S_CTRL, struct.pack('Ii', cid, v)); return 'ok'
     except OSError as e: return str(e)
 if sys.argv[1] == 'auto':
-    print('auto', setc(EXPOSURE_AUTO, 3))
+    print('auto', setc(EXPOSURE_AUTO, 3), setc(EXPOSURE_AUTO, 0))
 else:
     print('manual', setc(EXPOSURE_AUTO, 1), 'exp', setc(EXPOSURE_ABS, int(sys.argv[1])), 'gain', setc(GAIN, 0))
