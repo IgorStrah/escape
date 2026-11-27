@@ -17,6 +17,9 @@
  *   Принятый цвет — семя раз в 100 мс сдвигается к нему на 5% (переход 2 с).
  *   Фильтр 2: цвет уходит платформе (quest/chronomage/seed/color, retained) только когда
  *   семя на зарядке (quest/chronomage/crbase/seed ON) — один раз при постановке.
+ * Старт: пока ищет сеть — дежурный тусклый белый (DIM %); хаб есть — белый 15 с, потом запомненный цвет
+ *   (если семя само перезагрузилось) или дежурный белый. Квест включили (quest/power/chronomant/state
+ *   OFF → ON) или кнопка «Сброс цвета» (STANDBY) — цвет забыт, дежурный белый, ждём ноту.
  * НА ЗАРЯДКЕ: ноты не ловит; с цветом — мягко пульсирует 60..100 % волной по диодам и
  *   чуть переливается в соседние оттенки (белый — только пульс); без цвета — дежурный.
  *   STANDBY/OFF (сброс) — платформе 0,0,0 сразу.
@@ -606,7 +609,7 @@ static void handleCmd(String s) {
   String a = sp < 0 ? "" : s.substring(sp + 1);
   float v = a.length() ? a.toFloat() : -1;
   if (k == "STANDBY") {                                       // дежурный свет, ловим цвет с нуля
-    g_state = S_STANDBY; g_hasColor = false; fadeStep = FADE_STEPS; same = 0;
+    g_state = S_STANDBY; g_hasColor = false; fadeStep = FADE_STEPS; same = 0; g_restore = false;
     publishColor();                                           // сброс игры — платформе 0,0,0 сразу
     publishHue(nullptr); publishPhase("IDLE");
   }
@@ -678,7 +681,7 @@ void setup() {
   }
 
   strip.begin();
-  fillRGB(0, 0, 0);
+  { uint8_t w = 255 * g_dim / 100; fillRGB(w, w, w); }        // пока ищем сеть — уже дежурный тусклый белый
 
   // 3) датчик — сразу, это быстро
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -698,6 +701,13 @@ void setup() {
     mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
     mqtt.subscribe(VOICE_TOPIC "color", [](const char* t, const char* p) { pendingVoice = p; g_voiceNow = p; g_voicePending = true; });
     mqtt.subscribe("quest/chronomage/crbase/seed", [](const char* t, const char* p) { onCharger(String(p) == "ON"); });
+    // квест включили (питание Хрономага OFF → ON) — новая игра: цвет забываем, дежурный белый
+    mqtt.subscribe("quest/power/chronomant/state", [](const char* t, const char* p) {
+      static int last = -1;                                   // -1 ещё не знаем, 0 OFF, 1 включён
+      int now = String(p) == "OFF" ? 0 : 1;
+      if (last == 0 && now == 1) { Serial.println(F("[SEED] квест включили — сброс цвета")); pendingCmd = "STANDBY"; }
+      last = now;
+    });
     mqtt.begin();
     t0 = millis();
     while (!mqtt.connected() && millis() - t0 < HUB_WAIT_MS) { mqtt.loop(); delay(20); }
@@ -724,7 +734,7 @@ void setup() {
   else { mqtt.publish(TOPIC_BASE "color", "0,0,0", 0, true); publishHue(nullptr); }
   publishPhase("IDLE");
   mqtt.publish(TOPIC_BASE "buttons",
-    "Standby:" TOPIC_BASE "cmd:STANDBY|"
+    "Сброс цвета:" TOPIC_BASE "cmd:STANDBY|"
     "Off:"     TOPIC_BASE "cmd:OFF|"
     "Live:"    TOPIC_BASE "cmd:LIVE 1|"
     "Cal:"     TOPIC_BASE "cmd:CAL|"

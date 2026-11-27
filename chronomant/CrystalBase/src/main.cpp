@@ -44,7 +44,7 @@
  *           ORDER GRB|RGB|BRG|RBG|GBR|BGR, N пикселей, EGGS концы яиц (7 14 22 30 37 45),
  *           LIVE 0|1 (ток в info 4 раза/с), CAL EMPTY / CAL SEED, ON мА, OFF мА, R Ом, ZERO,
  *           LOW % (сколько цвета оставить, когда семя сняли),
- *           LEADPCT % — жертвенный пиксель повторяет цвет яиц × % (3), LORDER GRB|RGB — его порядок цветов,
+ *           LEADPCT % — жертвенный пиксель повторяет цвет яиц × % (1), LORDER GRB|RGB — его порядок цветов,
  *           WAVE мс — длительность синей волны (6000), REWAVE — прогнать волну ещё раз,
  *           PULSE lo hi [ед/с] — дыхание (185 250 5; ровно — PULSE 250 250),
  *           T0H / T1H — длительность «0»/«1» ×50 нс (5 / 12 — WS2811; WS2812B — 8 / 16),
@@ -193,7 +193,7 @@ static rmt_encoder_handle_t g_enc = nullptr;
 static int  g_t0h = 5, g_t1h = 12;   // ×50 нс
 #define LED_BIT 25                   // 1,25 мкс
 static String g_ledInfo = "-";
-static int  g_leadPct = 3;            // LEADPCT % — жертвенный пиксель = цвет яиц × % (NVS "leadpct")
+static int  g_leadPct = 1;            // LEADPCT % — жертвенный пиксель = цвет яиц × % (NVS "leadpct")
 static bool g_leadGrb = true;         // LORDER GRB|RGB — порядок цветов жертвенного (WS2812 — GRB)
 static int  g_lead = 0;              // LEAD n — жертвенных пикселей перед яйцами (NVS "lead")
 
