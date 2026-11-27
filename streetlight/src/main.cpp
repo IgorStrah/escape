@@ -26,7 +26,7 @@
  *             FIRE n — высота пламени в % (65), BODY n — затухание кверху в % (70, меньше — плотнее),
  *             MODE n|+ — вариант: 0 огонь, 1 синий, 2 зелёный, 3 фиолет, 4 адский, 5 радуга (по умолчанию),
  *               6 огонёк — статичная 8-битная картинка (SPRITE), нужна геометрия GEO 1,
- *               7 светлячки — цветные огоньки с хвостами летают по кругу, звёздочки на фоне
+ *               7 мячик — один яркий мячик скачет по кругу трубки
  * Включено/выключено и настройки хранятся в NVS — после пропадания питания фонарь вернётся как был.
  * Wi-Fi weasgley, OTA streetlight / chrono, автооткат (правило ~/.claude/CLAUDE.md).
  */
@@ -132,7 +132,7 @@ static uint32_t hsv(uint8_t h, uint8_t sat, uint8_t v) {
 
 // варианты огня: 0 классика, 1 синий магический, 2 зелёный ведьмин, 3 фиолетовый, 4 адский багровый, 5 радужный
 #define N_MODES 8
-static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк", "светлячки"};
+static const char* MODE_NAME[N_MODES] = {"огонь", "синий", "зелёный", "фиолет", "адский", "радуга", "огонёк", "мячик"};
 struct Pal { int16_t edge; int8_t core; uint8_t white; uint8_t spark; uint8_t drift; };
 // edge — оттенок края (шкала FastLED), core — сдвиг оттенка к сердцевине на единицу hueMask (x0.1),
 // white — с какой яркости точка начинает выцветать в белый (0 — никогда), spark — оттенок особых искр, drift — размах «дыхания» оттенка
@@ -144,7 +144,7 @@ static const Pal PAL[N_MODES] = {
   {240,   6,   0,  20,  6},   // малиново-багровый край → тёмно-красная сердцевина, оранжевые искры
   {  0,  -8,   0,   0,  0},   // радуга: весь огонь медленно проходит по кругу цветов
   {  0,   0,   0,   0,  0},   // огонёк — свой рисунок (spriteTick)
-  {  0,   0,   0,   0,  0},   // светлячки — fliesTick
+  {  0,   0,   0,   0,  0},   // мячик — fliesTick
 };
 
 static int16_t g_driftNow = 0;
@@ -255,57 +255,48 @@ static void spriteTick() {
     }
 }
 
-// ===== MODE 7 «светлячки»: мягкие цветные огоньки летают по кругу, покачиваясь, с хвостами; фон — звёздочки =====
-struct Fly { float x, vx, vxT, y0, yT, amp, ph, w; uint8_t r, g, b; };
-static Fly   flies[5];
-static float acc[(MAX_LEDS + MAX_W) * 3];       // накопитель с затуханием — отсюда хвосты
+// ===== MODE 7 «мячик» =====
+static float acc[(MAX_LEDS + MAX_W) * 3];       // накопитель с затуханием — отсюда хвост
 static bool  fliesInit = false;
 static inline float frnd() { return (float)random(0, 10000) / 10000.0f; }
 
-static void flyNew(Fly& f, int k) {
-  static const uint8_t COL[5][3] = {{255, 60, 140}, {40, 200, 255}, {170, 255, 40}, {170, 80, 255}, {255, 170, 30}};
-  f.x = frnd() * g_w; f.vx = 0; f.vxT = (2.0f + frnd() * 3.0f) * (random(0, 2) ? 1 : -1);
-  f.y0 = 3 + frnd() * (g_h - 6); f.yT = f.y0; f.amp = 1 + frnd() * 2; f.ph = frnd() * 6.28f; f.w = 1.5f + frnd() * 1.5f;
-  f.r = COL[k][0]; f.g = COL[k][1]; f.b = COL[k][2];
-}
-
-static void blob(float cx, float cy, uint8_t r, uint8_t g, uint8_t b, float a) {
-  for (int dy = -1; dy <= 2; dy++)
-    for (int dx = -2; dx <= 2; dx++) {
-      int y = (int)floorf(cy) + dy; if (y < 0 || y >= g_h) continue;
-      int x = (int)floorf(cx) + dx;
-      float ddx = x - cx; while (ddx > g_w / 2) ddx -= g_w; while (ddx < -g_w / 2) ddx += g_w;
-      float d2 = ddx * ddx + (y - cy) * (y - cy);
-      float k = a * expf(-d2 / 0.55f);                // мягкое пятно ~1 клетка
-      if (k < 0.01f) continue;
-      x = ((x % g_w) + g_w) % g_w;
-      float* p = &acc[(y * g_w + x) * 3];
-      p[0] = fminf(255, p[0] + r * k); p[1] = fminf(255, p[1] + g * k); p[2] = fminf(255, p[2] + b * k);
-    }
-}
-
+// MODE 7: ОДИН мячик скачет по кругу трубки. Тёмный фон, короткий хвост, цвет медленно меняется.
 static void fliesTick() {
   uint32_t now = millis();
   static uint32_t last = now;
   float dt = (now - last) / 1000.0f; if (dt > 0.1f) dt = 0.1f; last = now;
   int n = g_w * g_h;
-  if (!fliesInit) { memset(acc, 0, sizeof(acc)); for (int k = 0; k < 5; k++) flyNew(flies[k], k); fliesInit = true; }
-  float fade = expf(-dt * 5.0f);                      // хвост ~0.2 с
+  static float bx = 0, vx = 3.5f, vxT = 3.5f, by = 0, vy = 0, hop = 7;
+  static uint32_t nextChange = 0;
+  if (!fliesInit) { memset(acc, 0, sizeof(acc)); by = 0; vy = 0; fliesInit = true; }
+  float fade = expf(-dt * 12.0f);                     // хвост ~0.1 с
   for (int i = 0; i < n * 3; i++) acc[i] *= fade;
-  // звёздочки: редкие тихие вспышки
-  if (random(0, 100) < 25) { int i = random(0, n); float* p = &acc[i * 3]; p[0] += 18; p[1] += 22; p[2] += 40; }
-  float t = now / 1000.0f;
-  for (int k = 0; k < 5; k++) {
-    Fly& f = flies[k];
-    if (random(0, 1000) < 6) f.vxT = (2.0f + frnd() * 3.0f) * (random(0, 4) ? (f.vxT > 0 ? 1 : -1) : (f.vxT > 0 ? -1 : 1));
-    if (random(0, 1000) < 8) f.yT = 3 + frnd() * (g_h - 6);
-    f.vx += (f.vxT - f.vx) * fminf(1, dt * 1.5f);
-    f.y0 += (f.yT - f.y0) * fminf(1, dt * 0.6f);
-    f.x += f.vx * dt; if (f.x >= g_w) f.x -= g_w; if (f.x < 0) f.x += g_w;
-    float y = f.y0 + f.amp * sinf(t * f.w + f.ph);
-    float pulse = 0.75f + 0.25f * sinf(t * 3.1f + k);
-    blob(f.x, y, f.r, f.g, f.b, pulse);
+
+  if (now >= nextChange) {                            // характер: то бежит, то прыгает на месте, то обратно
+    int r = random(0, 10);
+    if (r < 2)      { vxT = 0;  hop = 11; }           // стоп, высокие прыжки
+    else if (r < 4) { vxT = vx > 0 ? -3.5f : 3.5f; hop = 7; }
+    else            { vxT = (vx >= 0 ? 1 : -1) * (2.5f + frnd() * 3); hop = 5 + frnd() * 4; }
+    nextChange = now + 2500 + random(0, 3500);
   }
+  vx += (vxT - vx) * fminf(1, dt * 2);
+  bx += vx * dt; if (bx >= g_w) bx -= g_w; if (bx < 0) bx += g_w;
+  vy -= 40 * dt; by += vy * dt;                       // подпрыгивает от нижнего витка
+  if (by <= 0) { by = 0; vy = sqrtf(2 * 40 * hop); }
+  float y = 0.6f + by;
+  uint16_t hue = (uint16_t)(now * 4);                 // цвет медленно по кругу (~16 с)
+  uint32_t c = Adafruit_NeoPixel::ColorHSV(hue, 200, 255);
+  uint8_t r = c >> 16, g = c >> 8, b = c;
+  for (int dy = -1; dy <= 1; dy++)
+    for (int dx = -1; dx <= 1; dx++) {
+      int yy = (int)floorf(y + 0.5f) + dy; if (yy < 0 || yy >= g_h) continue;
+      int xx = (int)floorf(bx + 0.5f) + dx;
+      float k = (dx == 0 && dy == 0) ? 1.0f : (dx == 0 || dy == 0) ? 0.18f : 0.0f;   // яркое ядро + тонкий ореол
+      if (k <= 0) continue;
+      xx = ((xx % g_w) + g_w) % g_w;
+      float* p = &acc[(yy * g_w + xx) * 3];
+      p[0] = fmaxf(p[0], r * k); p[1] = fmaxf(p[1], g * k); p[2] = fmaxf(p[2], b * k);
+    }
   for (int i = 0; i < n; i++)
     fb[i] = ((uint32_t)acc[i * 3] << 16) | ((uint32_t)acc[i * 3 + 1] << 8) | (uint32_t)acc[i * 3 + 2];
 }
