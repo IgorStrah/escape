@@ -734,7 +734,7 @@ void setup() {
   else { mqtt.publish(TOPIC_BASE "color", "0,0,0", 0, true); publishHue(nullptr); }
   publishPhase("IDLE");
   mqtt.publish(TOPIC_BASE "buttons",
-    "Сброс цвета:" TOPIC_BASE "cmd:STANDBY|"
+    "Reset color:" TOPIC_BASE "cmd:STANDBY|"
     "Off:"     TOPIC_BASE "cmd:OFF|"
     "Live:"    TOPIC_BASE "cmd:LIVE 1|"
     "Cal:"     TOPIC_BASE "cmd:CAL|"

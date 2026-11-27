@@ -41,7 +41,7 @@ static const int TOUCH_PIN[6] = {0, 1, 3, 4, 5, 6};
 
 enum { OUT_POUR, OUT_DOOR, OUT_UV, N_OUT };
 static const int   OUT_PIN[N_OUT]  = {7, 10, 2};
-static const char* OUT_NAME[N_OUT] = {"налив", "дверь", "УФ"};
+static const char* OUT_NAME[N_OUT] = {"pour", "door", "UV"};
 static bool g_out[N_OUT];
 
 PicoMQTT::Client mqtt(HUB_HOST, HUB_MQTT_PORT, OTA_HOSTNAME);
@@ -78,7 +78,7 @@ static void setOut(int i, bool on, uint32_t fadeMs = 0) {
 static String touchStr() { String s; for (int i = 0; i < 6; i++) s += g_touch[i] ? '1' : '0'; return s; }
 
 static String infoLine() {
-  String s = "нажаты:";
+  String s = "touched:";
   bool any = false;
   for (int i = 0; i < 6; i++) if (g_touch[i]) { s += " " + String(i + 1); any = true; }
   if (!any) s += " —";
@@ -176,14 +176,14 @@ void setup() {
   mqtt.connected_callback = []() {
     Serial.println(F("[MQTT] connected"));
     mqtt.publish(TOPIC_BASE "buttons",
-      "Налив вкл:"  TOPIC_BASE "cmd:POUR 1|"
-      "Налив выкл:" TOPIC_BASE "cmd:POUR 0|"
-      "Дверь вкл:"  TOPIC_BASE "cmd:DOOR 1|"
-      "Дверь выкл:" TOPIC_BASE "cmd:DOOR 0|"
-      "УФ вкл:"     TOPIC_BASE "cmd:UV 1|"
-      "УФ выкл:"    TOPIC_BASE "cmd:UV 0|"
-      "УФ плавно:"  TOPIC_BASE "cmd:UV FADE 1000|"
-      "Всё выкл:"   TOPIC_BASE "cmd:ALL 0", 0, true);
+      "Pour on:"  TOPIC_BASE "cmd:POUR 1|"
+      "Pour off:" TOPIC_BASE "cmd:POUR 0|"
+      "Door on:"  TOPIC_BASE "cmd:DOOR 1|"
+      "Door off:" TOPIC_BASE "cmd:DOOR 0|"
+      "UV on:"     TOPIC_BASE "cmd:UV 1|"
+      "UV off:"    TOPIC_BASE "cmd:UV 0|"
+      "UV fade:"  TOPIC_BASE "cmd:UV FADE 1000|"
+      "All off:"   TOPIC_BASE "cmd:ALL 0", 0, true);
     g_dirty = true;
   };
   mqtt.begin();

@@ -722,7 +722,7 @@ void setup() {
       "Live:"  TOPIC_BASE "cmd:LIVE 1|"
       "Cal empty:" TOPIC_BASE "cmd:CAL EMPTY|"
       "Cal seed:"  TOPIC_BASE "cmd:CAL SEED|"
-      "Волна ещё раз:" TOPIC_BASE "cmd:REWAVE|"
+      "Rewave:" TOPIC_BASE "cmd:REWAVE|"
       "GRB:"   TOPIC_BASE "cmd:ORDER GRB|"
       "RGB:"   TOPIC_BASE "cmd:ORDER RGB|"
       "BRG:"   TOPIC_BASE "cmd:ORDER BRG|"
