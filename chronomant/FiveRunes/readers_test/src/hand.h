@@ -33,6 +33,7 @@ struct Hand {
   float edge = -1;                            // граница секторов от нуля датчика, -1 — не мерили
   float bnd[SECTORS];                         // обученные границы секторов, <0 — по 36°
   float roff[SECTORS] = {0};                  // поправка точки остановки для каждой руны, ° (roff K D)
+  float rst[SECTORS], ren[SECTORS];           // старт / конец руны, ° от датчика, выставлены руками (rs K / re K); <0 — нет
   float angle = 0;                            // где стрелка сейчас (градусы вперёд от нуля датчика)
   bool  angleKnown = false;                   // был проход датчика или home/edge
   uint32_t lastUs = 0;
@@ -128,6 +129,8 @@ void handSave() {
   p.putFloat("edge", H.edge);
   p.putBytes("bnd", H.bnd, sizeof(H.bnd));
   p.putBytes("roff", H.roff, sizeof(H.roff));
+  p.putBytes("rst", H.rst, sizeof(H.rst));
+  p.putBytes("ren", H.ren, sizeof(H.ren));
   p.end();
   Log.printf("[стрелка %d] калибровка сохранена\n", H.ch);
 }
@@ -141,6 +144,8 @@ bool handLoadFrom(const char *ns) {
     H.edge = p.getFloat("edge", -1);
     p.getBytes("bnd", H.bnd, sizeof(H.bnd));
     p.getBytes("roff", H.roff, sizeof(H.roff));
+    p.getBytes("rst", H.rst, sizeof(H.rst));
+    p.getBytes("ren", H.ren, sizeof(H.ren));
   }
   p.end();
   return ok;
@@ -151,7 +156,7 @@ void handSelect(int ch, int pin) {
   if (H.pin >= 0) detachInterrupt(digitalPinToInterrupt(H.pin));
   H = Hand();
   H.ch = ch; H.pin = pin;
-  for (int i = 0; i < SECTORS; i++) H.bnd[i] = -1;
+  for (int i = 0; i < SECTORS; i++) H.bnd[i] = H.rst[i] = H.ren[i] = -1;
   const char *from = "";
   if (handLoadFrom(("hand" + String(ch)).c_str())) from = "своя";
   else if (ch == 2 && handLoadFrom("runes")) from = "из основной прошивки";
@@ -280,6 +285,7 @@ bool handEdge() {
 // Обороты на стенде плавают на 5–8% — ждать двух одинаковых бесполезно; ошибка на дальних рунах ±10–15°,
 // это меньше половины сектора (18°): стрелка в районе своей руны — этого достаточно.
 float revS = 2.45f;                         // среднее время оборота на этой скорости, с (замеры 11.11: 2,37–2,57)
+float lastGo = -1;                            // куда последний раз ставили стрелку (go A), ° от датчика
 bool handGo(float a) {
   if (!H.calibrated) { hubLog("go: нет калибровки — сначала cal"); return false; }
   a = wrap360(a);
@@ -310,6 +316,7 @@ bool handGo(float a) {
   H.angleKnown = true;
   H.lastUs = micros();
   newPass();
+  lastGo = a;
   hubLog("go: оборот %.2f с (среднее), стою на %.0f°", revS, a);
   return true;
 }
@@ -322,5 +329,6 @@ int lastRune = -1;                            // на какую руну стр
 bool handRuneGo(int k) {
   if (H.edge < 0) { Log.printf("[rune %d] границы секторов не мерили — сначала edge\n", H.ch); return false; }
   lastRune = k;
+  if (H.rst[k] >= 0) return handGo(H.rst[k]);           // старт руны выставлен руками (rs K)
   return handGo(bndOf(k) + AIM_DEG + H.roff[k]);
 }

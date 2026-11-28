@@ -425,7 +425,7 @@ void command(String c) {
   else if (c == "back") { setServo(selected, H.calibrated ? usFor(-140) : BACK_US); Log.printf("стенд %d: назад\n", selected); }
   else if (c == "next" || c.startsWith("st ")) {
     int n = c == "next" ? (selected + 1) % CHANNELS : c.substring(3).toInt();
-    if (n >= 0 && n < CHANNELS) { stopAll(); selected = n; handSelect(n, SENSOR_PIN[n]); lastRune = -1; }
+    if (n >= 0 && n < CHANNELS) { stopAll(); selected = n; handSelect(n, SENSOR_PIN[n]); lastRune = -1; lastGo = -1; }
   }
   else if (c == "home" || c == "edge" || c == "cal" || c.startsWith("rune ")) {
     if (SENSOR_PIN[selected] < 0) { Log.printf("стенд %d: нет датчика\n", selected); return; }
@@ -472,6 +472,29 @@ void command(String c) {
     servoUs[selected] = H.us;
   }
   else if (c == "tab") printTable();
+  else if (c.startsWith("go ")) {                // go A — стрелку на A° от датчика (так же, как в игре: через проход датчика)
+    busy = "go"; infoDirty = true; idle();
+    handGo(atof(c.c_str() + 3)); servoUs[selected] = H.us; busy = "";
+  }
+  else if (c == "wig" || c.startsWith("wig ")) { // wig [N] — показать руну щелчками: N щелчков вперёд, 2N назад, N вперёд, 2 раза (N=2, щелчок ≈ tickDeg)
+    int n = c.length() > 4 ? max(1L, c.substring(4).toInt()) : 2;
+    auto ticks = [&](int k, int dir) { for (int i = 0; i < k; i++) { tickOnce(dir); uint32_t t = millis(); while (millis() - t < 350) { idle(); delay(1); } } };
+    busy = "wig"; infoDirty = true;
+    for (int r = 0; r < 2; r++) { ticks(n, 1); ticks(2 * n, -1); ticks(n, 1); }
+    busy = ""; servoUs[selected] = H.us; infoDirty = true;
+    hubLog("wig: %d ticks (~%.0f deg) each way x2 around %.0f deg", n, n * H.tickDeg, lastGo);
+  }
+  else if (c.startsWith("rs ") || c.startsWith("re ")) {   // rs K / re K — текущее место (последний go) = старт / конец руны K
+    int k = c.substring(3).toInt();
+    if (k < 0 || k >= SECTORS || lastGo < 0) hubLog("rs/re: first go A, then rs K / re K (K 0..9)");
+    else { (c[1] == 's' ? H.rst : H.ren)[k] = lastGo; handSave();
+           hubLog("stand %d rune %d %s = %.0f deg", selected + 1, k, c[1] == 's' ? "START" : "END", lastGo); }
+  }
+  else if (c == "runes?") {                      // старт/конец всех рун выбранного стенда
+    String l;
+    for (int k = 0; k < SECTORS; k++) l += " " + String(k) + ":" + (H.rst[k] >= 0 ? String((int)H.rst[k]) : "?") + "-" + (H.ren[k] >= 0 ? String((int)H.ren[k]) : "?");
+    hubLog("stand %d runes start-end:%s", selected + 1, l.c_str());
+  }
   else if (c.startsWith("adj ")) {               // adj D — поправка последней руны выбранного стенда +D° (вперёд), сохранить и переехать; adj K D — руны K
     int k = lastRune; float d = 0;
     if (sscanf(c.c_str() + 4, "%d %f", &k, &d) != 2) { k = lastRune; d = atof(c.c_str() + 4); }
