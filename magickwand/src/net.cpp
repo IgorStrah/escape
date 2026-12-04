@@ -97,6 +97,7 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) {
       s_mode = M_STA;
       WiFi.setSleep(cfg.wifiSleep ? true : false);
+      WiFi.setTxPower((wifi_power_t)cfg.txQdBm);   // до подключения не держится — ставим ещё раз
       Serial.printf("[WiFi] %s, %s, rssi %d\n", cfg.ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI());
       startServices();
     } else if (millis() - s_t0 > STA_TIMEOUT_MS) {
