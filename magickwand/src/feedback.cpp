@@ -136,6 +136,12 @@ void ledTest(uint8_t r, uint8_t g, uint8_t b, uint16_t ms) {
 
 bool lumosOn() { return s_ledOn && s_lumos; }
 
+void lumosOff() {
+  rgbLedWrite(PIN_LED, 0, 0, 0);
+  s_ledOn = false;
+  s_lumos = false;
+}
+
 void loop() {
   if (s_ledOn && (int32_t)(millis() - s_ledUntil) >= 0) {
     rgbLedWrite(PIN_LED, 0, 0, 0);

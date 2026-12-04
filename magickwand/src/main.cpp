@@ -43,7 +43,8 @@ static void onAttempt(const motion::Attempt& a) {
   if (r.accepted) {
     feedback::vibroOk();
     const spells::Meta& m = spells::meta[r.spell];
-    if (m.lumos) feedback::lumos(cfg.lumosSec);
+    // Люмос — переключатель: первый раз зажигает кончик, второй (пока горит) — гасит. ИК уходит оба раза.
+    if (m.lumos) { if (feedback::lumosOn()) feedback::lumosOff(); else feedback::lumos(cfg.lumosSec); }
     if (!training || cfg.irInTraining) ir::sendCodes(m.codes, m.nCodes);
   }
 
