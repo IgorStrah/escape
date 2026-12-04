@@ -11,5 +11,7 @@ bool  present();
 float volts();
 float percent();
 bool  charging();
+float ratePctH();   // скорость изменения заряда, %/ч (+ заряд, − разряд), по CRATE MAX17048
+int   minutesLeft(); // при зарядке — до полного, иначе — до разряда; −1 — пока не ясно
 
 }

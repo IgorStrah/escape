@@ -216,9 +216,12 @@ async function pollLive(){if(TAB!='train')return;try{const r=await J('/api/live?
   r.p.forEach(q=>live.push(q));if(live.length>40)live=live.slice(-40);if(r.p.length){const q=r.p[r.p.length-1];$('#liveSt').textContent=`|ω| ${q[3]} °/с`}drawLive()}catch(e){}}
 
 // ---------- шапка ----------
+const hm=m=>{m=m>=60?Math.round(m/15)*15:Math.max(5,Math.round(m/5)*5);return m>=60?`${Math.floor(m/60)} ч${m%60?' '+(m%60)+' мин':''}`:`${m} мин`};
+function batEta(s){if(s.chg){if(s.batMin===0)return ' · заряжен';return s.batMin>0?` · заряжается, до полного ≈${hm(s.batMin)}`:' · заряжается (оценка через пару минут)'}
+  return s.batMin>0?` · хватит ≈${hm(s.batMin)}`:''}
 async function poll(){try{ST=await J('/api/state?train='+(TAB=='train'?1:0));
   $('#hName').textContent=ST.name;
-  $('#hNet').textContent=`${{connecting:'подключение…',sta:'Wi-Fi '+ST.rssi+' дБм',ap:'своя точка',off:'Wi-Fi выкл'}[ST.wifi]} · ${ST.ip} · v${ST.ver}${ST.bat?` · 🔋 ${ST.batPct}% ${ST.batV} В${ST.chg?' заряжается':''}`:''}${ST.otaPending?' · прошивка не подтверждена':''}${ST.imu?'':' · ДАТЧИК НЕ НАЙДЕН'}`;
+  $('#hNet').textContent=`${{connecting:'подключение…',sta:'Wi-Fi '+ST.rssi+' дБм',ap:'своя точка',off:'Wi-Fi выкл'}[ST.wifi]} · ${ST.ip} · v${ST.ver}${ST.bat?` · 🔋 ${ST.batPct}% ${ST.batV} В${batEta(ST)}`:''}${ST.otaPending?' · прошивка не подтверждена':''}${ST.imu?'':' · ДАТЧИК НЕ НАЙДЕН'}`;
   const h=$('#hSt');h.textContent=STN[ST.st]||ST.st;h.className='pill '+ST.st;
   if(!SP)await loadSpells();
   if(ST.seq&&ST.seq!=lastSeq){lastSeq=ST.seq;if(TAB=='train')loadAttempt();else att=null}}catch(e){$('#hSt').textContent='нет связи'}}

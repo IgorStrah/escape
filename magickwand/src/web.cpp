@@ -76,6 +76,8 @@ static void hState() {
   o += ",\"batPct\":"; o += String(battery::percent(), 0);
   o += ",\"batV\":"; o += String(battery::volts(), 2);
   o += ",\"chg\":"; o += battery::charging() ? 1 : 0;
+  o += ",\"batRate\":"; o += String(battery::ratePctH(), 1);
+  o += ",\"batMin\":"; o += battery::minutesLeft();
   o += '}';
   json(o);
 }
