@@ -42,6 +42,8 @@ static uint16_t s_cnt = 0;          // счётчик отсчётов в сос
 static uint16_t s_stillCnt = 0, s_endCnt = 0;
 static bool     s_needMotion = false;
 // дрожание за время замера: лежит на столе ~0,3 °/с, замершая рука ~6 °/с
+static const uint16_t TREMOR_SKIP = 100 / SAMPLE_MS;   // пропустить начало покоя
+static const uint16_t TREMOR_MIN  = 100 / SAMPLE_MS;   // и мерить хотя бы 100 мс
 static float    s_trSum[3], s_trSq[3];
 static uint16_t s_trN = 0;
 static float    s_tremor = 0;
@@ -163,7 +165,7 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
   switch (s_state) {
     case S_IDLE:
       if (s_needMotion && gm > cfg.stillDps * 2) s_needMotion = false;
-      if (!s_needMotion && s_stillCnt * SAMPLE_MS >= cfg.stillMs) {
+      if (!s_needMotion && s_stillCnt * SAMPLE_MS >= cfg.stillMs && (!cfg.restDpsX10 || s_trN >= TREMOR_MIN)) {
         if (cfg.restDpsX10 && s_tremor * 10 < cfg.restDpsX10) {
           s_needMotion = true;        // лежит — не будим, пока не возьмут в руку
           break;
@@ -176,7 +178,9 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
     case S_ARMED:
       // пока дрожит вибро «готов» (и чуть после), тряска от мотора — не начало жеста
       if (feedback::vibroBusy()) { s_cnt = 0; break; }
-      if (gm > cfg.startDps || linMag * 1000 > cfg.startMg) {
+      // Мотор трясёт акселерометр до 10 g (замер в руке 2026-12-04), а гироскоп — до ~36 °/с.
+      // Пока он крутится, начало жеста — только по гироскопу.
+      if (gm > cfg.startDps || (!feedback::vibroRunning() && linMag * 1000 > cfg.startMg)) {
         uint16_t pre = min<uint16_t>(cfg.prerollMs / SAMPLE_MS, s_ringFill);
         if (pre > PREROLL_MAX - 1) pre = PREROLL_MAX - 1;
         s_capN = 0;
@@ -236,11 +240,12 @@ static void process(const float graw[3], const float araw[3]) {
   bool accCalm = fabsf(am - 1.f) * 1000 < cfg.stillAccMg;
   bool still = accCalm && gm < cfg.stillDps;
 
-  // дрожание (СКО сырого гироскопа) за текущий отрезок неподвижности — от смещения нуля не зависит
+  // Дрожание — СКО сырого гироскопа за отрезок покоя, от смещения нуля не зависит.
+  // Первые 100 мс покоя пропускаем: там «оседание» после того как положили / после вибро,
+  // на столе оно давало 6–10 °/с вместо 0,3 и палочка будила сама себя.
   if (!still) s_trN = 0;
-  else {
-    if (s_trN >= 2000) s_trN = 0;   // окно не длиннее 10 с — суммы во float не расползаются
-    if (s_trN == 0) for (int i = 0; i < 3; i++) { s_trSum[i] = 0; s_trSq[i] = 0; }
+  else if (s_stillCnt >= TREMOR_SKIP) {
+    if (s_trN == 0 || s_trN >= 2000) { s_trN = 0; for (int i = 0; i < 3; i++) { s_trSum[i] = 0; s_trSq[i] = 0; } }
     s_trN++;
     float v = 0;
     for (int i = 0; i < 3; i++) {

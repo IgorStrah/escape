@@ -38,6 +38,8 @@ void vibroTest(uint8_t l, uint16_t r, uint16_t h, uint16_t f) { start(l, r, h, f
 
 // Импульс «готов» (подъём и удержание) жест не начинает. Спад в слабое ожидание и само ожидание — можно:
 // в руке 20–45% трясёт ≤15–27 °/с, а жест начинается со 120.
+bool vibroRunning() { return s_phase != 0 || s_quiet < 150; }
+
 bool vibroBusy() {
   if (s_phase == 1 || s_phase == 2) return true;
   if (s_phase == 3) return !s_wait;

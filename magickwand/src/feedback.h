@@ -12,7 +12,8 @@ void vibroReady();          // замер: слабо, быстро нараст
 void vibroOk();             // заклинание ушло: коротко, быстро нарастает до максимума
 void vibroTest(uint8_t level, uint16_t riseMs, uint16_t holdMs, uint16_t fallMs);
 void vibroStopWait();       // жест начался / ждать перестали — погасить слабое вибро
-bool vibroBusy();          // мотор крутится или только что остановился — датчик видит его тряску
+bool vibroBusy();
+bool vibroRunning();       // мотор крутится (или только что встал): акселерометр видит до 10 g тряски          // мотор крутится или только что остановился — датчик видит его тряску
 
 void lumos(uint16_t sec);   // зажечь кончик на sec секунд
 void ledTest(uint8_t r, uint8_t g, uint8_t b, uint16_t ms);
