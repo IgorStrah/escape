@@ -234,14 +234,14 @@ function renderSpells(){if(!SP)return;$('#spellList').innerHTML=SP.list.map(s=>{
    <label class="small"><input type="checkbox" class="f-en" ${s.en?'checked':''}> вкл</label></div>
   ${s.i?`<div class="row" style="margin-top:6px"><label class="small">ИК-коды <input type="text" class="f-codes" value="${s.codes.join(', ')}" style="width:230px"></label>
    <label class="small">Порог <input type="number" class="f-thr" value="${s.thr||''}" placeholder="${SP.defThr||'нет'}"></label>
-   <label class="small"><input type="checkbox" class="f-lumos" ${s.lumos?'checked':''}> Люмос</label></div>`
+   <label class="small">Кончик <select class="f-lumos"><option value="0" ${!s.lumos?'selected':''}>—</option><option value="1" ${s.lumos==1?'selected':''}>зажигает (Люмос)</option><option value="2" ${s.lumos==2?'selected':''}>гасит</option></select></label></div>`
    :`<div class="mut small" style="margin-top:4px">Сюда — бег, тряска, взять/положить палочку. Если ближе всего «шум» — отказ.</div>`}
   <div style="margin-top:6px">${s.t.map((d,t)=>d?`<span class="chip">#${t+1} ${(d/1000).toFixed(2)} с<button data-v="${t}">смотреть</button><button data-d="${t}">✕</button></span>`
    :`<span class="chip empty">#${t+1} пусто</span>`).join('')}</div>
   <div class="row" style="margin-top:6px"><button class="pri f-save">Сохранить</button><button class="f-all" ${n?'':'disabled'}>Показать все (${n})</button><span class="sp"></span><button class="danger f-clear" ${n?'':'disabled'}>Очистить</button></div></div>`}).join('');
   $$('#spellList .card').forEach(el=>{const s=+el.dataset.s;
     el.querySelector('.f-save').onclick=async()=>{const d={s,name:el.querySelector('.f-name').value,en:el.querySelector('.f-en').checked?1:0};
-      if(s){d.codes=el.querySelector('.f-codes').value;d.thr=el.querySelector('.f-thr').value||0;d.lumos=el.querySelector('.f-lumos').checked?1:0}
+      if(s){d.codes=el.querySelector('.f-codes').value;d.thr=el.querySelector('.f-thr').value||0;d.lumos=el.querySelector('.f-lumos').value}
       const r=await P('/api/spell',d);toast(r.ok?'сохранено':r.err);loadSpells()};
     el.querySelector('.f-clear').onclick=async()=>{if(!confirm(`Удалить ВСЕ эталоны «${SP.list[s].name}»?`))return;await P('/api/clear',{s});tplCache={};loadSpells()};
     el.querySelector('.f-all').onclick=()=>showAll(s);

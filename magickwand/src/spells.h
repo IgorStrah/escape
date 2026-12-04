@@ -12,7 +12,7 @@ struct Meta {
   uint32_t codes[MAX_CODES];
   uint8_t  nCodes;
   uint8_t  enabled;
-  uint8_t  lumos;      // зажигает кончик на cfg.lumosSec
+  uint8_t  lumos;      // 1 — зажигает кончик на cfg.lumosSec, 2 — гасит кончик («Нокс»)
   uint8_t  _pad;
   uint16_t thr;        // 0 — порог по умолчанию
   uint16_t _pad2;

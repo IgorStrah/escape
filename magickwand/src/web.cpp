@@ -194,7 +194,7 @@ static void hSpellSave() {
   if (srv.hasArg("name")) strlcpy(m.name, srv.arg("name").c_str(), sizeof(m.name));
   if (srv.hasArg("thr")) m.thr = (uint16_t)constrain(srv.arg("thr").toInt(), 0, 60000);
   if (srv.hasArg("en")) m.enabled = srv.arg("en").toInt() ? 1 : 0;
-  if (srv.hasArg("lumos")) m.lumos = srv.arg("lumos").toInt() ? 1 : 0;
+  if (srv.hasArg("lumos")) m.lumos = (uint8_t)constrain(srv.arg("lumos").toInt(), 0, 2);
   if (srv.hasArg("codes")) {
     String c = srv.arg("codes");
     m.nCodes = 0;

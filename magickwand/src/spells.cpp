@@ -24,7 +24,7 @@ static void defaults() {
     meta[s].codes[0] = IR_CODE_BASE + s;
     meta[s].nCodes = 1;
     meta[s].enabled = 1;
-    meta[s].lumos = (s == 1);
+    meta[s].lumos = s == 1 ? 1 : s == 2 ? 2 : 0;   // 1 — Люмос, 2 — гасит
   }
 }
 
