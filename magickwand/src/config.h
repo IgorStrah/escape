@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "0.7"
+#define FW_VERSION "0.8"
 
 // ---- Пины: плата magik_wand (ESP32-C3FH4) = прототип на C3 SuperMini ----
 // 2, 8, 9 — strapping, 18/19 — USB: под периферию не берём.
@@ -31,6 +31,7 @@
 
 // ---- Сеть ----
 #define STA_TIMEOUT_MS      35000UL           // нет сети 35 с → своя точка доступа
+#define AP_IDLE_OFF_MS      (3UL * 60UL * 1000UL)   // к своей точке за 3 мин никто не подключился → Wi-Fi выкл
 #define AP_PASS             "wandwand"
 #define OTA_PASS            "wand"
 #define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)

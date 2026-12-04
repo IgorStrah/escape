@@ -20,6 +20,8 @@ static uint32_t s_t0 = 0;
 static bool     s_services = false;
 static bool     s_pending = false;
 static String   s_host;
+static uint32_t s_apStart = 0;
+static bool     s_apUsed = false;   // к своей точке кто-то подключался
 
 static void startServices() {
   if (s_services) return;
@@ -41,6 +43,8 @@ static void startAp() {
   WiFi.softAP(s_host.c_str(), AP_PASS);
   WiFi.setTxPower((wifi_power_t)cfg.txQdBm);
   s_mode = M_AP;
+  s_apStart = millis();
+  s_apUsed = false;
   Serial.printf("[WiFi] своя точка %s / %s, %s\n", s_host.c_str(), AP_PASS, WiFi.softAPIP().toString().c_str());
   startServices();
 }
@@ -103,6 +107,16 @@ void loop() {
     } else if (millis() - s_t0 > STA_TIMEOUT_MS) {
       Serial.println("[WiFi] сети нет 35 с");
       startAp();
+    }
+  }
+  // Своя точка нужна только для настройки: никто не подключился за 3 мин — гасим радио до перезагрузки.
+  if (s_mode == M_AP) {
+    if (WiFi.softAPgetStationNum() > 0) {
+      if (!s_apUsed) Serial.println("[WiFi] к своей точке подключились — держу её");
+      s_apUsed = true;
+    } else if (!s_apUsed && !s_pending && millis() - s_apStart > AP_IDLE_OFF_MS) {
+      Serial.println("[WiFi] к своей точке никто не подключился за 3 мин");
+      turnOff();
     }
   }
   if (s_services && s_mode != M_OFF) ArduinoOTA.handle();
