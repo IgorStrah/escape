@@ -18,8 +18,7 @@ static void defaults() {
   cfg.irInTraining = 0;
   cfg.txQdBm = 78;   // 19,5 дБм (полная). Обрывы OTA 2026-12-04 были от отпаявшегося аккумулятора, не от мощности
 
-  cfg.rdyLevel = 45; cfg.rdyRiseMs = 40; cfg.rdyHoldMs = 0; cfg.rdyFallMs = 500;   // «готов»: много → мало (спад в waitLevel)
-  cfg.okLevel = 90; cfg.okRiseMs = 400;   // удалось: мало → много, 0 → 90% за 400 мс и стоп
+  // вибро — только в коде (feedback.cpp); поля rdy*/ok*/waitLevel в блобе оставлены для совместимости
 
   cfg.stillDps = 40;  cfg.stillAccMg = 200; cfg.stillMs = 250; cfg.armMs = 4000;
   cfg.startDps = 120; cfg.startMg = 600;    cfg.prerollMs = 100;
@@ -35,7 +34,6 @@ static void defaults() {
 
   cfg.axis[0] = 1; cfg.axis[1] = 0; cfg.axis[2] = 0;
 
-  cfg.waitLevel = 20;     // замер 2026-12-04: в руке 25% трясёт ≤15 °/с (жест начинается со 120); 20% мотор почти не крутит
   cfg.restDpsX10 = 15;    // замер: лежит 0,2–0,4 °/с, замершая рука 5,8 °/с
 }
 
@@ -70,12 +68,6 @@ static const Field FIELDS[] = {
   {"wifiSleep", T_U8, &cfg.wifiSleep, 0, 1},
   {"irInTraining", T_U8, &cfg.irInTraining, 0, 1},
   {"txQdBm", T_U8, &cfg.txQdBm, 8, 84},
-  {"rdyLevel", T_U8, &cfg.rdyLevel, 0, 100},
-  {"rdyRiseMs", T_U16, &cfg.rdyRiseMs, 0, 2000},
-  {"rdyHoldMs", T_U16, &cfg.rdyHoldMs, 0, 3000},
-  {"rdyFallMs", T_U16, &cfg.rdyFallMs, 0, 2000},
-  {"okLevel", T_U8, &cfg.okLevel, 0, 100},
-  {"okRiseMs", T_U16, &cfg.okRiseMs, 0, 2000},
   {"stillDps", T_U16, &cfg.stillDps, 1, 200},
   {"stillAccMg", T_U16, &cfg.stillAccMg, 10, 1000},
   {"stillMs", T_U16, &cfg.stillMs, 50, 5000},
@@ -102,7 +94,6 @@ static const Field FIELDS[] = {
   {"irRepeat", T_U8, &cfg.irRepeat, 1, 5},
   {"irGapMs", T_U16, &cfg.irGapMs, 20, 2000},
   {"irKHz", T_U8, &cfg.irKHz, 30, 56},
-  {"waitLevel", T_U8, &cfg.waitLevel, 0, 100},
   {"restDpsX10", T_U16, &cfg.restDpsX10, 0, 500},
 };
 

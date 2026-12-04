@@ -5,8 +5,22 @@
 namespace feedback {
 
 // ---- вибро: подъём → удержание → спад ----
-static volatile uint8_t  s_phase = 0;   // 0 выкл, 1 подъём, 2 удержание, 3 спад, 4 слабо до отмены
+static volatile uint8_t  s_phase = 0;   // 0 выкл, 1 подъём, 2 удержание, 3 спад, 4 слабо до отмены, 5 импульсы «ушло»
 static volatile bool     s_wait = false;   // после импульса — слабое вибро, пока не отменят
+static volatile uint16_t s_waitLeft = 0;   // сколько ещё ждать (0 — пока не отменят)
+static volatile uint8_t  s_pulses = 0;
+
+// ---- вибро: только в коде (2026-12-04, по ощущениям в руке) ----
+// «готов»: много → мало: 40 мс до 45%, за 500 мс вниз до 25%, 25% — пока не начат жест (20% почти не чувствуется)
+static const uint8_t  RDY_LEVEL   = 45;
+static const uint16_t RDY_RISE_MS = 40;
+static const uint16_t RDY_FALL_MS = 500;
+static const uint8_t  WAIT_LEVEL  = 25;
+// заклинание ушло: 3 коротких импульса
+static const uint8_t  OK_LEVEL    = 70;
+static const uint16_t OK_ON_MS    = 70;
+static const uint16_t OK_OFF_MS   = 80;
+static const uint8_t  OK_PULSES   = 3;
 static volatile uint8_t  s_level = 0;
 static volatile uint16_t s_rise = 0, s_hold = 0, s_fall = 0;
 static volatile uint16_t s_t = 0;
@@ -26,22 +40,28 @@ static void start(uint8_t level, uint16_t rise, uint16_t hold, uint16_t fall) {
   s_phase = 1;
 }
 
-void vibroReady() {
-  start(cfg.rdyLevel, cfg.rdyRiseMs, cfg.rdyHoldMs, cfg.rdyFallMs);
-  s_wait = cfg.waitLevel > 0;
+void vibroReady(uint16_t waitMs) {
+  start(RDY_LEVEL, RDY_RISE_MS, 0, RDY_FALL_MS);
+  s_wait = true;
+  s_waitLeft = waitMs;
 }
 void vibroStopWait() {
   if (s_phase == 4 || s_wait) { s_wait = false; if (s_phase != 0) { s_phase = 0; s_quiet = 0; } ledcWrite(PIN_VIBRO, 0); }
 }
-void vibroOk()    { start(cfg.okLevel, cfg.okRiseMs, 0, 0); }
+void vibroOk() {
+  s_phase = 0;
+  s_wait = false;
+  s_pulses = OK_PULSES; s_t = 0; s_quiet = 0;
+  s_phase = 5;
+}
 void vibroTest(uint8_t l, uint16_t r, uint16_t h, uint16_t f) { start(l, r, h, f); }
 
-// Импульс «готов» (подъём и удержание) жест не начинает. Спад в слабое ожидание и само ожидание — можно:
-// в руке 20–45% трясёт ≤15–27 °/с, а жест начинается со 120.
 bool vibroRunning() { return s_phase != 0 || s_quiet < 150; }
 
+// Импульс «готов» (подъём) жест не начинает. Спад в слабое ожидание и само ожидание — можно:
+// гироскоп в руке от мотора ≤36 °/с, а жест начинается со 120 (акселерометр при моторе не смотрим).
 bool vibroBusy() {
-  if (s_phase == 1 || s_phase == 2) return true;
+  if (s_phase == 1 || s_phase == 2 || s_phase == 5) return true;
   if (s_phase == 3) return !s_wait;
   if (s_phase == 4) return false;
   return s_quiet < 150;
@@ -49,7 +69,7 @@ bool vibroBusy() {
 
 void tick(uint16_t dt) {
   float lvl = 0;   // текущая сила, %
-  float tgt = s_wait ? cfg.waitLevel : 0;   // куда спадаем: в слабое ожидание или в ноль
+  float tgt = s_wait ? WAIT_LEVEL : 0;
   switch (s_phase) {
     case 0:
       ledcWrite(PIN_VIBRO, 0);
@@ -73,8 +93,21 @@ void tick(uint16_t dt) {
       }
       break;
     case 4:   // слабо ждём начала жеста
-      lvl = cfg.waitLevel;
+      lvl = WAIT_LEVEL;
+      if (s_waitLeft) {
+        if (s_waitLeft <= dt) { s_waitLeft = 0; s_wait = false; s_phase = 0; lvl = 0; }
+        else s_waitLeft -= dt;
+      }
       break;
+    case 5: { // заклинание ушло: короткие импульсы
+      s_t += dt;
+      lvl = s_t < OK_ON_MS ? OK_LEVEL : 0;
+      if (s_t >= OK_ON_MS + OK_OFF_MS) {
+        s_t = 0;
+        if (--s_pulses == 0) { s_phase = 0; lvl = 0; }
+      }
+      break;
+    }
   }
   if (lvl < 0) lvl = 0;
   if (lvl > 100) lvl = 100;

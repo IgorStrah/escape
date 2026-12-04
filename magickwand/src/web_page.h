@@ -262,8 +262,6 @@ $('#copyBtn').onclick=async()=>{let h=$('#copyFrom').value.trim();if(!h)return;i
 const SCHEMA=[
  ['Палочка',[['wandNo','Номер палочки 1–10 (хост wand-N, нужна перезагрузка)']]],
  ['Wi-Fi',[['ssid','Сеть','text'],['pass','Пароль','text'],['wifiOffAfterCast','Выключать Wi-Fi после первого заклинания','chk'],['wifiSleep','Энергосбережение Wi-Fi','chk'],['irInTraining','Слать ИК во время тренировки','chk'],['txQdBm','Мощность Wi-Fi, ×0,25 дБм (34 = 8,5 … 78 = 19,5 — полная)']]],
- ['Вибро «готов» (замер)',[['rdyLevel','Сила, %'],['rdyRiseMs','Нарастание, мс'],['rdyHoldMs','Держать, мс'],['rdyFallMs','Спад до слабого, мс'],['waitLevel','Слабо, пока не начат жест, % (0 — спад в ноль)']],'rdy'],
- ['Вибро «заклинание ушло»',[['okLevel','Сила, %'],['okRiseMs','Нарастание, мс']],'ok'],
  ['Замер и запись жеста',[['stillDps','«Неподвижна»: гироскоп ниже, °/с'],['stillAccMg','«Неподвижна»: ускорение ±, мg'],['stillMs','Держать неподвижно до «готов», мс'],['restDpsX10','«Лежит на столе»: дрожание ниже, °/с ×10 (рука ~58, стол ~3; 0 — не различать)'],['armMs','Ждать начала жеста после «готов», мс'],
    ['startDps','Начало жеста: гироскоп выше, °/с'],['startMg','…или ускорение выше, мg'],['prerollMs','Брать до начала, мс'],['endDps','Конец жеста: гироскоп ниже, °/с'],['endStillMs','Конец жеста: замереть на, мс'],
    ['minMs','Жест не короче, мс'],['maxMs','Жест не длиннее, мс'],['shakeRevX10','Тряска: разворотов в секунду ×10 (0 — выкл)'],['cooldownMs','Пауза после жеста, мс']]],
@@ -275,8 +273,6 @@ async function loadSettings(){CFG=await J('/api/settings');$('#setForm').innerHT
   f.map(([k,l,ty])=>`<span>${l}</span>`+(ty=='chk'?`<input type="checkbox" data-k="${k}" ${CFG[k]?'checked':''}>`:ty=='text'?`<input type="text" data-k="${k}" value="${esc(CFG[k])}">`:`<input type="number" data-k="${k}" value="${CFG[k]}">`)).join('')+
   `</div>${t?`<div style="margin-top:8px"><button data-try="${t}">Попробовать</button></div>`:''}</div>`).join('');
   $$('[data-try]').forEach(b=>b.onclick=()=>{const v=k=>$(`[data-k="${k}"]`).value;const t=b.dataset.try;
-    if(t=='rdy')P('/api/test',{what:'vibro',level:v('rdyLevel'),rise:v('rdyRiseMs'),hold:v('rdyHoldMs'),fall:v('rdyFallMs')});
-    if(t=='ok')P('/api/test',{what:'vibro',level:v('okLevel'),rise:v('okRiseMs'),hold:0,fall:0});
     if(t=='lumos')P('/api/test',{what:'led',r:v('lumR'),g:v('lumG'),b:v('lumB'),ms:2000})})}
 $('#setSave').onclick=async()=>{const d={};$$('#setForm [data-k]').forEach(i=>d[i.dataset.k]=i.type=='checkbox'?(i.checked?1:0):i.value);
   const r=await P('/api/settings',d);$('#setMsg').textContent=r.ok?(r.reboot?'сохранено — нужна перезагрузка':'сохранено'):'ошибка';SP=null;loadSpells()};

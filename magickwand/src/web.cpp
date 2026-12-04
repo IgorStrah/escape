@@ -309,7 +309,7 @@ static void hDiag() {
 
 static void hTest() {
   String w = srv.arg("what");
-  if (w == "ready") feedback::vibroReady();
+  if (w == "ready") feedback::vibroReady(1500);
   else if (w == "ok") feedback::vibroOk();
   else if (w == "vibro") feedback::vibroTest(argInt("level", 50), argInt("rise", 100), argInt("hold", 300), argInt("fall", 100));
   else if (w == "ir") {

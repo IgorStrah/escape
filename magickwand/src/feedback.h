@@ -8,8 +8,8 @@ void begin();
 void tick(uint16_t dtMs);   // огибающая вибро, вызывается из задачи датчика каждые 5 мс
 void loop();                // светодиод (Люмос), из loop()
 
-void vibroReady();          // замер: слабо, быстро нарастает, держится
-void vibroOk();             // заклинание ушло: коротко, быстро нарастает до максимума
+void vibroReady(uint16_t waitMs = 0);   // замер: 45% → спад до 25% → 25% до vibroStopWait (или waitMs)
+void vibroOk();             // заклинание ушло: 3 коротких импульса
 void vibroTest(uint8_t level, uint16_t riseMs, uint16_t holdMs, uint16_t fallMs);
 void vibroStopWait();       // жест начался / ждать перестали — погасить слабое вибро
 bool vibroBusy();
