@@ -1,17 +1,19 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "0.1"
+#define FW_VERSION "0.3"
 
-// ---- Пины (ESP32-C3 SuperMini) ----
+// ---- Пины: плата magik_wand (ESP32-C3FH4) = прототип на C3 SuperMini ----
 // 2, 8, 9 — strapping, 18/19 — USB: под периферию не берём.
+#define PIN_FG_ALRT  0    // MAX17048 ALRT (на плате magik_wand)
+#define PIN_CHRG     1    // TP4054 CHRG: LOW — идёт зарядка (на плате magik_wand)
 #define PIN_SDA      5
 #define PIN_SCL      6
 #define PIN_IMU_INT  3    // LSM6DS3 INT1 (data ready — для самотеста)
-#define PIN_IR       4    // ИК-светодиод через транзистор
+#define PIN_IR       4    // ИК-светодиод (на плате — прямо с GPIO через 49,9 Ом)
 #define PIN_VIBRO    7    // вибромотор через транзистор, ШИМ
 #define PIN_LED      10   // WS2812 на кончике («Люмос»)
-#define PIN_STATUS   8    // синий светодиод платы, активный LOW
+#define PIN_STATUS   8    // синий светодиод SuperMini, активный LOW (на плате — только подтяжка)
 #define PIN_BOOT     9    // кнопка BOOT: зажата при включении → своя точка доступа
 
 // ---- Отсчёты ----

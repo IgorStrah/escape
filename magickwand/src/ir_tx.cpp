@@ -1,6 +1,7 @@
 #include "ir_tx.h"
 #include "config.h"
 #include "settings.h"
+#include "driver/gpio.h"
 
 namespace ir {
 
@@ -9,6 +10,8 @@ static uint8_t s_khz = 0;
 
 bool begin() {
   s_ok = rmtInit(PIN_IR, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 1000000);   // тик 1 мкс
+  // На плате magik_wand ИК-светодиод висит прямо на GPIO4 через 49,9 Ом — нужен максимальный ток выхода.
+  gpio_set_drive_capability((gpio_num_t)PIN_IR, GPIO_DRIVE_CAP_3);
   return s_ok;
 }
 

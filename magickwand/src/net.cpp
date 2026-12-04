@@ -1,6 +1,7 @@
 #include "net.h"
 #include "config.h"
 #include "settings.h"
+#include "motion.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
@@ -26,9 +27,10 @@ static void startServices() {
   MDNS.addService("http", "tcp", 80);
   ArduinoOTA.setHostname(s_host.c_str());
   ArduinoOTA.setPassword(OTA_PASS);
-  ArduinoOTA.onStart([]() { Serial.println(F("[OTA] start")); });
+  ArduinoOTA.onStart([]() { motion::pause(true); Serial.println(F("[OTA] start")); });
   ArduinoOTA.onEnd([]() { Serial.println(F("\n[OTA] done")); });
-  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[OTA] error %u\n", e); });
+  ArduinoOTA.onProgress([](unsigned int p, unsigned int t) { static unsigned last = 0; unsigned k = p / 65536; if (k != last) { last = k; Serial.printf("[OTA] %u/%u КБ\n", p / 1024, t / 1024); } });
+  ArduinoOTA.onError([](ota_error_t e) { motion::pause(false); Serial.printf("[OTA] error %u\n", e); });
   ArduinoOTA.begin();
   s_services = true;
 }
@@ -37,6 +39,7 @@ static void startAp() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP);
   WiFi.softAP(s_host.c_str(), AP_PASS);
+  WiFi.setTxPower((wifi_power_t)cfg.txQdBm);
   s_mode = M_AP;
   Serial.printf("[WiFi] своя точка %s / %s, %s\n", s_host.c_str(), AP_PASS, WiFi.softAPIP().toString().c_str());
   startServices();
@@ -58,6 +61,7 @@ void begin(bool forceAp) {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(cfg.ssid, cfg.pass);
+  WiFi.setTxPower((wifi_power_t)cfg.txQdBm);
   s_mode = M_CONNECTING;
   s_t0 = millis();
 }

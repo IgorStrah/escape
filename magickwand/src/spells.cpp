@@ -44,10 +44,12 @@ void begin() {
   if (!LittleFS.begin(true)) Serial.println("[FS] LittleFS не поднялся");
   defaults();
   memset(tpl, 0, sizeof(tpl));
-  File f = LittleFS.open("/meta.bin", "r");
+  // файлов ещё нет, пока ничего не сохраняли — не открываем, чтобы не шуметь в логе
+  File f = LittleFS.exists("/meta.bin") ? LittleFS.open("/meta.bin", "r") : File();
   if (f && f.size() == sizeof(meta)) f.read((uint8_t*)meta, sizeof(meta));
   if (f) f.close();
   for (int s = 0; s < MAX_SPELLS; s++) {
+    if (!LittleFS.exists(spellPath(s))) continue;
     File t = LittleFS.open(spellPath(s), "r");
     if (t && t.size() == sizeof(tpl[s])) t.read((uint8_t*)tpl[s], sizeof(tpl[s]));
     if (t) t.close();

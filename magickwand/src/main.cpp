@@ -20,6 +20,7 @@
 #include "web.h"
 #include "app.h"
 #include "imu.h"
+#include "battery.h"
 
 namespace app {
 motion::Attempt last;
@@ -77,6 +78,9 @@ void setup() {
 
   if (motion::begin()) Serial.printf("[IMU] %s 0x%02X OK\n", imu::model(), imu::addr());
   else Serial.printf("[IMU] датчик не найден (шина: %s, id 0x%02X)\n", imu::scan().c_str(), imu::chipId());
+
+  if (battery::present()) Serial.printf("[BAT] MAX17048: %.2f В, %.0f%%%s\n", battery::volts(), battery::percent(), battery::charging() ? ", заряжается" : "");
+  else Serial.println("[BAT] MAX17048 нет (прототип на SuperMini)");
 
   net::begin(forceAp);
   web::begin();

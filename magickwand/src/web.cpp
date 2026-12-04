@@ -4,11 +4,13 @@
 #include "settings.h"
 #include "net.h"
 #include "imu.h"
+#include "battery.h"
 #include "feedback.h"
 #include "ir_tx.h"
 #include <WebServer.h>
 #include <LittleFS.h>
 #include <Update.h>
+#include "esp_ota_ops.h"
 #include <WiFi.h>
 
 namespace web {
@@ -70,6 +72,10 @@ static void hState() {
   o += ",\"otaPending\":"; o += net::otaPending() ? 1 : 0;
   o += ",\"train\":"; o += app::training() ? 1 : 0;
   o += ",\"wifiOff\":"; o += cfg.wifiOffAfterCast;
+  o += ",\"bat\":"; o += battery::present() ? 1 : 0;
+  o += ",\"batPct\":"; o += String(battery::percent(), 0);
+  o += ",\"batV\":"; o += String(battery::volts(), 2);
+  o += ",\"chg\":"; o += battery::charging() ? 1 : 0;
   o += '}';
   json(o);
 }
@@ -285,6 +291,8 @@ static void hDiag() {
   o += ",\"err\":"; o += motion::errors();
   o += ",\"int\":"; o += imu::intCount();
   o += ",\"ms\":"; o += millis();
+  o += ",\"tx\":"; o += (int)WiFi.getTxPower();
+  o += ",\"rssi\":"; o += WiFi.RSSI();
   o += ",\"g\":[" + String(g[0], 1) + "," + String(g[1], 1) + "," + String(g[2], 1) + "]";
   o += ",\"a\":[" + String(a[0], 3) + "," + String(a[1], 3) + "," + String(a[2], 3) + "]";
   o += ",\"bias\":[" + String(b[0], 2) + "," + String(b[1], 2) + "," + String(b[2], 2) + "]";
@@ -304,6 +312,7 @@ static void hTest() {
   }
   else if (w == "led") feedback::ledTest(argInt("r", 255), argInt("g", 255), argInt("b", 255), argInt("ms", 2000));
   else if (w == "lumos") feedback::lumos(cfg.lumosSec);
+  else if (w == "pause") motion::pause(argInt("on", 1) != 0);   // проверка помех: датчик стоит
   else { fail("что тестировать?"); return; }
   ok();
 }
@@ -312,6 +321,25 @@ static void hBench() {
   int n = constrain(argInt("n", 60), 1, MAX_SPELLS * MAX_TPL);
   uint32_t us = spells::benchmark(n);
   json("{\"n\":" + String(n) + ",\"us\":" + String(us) + ",\"band\":" + String(cfg.bandPct) + "}");
+}
+
+// Замер скорости флеша: стирание/запись в слоте для следующего обновления (не в работающем).
+static void hFlashTest() {
+  const esp_partition_t* p = esp_ota_get_next_update_partition(nullptr);
+  if (!p) { fail("нет слота"); return; }
+  uint32_t t0 = micros();
+  esp_err_t e1 = esp_partition_erase_range(p, 0, 4096);
+  uint32_t tSec = micros() - t0;
+  t0 = micros();
+  esp_err_t e2 = esp_partition_erase_range(p, 65536, 65536);
+  uint32_t tBlk = micros() - t0;
+  static uint8_t buf[4096];
+  memset(buf, 0x5A, sizeof(buf));
+  t0 = micros();
+  esp_err_t e3 = esp_partition_write(p, 65536, buf, sizeof(buf));
+  uint32_t tWr = micros() - t0;
+  json("{\"part\":\"" + String(p->label) + "\",\"sec4k_us\":" + tSec + ",\"blk64k_us\":" + tBlk +
+       ",\"wr4k_us\":" + tWr + ",\"err\":[" + e1 + "," + e2 + "," + e3 + "]}");
 }
 
 static void hReboot() {
@@ -323,24 +351,44 @@ static void hReboot() {
 // ---------- OTA файлом ----------
 static void hOtaUpload() {
   HTTPUpload& u = srv.upload();
+  static uint32_t t0 = 0, nextLog = 0;
   if (u.status == UPLOAD_FILE_START) {
     s_otaOk = false; s_otaErr = "";
-    Serial.printf("[OTA] веб: %s\n", u.filename.c_str());
+    t0 = millis(); nextLog = 65536;
+    Serial.printf("[OTA] веб: %s, heap %u\n", u.filename.c_str(), ESP.getFreeHeap());
+    motion::pause(true);
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) s_otaErr = Update.errorString();
   } else if (u.status == UPLOAD_FILE_WRITE) {
+    static uint32_t lastEnd = 0;
+    uint32_t tIn = millis();
+    if (lastEnd && tIn - lastEnd > 300) Serial.printf("[OTA] ждал данные %u мс на %u КБ\n", (unsigned)(tIn - lastEnd), (unsigned)(u.totalSize / 1024));
     if (s_otaErr.isEmpty() && Update.write(u.buf, u.currentSize) != u.currentSize) s_otaErr = Update.errorString();
+    lastEnd = millis();
+    if (lastEnd - tIn > 100) Serial.printf("[OTA] запись %u мс на %u КБ\n", (unsigned)(lastEnd - tIn), (unsigned)(u.totalSize / 1024));
+    if (u.totalSize >= nextLog) {
+      Serial.printf("[OTA] %u КБ за %u мс\n", (unsigned)(u.totalSize / 1024), (unsigned)(millis() - t0));
+      nextLog += 65536;
+    }
   } else if (u.status == UPLOAD_FILE_END) {
     if (s_otaErr.isEmpty()) {
       if (Update.end(true)) s_otaOk = true;
       else s_otaErr = Update.errorString();
     }
+    Serial.printf("[OTA] конец: %u байт за %u мс\n", (unsigned)u.totalSize, (unsigned)(millis() - t0));
   } else if (u.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
+    motion::pause(false);
     s_otaErr = "прервано";
+    Serial.printf("[OTA] ОБРЫВ на %u КБ, %u мс\n", (unsigned)(u.totalSize / 1024), (unsigned)(millis() - t0));
+  }
+  if (!s_otaErr.isEmpty() && u.status != UPLOAD_FILE_ABORTED) {
+    static String last;
+    if (last != s_otaErr) { Serial.printf("[OTA] ошибка: %s\n", s_otaErr.c_str()); last = s_otaErr; }
   }
 }
 
 static void hOtaDone() {
+  if (!s_otaOk) motion::pause(false);
   if (!s_otaOk) { fail(s_otaErr.isEmpty() ? "ошибка" : s_otaErr.c_str()); return; }
   ok();
   delay(500);
@@ -373,6 +421,7 @@ void begin() {
   srv.on("/api/test", HTTP_POST, hTest);
   srv.on("/api/bench", HTTP_POST, hBench);
   srv.on("/api/reboot", HTTP_POST, hReboot);
+  srv.on("/api/flashtest", HTTP_POST, hFlashTest);
   srv.on("/api/ota", HTTP_POST, hOtaDone, hOtaUpload);
   srv.onNotFound([]() { srv.send(404, "text/plain", "404"); });
   srv.begin();

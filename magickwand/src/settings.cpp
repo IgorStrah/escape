@@ -5,7 +5,7 @@
 
 Settings cfg;
 
-static const uint32_t MAGIC = 0x57414E01;  // 'WAN' v1
+static const uint32_t MAGIC = 0x57414E02;  // 'WAN' v1
 
 static void defaults() {
   memset(&cfg, 0, sizeof(cfg));
@@ -16,6 +16,7 @@ static void defaults() {
   cfg.wifiOffAfterCast = 0;
   cfg.wifiSleep = 1;
   cfg.irInTraining = 0;
+  cfg.txQdBm = 78;   // 19,5 дБм (полная). Обрывы OTA 2026-12-04 были от отпаявшегося аккумулятора, не от мощности
 
   cfg.rdyLevel = 35; cfg.rdyRiseMs = 60; cfg.rdyHoldMs = 500; cfg.rdyFallMs = 60;
   cfg.okLevel = 100; cfg.okRiseMs = 120;
@@ -64,6 +65,7 @@ static const Field FIELDS[] = {
   {"wifiOffAfterCast", T_U8, &cfg.wifiOffAfterCast, 0, 1},
   {"wifiSleep", T_U8, &cfg.wifiSleep, 0, 1},
   {"irInTraining", T_U8, &cfg.irInTraining, 0, 1},
+  {"txQdBm", T_U8, &cfg.txQdBm, 8, 84},
   {"rdyLevel", T_U8, &cfg.rdyLevel, 0, 100},
   {"rdyRiseMs", T_U16, &cfg.rdyRiseMs, 0, 2000},
   {"rdyHoldMs", T_U16, &cfg.rdyHoldMs, 0, 3000},

@@ -12,6 +12,7 @@ struct Settings {
   uint8_t  wifiOffAfterCast;  // 1 = после первого заклинания Wi-Fi выключается
   uint8_t  wifiSleep;         // энергосбережение Wi-Fi
   uint8_t  irInTraining;      // слать ИК, пока открыта тренировка
+  uint8_t  txQdBm;            // мощность Wi-Fi, ед. 0,25 дБм (34 = 8,5 дБм)
 
   // вибро «готов» (замер)
   uint8_t  rdyLevel;  uint16_t rdyRiseMs; uint16_t rdyHoldMs; uint16_t rdyFallMs;

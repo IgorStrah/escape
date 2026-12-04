@@ -2,6 +2,7 @@
 #include "imu.h"
 #include "settings.h"
 #include "feedback.h"
+#include "battery.h"
 #include <math.h>
 #include <atomic>
 
@@ -24,6 +25,7 @@ static V3    s_gRaw = {0, 0, 0}, s_aRaw = {0, 0, 1};
 static float s_gyroMag = 0;
 static uint32_t s_samples = 0, s_err = 0;
 static bool  s_imuOk = false;
+static TaskHandle_t s_task = nullptr;
 static float s_rate = 0;
 
 // ---- жест ----
@@ -274,14 +276,22 @@ static void task(void*) {
     if (millis() - t0 >= 2000) {
       s_rate = (s_samples - n0) * 1000.f / (millis() - t0);
       t0 = millis(); n0 = s_samples;
+      battery::poll();   // весь I2C — в этой задаче
     }
   }
 }
 
 bool begin() {
   s_imuOk = imu::begin();
-  xTaskCreate(task, "motion", 6144, nullptr, 5, nullptr);
+  battery::begin();
+  xTaskCreate(task, "motion", 6144, nullptr, 5, &s_task);
   return s_imuOk;
+}
+
+void pause(bool p) {
+  if (!s_task) return;
+  if (p) { vTaskSuspend(s_task); ledcWrite(PIN_VIBRO, 0); }
+  else vTaskResume(s_task);
 }
 
 bool  imuOk() { return s_imuOk; }

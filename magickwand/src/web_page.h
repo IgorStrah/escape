@@ -218,7 +218,7 @@ async function pollLive(){if(TAB!='train')return;try{const r=await J('/api/live?
 // ---------- шапка ----------
 async function poll(){try{ST=await J('/api/state?train='+(TAB=='train'?1:0));
   $('#hName').textContent=ST.name;
-  $('#hNet').textContent=`${{connecting:'подключение…',sta:'Wi-Fi '+ST.rssi+' дБм',ap:'своя точка',off:'Wi-Fi выкл'}[ST.wifi]} · ${ST.ip} · v${ST.ver}${ST.otaPending?' · прошивка не подтверждена':''}${ST.imu?'':' · ДАТЧИК НЕ НАЙДЕН'}`;
+  $('#hNet').textContent=`${{connecting:'подключение…',sta:'Wi-Fi '+ST.rssi+' дБм',ap:'своя точка',off:'Wi-Fi выкл'}[ST.wifi]} · ${ST.ip} · v${ST.ver}${ST.bat?` · 🔋 ${ST.batPct}% ${ST.batV} В${ST.chg?' заряжается':''}`:''}${ST.otaPending?' · прошивка не подтверждена':''}${ST.imu?'':' · ДАТЧИК НЕ НАЙДЕН'}`;
   const h=$('#hSt');h.textContent=STN[ST.st]||ST.st;h.className='pill '+ST.st;
   if(!SP)await loadSpells();
   if(ST.seq&&ST.seq!=lastSeq){lastSeq=ST.seq;if(TAB=='train')loadAttempt();else att=null}}catch(e){$('#hSt').textContent='нет связи'}}
@@ -258,7 +258,7 @@ $('#copyBtn').onclick=async()=>{let h=$('#copyFrom').value.trim();if(!h)return;i
 // ---------- настройки ----------
 const SCHEMA=[
  ['Палочка',[['wandNo','Номер палочки 1–10 (хост wand-N, нужна перезагрузка)']]],
- ['Wi-Fi',[['ssid','Сеть','text'],['pass','Пароль','text'],['wifiOffAfterCast','Выключать Wi-Fi после первого заклинания','chk'],['wifiSleep','Энергосбережение Wi-Fi','chk'],['irInTraining','Слать ИК во время тренировки','chk']]],
+ ['Wi-Fi',[['ssid','Сеть','text'],['pass','Пароль','text'],['wifiOffAfterCast','Выключать Wi-Fi после первого заклинания','chk'],['wifiSleep','Энергосбережение Wi-Fi','chk'],['irInTraining','Слать ИК во время тренировки','chk'],['txQdBm','Мощность Wi-Fi, ×0,25 дБм (34 = 8,5 … 78 = 19,5 — полная)']]],
  ['Вибро «готов» (замер)',[['rdyLevel','Сила, %'],['rdyRiseMs','Нарастание, мс'],['rdyHoldMs','Держать, мс'],['rdyFallMs','Спад, мс']],'rdy'],
  ['Вибро «заклинание ушло»',[['okLevel','Сила, %'],['okRiseMs','Нарастание, мс']],'ok'],
  ['Замер и запись жеста',[['stillDps','«Неподвижна»: гироскоп ниже, °/с'],['stillAccMg','«Неподвижна»: ускорение ±, мg'],['stillMs','Держать неподвижно до «готов», мс'],['armMs','Ждать начала жеста после «готов», мс'],

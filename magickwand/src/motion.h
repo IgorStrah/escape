@@ -32,6 +32,7 @@ struct Live {
 };
 
 bool  begin();
+void  pause(bool p);   // на время OTA: задача датчика стоит
 bool  imuOk();
 State state();
 
