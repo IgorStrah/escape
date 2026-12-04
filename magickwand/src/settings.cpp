@@ -25,7 +25,7 @@ static void defaults() {
   cfg.endDps = 40;    cfg.endStillMs = 150;
   cfg.minMs = 400;    cfg.maxMs = 2500;     cfg.shakeRevX10 = 40; cfg.cooldownMs = 800;
 
-  cfg.wDir = 16; cfg.wAcc = 4; cfg.wTwist = 8;
+  cfg.wDir = 16; cfg.wAcc = 2; cfg.wTwist = 8;   // ускорение нормировано по пику, вес 2 (проверено на эталонах люмоса)
   cfg.bandPct = 25; cfg.marginPct = 85; cfg.defThr = 400;
 
   cfg.lumosSec = 30; cfg.lumR = 255; cfg.lumG = 230; cfg.lumB = 180;

@@ -98,7 +98,24 @@ void clearSpell(int s) {
 
 uint32_t threshold(int s) { return meta[s].thr ? meta[s].thr : cfg.defThr; }
 
+// Сила взмаха у одного человека гуляет в разы (люмос: пик 6–9,5 g), а форма та же.
+// Перед сравнением ускорение каждого жеста приводится к одному пику — сравниваем форму, не силу.
+// Медленные жесты (пик < 1 g) не растягиваем больше чем ×2, чтобы не раздувать шум.
+static const float ACC_PEAK_MG = 2000.f;
+static void normAcc(const int16_t in[N_PTS][N_CH], int16_t out[N_PTS][N_CH]) {
+  int m = 0;
+  for (int k = 0; k < N_PTS; k++)
+    for (int c = 3; c < 6; c++) { int v = abs(in[k][c]); if (v > m) m = v; }
+  float f = ACC_PEAK_MG / (float)(m > 1000 ? m : 1000);
+  for (int k = 0; k < N_PTS; k++) {
+    for (int c = 0; c < N_CH; c++) out[k][c] = in[k][c];
+    for (int c = 3; c < 6; c++) out[k][c] = (int16_t)lrintf(in[k][c] * f);
+  }
+}
+
 Result recognize(const motion::Attempt& a) {
+  static int16_t na[N_PTS][N_CH], nt[N_PTS][N_CH];
+  normAcc(a.pts, na);
   Result r;
   memset(&r, 0, sizeof(r));
   r.spell = -1; r.second = -1; r.tpl = -1;
@@ -112,7 +129,8 @@ Result recognize(const motion::Attempt& a) {
     if (!meta[s].enabled) continue;
     for (int t = 0; t < MAX_TPL; t++) {
       if (!tpl[s][t].used) continue;
-      uint32_t sc = dtwScore(a.pts, tpl[s][t].pts, band, cfg.wDir, cfg.wAcc, cfg.wTwist, r.best[s]);
+      normAcc(tpl[s][t].pts, nt);
+      uint32_t sc = dtwScore(na, nt, band, cfg.wDir, cfg.wAcc, cfg.wTwist, r.best[s]);
       if (sc < r.best[s]) { r.best[s] = sc; r.bestTpl[s] = t; }
     }
   }
