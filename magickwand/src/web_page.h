@@ -191,11 +191,11 @@ async function renderAttempt(){if(!att||!att.seq)return;const r=att.res,ok=r.acc
   let others=[];if($('#ovl').checked&&r.spell>=0&&r.tpl>=0){try{others=[{pts:(await tplData(r.spell,r.tpl)).pts,dash:1,color:'#d8d0ff'}]}catch(e){}}
   drawSet(V,$('#cvTw'),$('#cvAc'),{pts:att.pts},others);
   // близость
-  let h='';if(SP){const mx=Math.max(1,...r.best.filter(x=>x>=0),...SP.list.map((s,i)=>s.thr||SP.defThr))*1.1;
-    SP.list.forEach((s,i)=>{const b=r.best[i];if(b<0)return;const thr=s.thr||SP.defThr;const pass=b<=thr&&i>0;
+  let h='';if(SP){const mx=Math.max(1,...r.best.filter(x=>x>=0),...SP.list.map((s,i)=>s.thr||SP.defThr||0))*1.1;
+    SP.list.forEach((s,i)=>{const b=r.best[i];if(b<0)return;const thr=s.thr||SP.defThr||0;const pass=(!thr||b<=thr)&&i>0;
       h+=`<div class="srow"><div class="row small"><span>${i?i:'∅'} · ${esc(s.name)}</span><span class="sp"></span><b class="${pass?'okc':''}">${b}</b></div>
       <div class="bar" style="position:relative"><i style="width:${Math.min(100,b/mx*100)}%;background:${i==r.spell?(ok?'var(--ok)':'var(--warn)'):'#5a5470'}"></i>
-      <span style="position:absolute;top:-2px;bottom:-2px;left:${Math.min(100,thr/mx*100)}%;width:2px;background:#fff8"></span></div></div>`})}
+      ${thr?`<span style="position:absolute;top:-2px;bottom:-2px;left:${Math.min(100,thr/mx*100)}%;width:2px;background:#fff8"></span>`:''}</div></div>`})}
   $('#scores').innerHTML=h||'<span class="mut small">нет эталонов</span>';
   fillRec(r.spell>0?r.spell:null);loadHist()}
 function fillRec(pref){if(!SP)return;const sel=$('#recSpell'),cur=sel.value;
@@ -233,7 +233,7 @@ function renderSpells(){if(!SP)return;$('#spellList').innerHTML=SP.list.map(s=>{
   <div class="row"><span class="num">${s.i?s.i:'∅'}</span><input type="text" class="f-name" value="${esc(s.name)}" maxlength="30" style="flex:1;min-width:140px">
    <label class="small"><input type="checkbox" class="f-en" ${s.en?'checked':''}> вкл</label></div>
   ${s.i?`<div class="row" style="margin-top:6px"><label class="small">ИК-коды <input type="text" class="f-codes" value="${s.codes.join(', ')}" style="width:230px"></label>
-   <label class="small">Порог <input type="number" class="f-thr" value="${s.thr||''}" placeholder="${SP.defThr}"></label>
+   <label class="small">Порог <input type="number" class="f-thr" value="${s.thr||''}" placeholder="${SP.defThr||'нет'}"></label>
    <label class="small"><input type="checkbox" class="f-lumos" ${s.lumos?'checked':''}> Люмос</label></div>`
    :`<div class="mut small" style="margin-top:4px">Сюда — бег, тряска, взять/положить палочку. Если ближе всего «шум» — отказ.</div>`}
   <div style="margin-top:6px">${s.t.map((d,t)=>d?`<span class="chip">#${t+1} ${(d/1000).toFixed(2)} с<button data-v="${t}">смотреть</button><button data-d="${t}">✕</button></span>`
@@ -265,7 +265,7 @@ const SCHEMA=[
  ['Замер и запись жеста',[['stillDps','«Неподвижна»: гироскоп ниже, °/с'],['stillAccMg','«Неподвижна»: ускорение ±, мg'],['stillMs','Держать неподвижно до «готов», мс'],['restDpsX10','«Лежит на столе»: дрожание ниже, °/с ×10 (рука ~58, стол ~3; 0 — не различать)'],['armMs','Ждать начала жеста после «готов», мс'],
    ['startDps','Начало жеста: гироскоп выше, °/с'],['startMg','…или ускорение выше, мg'],['prerollMs','Брать до начала, мс'],['endDps','Конец жеста: гироскоп ниже, °/с'],['endStillMs','Конец жеста: замереть на, мс'],
    ['minMs','Жест не короче, мс'],['maxMs','Жест не длиннее, мс'],['shakeRevX10','Тряска: разворотов в секунду ×10 (0 — выкл)'],['cooldownMs','Пауза после жеста, мс']]],
- ['Распознавание',[['defThr','Порог по умолчанию (меньше — строже)'],['marginPct','Уверенность: лучший не больше % от второго'],['bandPct','Растяжение по времени, %'],['wDir','Вес: направление кончика (16 = 1)'],['wAcc','Вес: ускорение'],['wTwist','Вес: проворот']]],
+ ['Распознавание',[['defThr','Порог по умолчанию (0 — без порога, решает ближайший; меньше — строже)'],['dtwMode','DTW: 0 — все каналы вместе, 1 — по группам, 2 — каждая ось отдельно (как старая палочка)'],['marginPct','Уверенность: лучший не больше % от второго'],['bandPct','Растяжение по времени, %'],['wDir','Вес: направление кончика (16 = 1)'],['wAcc','Вес: ускорение'],['wTwist','Вес: проворот']]],
  ['Люмос',[['lumosSec','Гореть, с'],['lumR','Красный 0–255'],['lumG','Зелёный 0–255'],['lumB','Синий 0–255']],'lumos'],
  ['ИК',[['irRepeat','Повторов каждого кода'],['irGapMs','Пауза между кадрами, мс'],['irKHz','Несущая, кГц']]]];
 let CFG={};

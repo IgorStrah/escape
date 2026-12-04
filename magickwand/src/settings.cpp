@@ -26,7 +26,7 @@ static void defaults() {
   cfg.minMs = 400;    cfg.maxMs = 2500;     cfg.shakeRevX10 = 40; cfg.cooldownMs = 800;
 
   cfg.wDir = 16; cfg.wAcc = 2; cfg.wTwist = 8;   // ускорение нормировано по пику, вес 2 (проверено на эталонах люмоса)
-  cfg.bandPct = 25; cfg.marginPct = 85; cfg.defThr = 400;
+  cfg.bandPct = 25; cfg.marginPct = 85; cfg.defThr = 0;   // 0 — без порога
 
   cfg.lumosSec = 30; cfg.lumR = 255; cfg.lumG = 230; cfg.lumB = 180;
 
@@ -34,6 +34,7 @@ static void defaults() {
 
   cfg.axis[0] = 1; cfg.axis[1] = 0; cfg.axis[2] = 0;
 
+  cfg.dtwMode = 2;        // как в старой палочке
   cfg.restDpsX10 = 15;    // замер: лежит 0,2–0,4 °/с, замершая рука 5,8 °/с
 }
 
@@ -86,7 +87,8 @@ static const Field FIELDS[] = {
   {"wTwist", T_U8, &cfg.wTwist, 0, 64},
   {"bandPct", T_U8, &cfg.bandPct, 5, 100},
   {"marginPct", T_U8, &cfg.marginPct, 10, 100},
-  {"defThr", T_U16, &cfg.defThr, 1, 60000},
+  {"defThr", T_U16, &cfg.defThr, 0, 60000},
+  {"dtwMode", T_U8, &cfg.dtwMode, 0, 2},
   {"lumosSec", T_U16, &cfg.lumosSec, 1, 3600},
   {"lumR", T_U8, &cfg.lumR, 0, 255},
   {"lumG", T_U8, &cfg.lumG, 0, 255},

@@ -96,7 +96,12 @@ void clearSpell(int s) {
   saveSpell(s);
 }
 
-uint32_t threshold(int s) { return meta[s].thr ? meta[s].thr : cfg.defThr; }
+// Порог: свой у заклинания, иначе общий; 0 — порога нет (как в старой палочке: решает ближайший эталон,
+// «не заклинание» отсекает класс «шум»).
+uint32_t threshold(int s) {
+  uint32_t t = meta[s].thr ? meta[s].thr : cfg.defThr;
+  return t ? t : UINT32_MAX;
+}
 
 // Сила взмаха у одного человека гуляет в разы (люмос: пик 6–9,5 g), а форма та же.
 // Перед сравнением ускорение каждого жеста приводится к одному пику — сравниваем форму, не силу.
@@ -130,7 +135,7 @@ Result recognize(const motion::Attempt& a) {
     for (int t = 0; t < MAX_TPL; t++) {
       if (!tpl[s][t].used) continue;
       normAcc(tpl[s][t].pts, nt);
-      uint32_t sc = dtwScore(na, nt, band, cfg.wDir, cfg.wAcc, cfg.wTwist, r.best[s]);
+      uint32_t sc = dtwScoreMode(na, nt, band, cfg.wDir, cfg.wAcc, cfg.wTwist, cfg.dtwMode, r.best[s]);
       if (sc < r.best[s]) { r.best[s] = sc; r.bestTpl[s] = t; }
     }
   }

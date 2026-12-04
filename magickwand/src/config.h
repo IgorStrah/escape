@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "0.14"
+#define FW_VERSION "0.15"
 
 // ---- Пины: плата magik_wand (ESP32-C3FH4) = прототип на C3 SuperMini ----
 // 2, 8, 9 — strapping, 18/19 — USB: под периферию не берём.

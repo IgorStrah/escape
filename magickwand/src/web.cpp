@@ -120,7 +120,7 @@ static void hAttempt() {
   o += ",\"acc\":"; o += r.accepted;
   o += ",\"reason\":"; jstr(o, r.reason ? r.reason : "");
   o += ",\"us\":"; o += r.us;
-  o += ",\"thr\":"; o += r.spell >= 0 ? spells::threshold(r.spell) : 0;
+  { uint32_t t = r.spell >= 0 ? spells::threshold(r.spell) : 0; o += ",\"thr\":"; o += t == UINT32_MAX ? 0 : t; }   // 0 — без порога
   o += ",\"best\":[";
   for (int s = 0; s < MAX_SPELLS; s++) { if (s) o += ','; jscore(o, r.best[s]); }
   o += "],\"bestTpl\":[";
