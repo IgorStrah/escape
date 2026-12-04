@@ -14,6 +14,9 @@ static inline float len(const V3& a) { return sqrtf(dot(a, a)); }
 
 static const float DEG2RAD = 0.01745329252f;
 static const float DT = SAMPLE_MS / 1000.0f;
+static float    s_dt = DT;          // реальный шаг между опросами (Wi-Fi может задержать задачу)
+static uint16_t s_gapCap = 0;       // самый большой пропуск за жест, мс
+static volatile uint16_t s_gapWin = 0, s_gapLast = 0;   // за последние 2 с — для диагностики
 
 // ---- состояние фильтра ----
 static float q0 = 1, q1 = 0, q2 = 0, q3 = 0;   // тело → мир
@@ -76,7 +79,7 @@ static void mahony(float gx, float gy, float gz, V3 a, bool useAcc, float kp) {
       gx += 2 * kp * ex; gy += 2 * kp * ey; gz += 2 * kp * ez;
     }
   }
-  gx *= 0.5f * DT; gy *= 0.5f * DT; gz *= 0.5f * DT;
+  gx *= 0.5f * s_dt; gy *= 0.5f * s_dt; gz *= 0.5f * s_dt;
   float qa = q0, qb = q1, qc = q2;
   q0 += (-qb * gx - qc * gy - q3 * gz);
   q1 += (qa * gx + qc * gz - q3 * gy);
@@ -118,6 +121,7 @@ static void finalize(uint8_t pre) {
   A.nRaw = n;
   A.pre = pre;
   A.revHz = revHz;
+  A.gapMs = s_gapCap;
   for (int k = 0; k < N_PTS; k++) {
     float pos = (float)k * (n - 1) / (N_PTS - 1);
     int i = (int)pos;
@@ -171,7 +175,7 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
         for (int i = pre; i >= 1; i--) {
           s_cap[s_capN++] = s_ring[(s_ringPos + PREROLL_MAX - i) % PREROLL_MAX];
         }
-        s_rev = 0; s_haveStrong = false; s_endCnt = 0;
+        s_rev = 0; s_haveStrong = false; s_endCnt = 0; s_gapCap = 0;
         toState(S_CAPTURE);
       } else if (s_cnt * SAMPLE_MS > cfg.armMs) {
         s_needMotion = true;          // держал и не колдовал — не будим снова, пока не шевельнёт
@@ -251,7 +255,7 @@ static void process(const float graw[3], const float araw[3]) {
   V3 l = rotate(a); l.z -= 1.f;
   float linMag = len(l);
 
-  Sample smp = {{d.x, d.y, d.z}, {l.x, l.y, l.z}, dot(g, L) * DT};
+  Sample smp = {{d.x, d.y, d.z}, {l.x, l.y, l.z}, dot(g, L) * s_dt};
   segment(smp, g, gm, linMag, still);
 
   if ((s_samples & 3) == 0) {
@@ -269,14 +273,23 @@ static void process(const float graw[3], const float araw[3]) {
 static void task(void*) {
   TickType_t last = xTaskGetTickCount();
   uint32_t t0 = millis(), n0 = 0;
+  uint32_t prevUs = micros();
   for (;;) {
     vTaskDelayUntil(&last, pdMS_TO_TICKS(SAMPLE_MS));
+    uint32_t nowUs = micros();
+    uint32_t dUs = nowUs - prevUs;
+    prevUs = nowUs;
+    uint16_t dMs = (uint16_t)min<uint32_t>((dUs + 500) / 1000, 60000);
+    s_dt = constrain(dUs * 1e-6f, 0.001f, 0.05f);
+    if (dMs > s_gapWin) s_gapWin = dMs;
+    if (s_state == S_CAPTURE && dMs > s_gapCap) s_gapCap = dMs;
     float g[3], a[3];
     if (s_imuOk && imu::read(g, a)) process(g, a);
     else s_err++;
-    feedback::tick(SAMPLE_MS);
+    feedback::tick(dMs ? dMs : 1);
     if (millis() - t0 >= 2000) {
       s_rate = (s_samples - n0) * 1000.f / (millis() - t0);
+      s_gapLast = s_gapWin; s_gapWin = 0;
       t0 = millis(); n0 = s_samples;
       battery::poll();   // весь I2C — в этой задаче
     }
@@ -320,6 +333,7 @@ void raw(float g[3], float a[3]) {
 }
 float gyroMag() { return s_gyroMag; }
 void  biasDps(float b[3]) { b[0] = s_bias.x; b[1] = s_bias.y; b[2] = s_bias.z; }
+uint16_t gapMs() { return s_gapLast; }
 float rateHz() { return s_rate; }
 uint32_t errors() { return s_err; }
 

@@ -10,6 +10,7 @@
  *        Переключатель «выключать Wi-Fi после первого заклинания» (по умолчанию выкл).
  */
 #include <Arduino.h>
+#include <WiFi.h>
 #include "config.h"
 #include "settings.h"
 #include "motion.h"
@@ -51,7 +52,7 @@ static void onAttempt(const motion::Attempt& a) {
   app::hasLast = true;
   app::lastTraining = training;
   app::HistItem& h = app::hist[app::histCount % app::HIST_N];
-  h = {a.seq, a.durMs, r.spell, r.second, r.score, r.secondScore, r.accepted, (uint8_t)training, r.reason};
+  h = {a.seq, a.durMs, r.spell, r.second, r.score, r.secondScore, r.accepted, (uint8_t)training, r.reason, a.gapMs, (uint8_t)(WiFi.status() == WL_CONNECTED)};
   app::histCount++;
 
   Serial.printf("[cast] #%u %u мс → %d (%s) score %d / второй %d (%d), %u мкс%s\n",

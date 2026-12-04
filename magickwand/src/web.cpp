@@ -144,6 +144,8 @@ static void hHistory() {
     o += ",\"acc\":"; o += h.accepted;
     o += ",\"train\":"; o += h.training;
     o += ",\"reason\":"; jstr(o, h.reason ? h.reason : "");
+    o += ",\"gap\":"; o += h.gapMs;
+    o += ",\"net\":"; o += h.wifi;
     o += '}';
   }
   o += ']';
@@ -290,6 +292,7 @@ static void hDiag() {
   o += ",\"scan\":"; jstr(o, imu::scan().c_str());
   o += ",\"imu\":"; o += motion::imuOk() ? 1 : 0;
   o += ",\"rate\":"; o += String(motion::rateHz(), 1);
+  o += ",\"gapMs\":"; o += motion::gapMs();
   o += ",\"err\":"; o += motion::errors();
   o += ",\"int\":"; o += imu::intCount();
   o += ",\"ms\":"; o += millis();

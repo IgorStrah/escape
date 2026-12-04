@@ -12,6 +12,8 @@ struct HistItem {
   uint32_t score, secondScore;
   uint8_t  accepted, training;
   const char* reason;
+  uint16_t gapMs;      // самый большой пропуск опроса датчика за жест
+  uint8_t  wifi;       // 1 — в момент жеста была связь с сетью квеста
 };
 
 static const int HIST_N = 30;

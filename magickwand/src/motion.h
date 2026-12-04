@@ -21,6 +21,7 @@ struct Attempt {
   uint16_t nRaw;
   uint8_t  pre;
   float    revHz;
+  uint16_t gapMs;    // самый большой пропуск опроса датчика во время жеста
   int16_t  pts[N_PTS][N_CH];
 };
 
@@ -47,6 +48,7 @@ void  raw(float g[3], float a[3]);
 float gyroMag();
 void  biasDps(float b[3]);
 float rateHz();
+uint16_t gapMs();   // самый большой пропуск опроса за последние 2 с
 uint32_t errors();
 
 // Калибровка «кончик вверх»: продольная ось = среднее ускорение. false — палочка не неподвижна.

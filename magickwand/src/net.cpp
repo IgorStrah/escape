@@ -102,12 +102,20 @@ void loop() {
       s_mode = M_STA;
       WiFi.setSleep(cfg.wifiSleep ? true : false);
       WiFi.setTxPower((wifi_power_t)cfg.txQdBm);   // до подключения не держится — ставим ещё раз
+      // Автопереподключение ядра сканирует эфир без остановки, пока сети нет, и душит задачу датчика
+      // (C3 одноядерный). Потеряли сеть — Wi-Fi выключается до перезагрузки.
+      WiFi.setAutoReconnect(false);
       Serial.printf("[WiFi] %s, %s, rssi %d\n", cfg.ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI());
       startServices();
     } else if (millis() - s_t0 > STA_TIMEOUT_MS) {
       Serial.println("[WiFi] сети нет 35 с");
       startAp();
     }
+  }
+  // Сеть квеста пропала (ушли из зоны) — больше не ищем до перезагрузки: поиск сети душит задачу датчика.
+  if (s_mode == M_STA && WiFi.status() != WL_CONNECTED) {
+    Serial.println("[WiFi] связь с сетью квеста пропала");
+    turnOff();
   }
   // Своя точка нужна только для настройки: никто не подключился за 3 мин — гасим радио до перезагрузки.
   if (s_mode == M_AP) {
