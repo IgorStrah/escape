@@ -9,6 +9,7 @@ static volatile uint8_t  s_phase = 0;   // 0 выкл, 1 подъём, 2 уде�
 static volatile uint8_t  s_level = 0;
 static volatile uint16_t s_rise = 0, s_hold = 0, s_fall = 0;
 static volatile uint16_t s_t = 0;
+static volatile uint16_t s_quiet = 1000;   // мс после остановки мотора
 
 void begin() {
   ledcAttach(PIN_VIBRO, 20000, 10);   // 20 кГц — не пищит
@@ -19,6 +20,7 @@ void begin() {
 static void start(uint8_t level, uint16_t rise, uint16_t hold, uint16_t fall) {
   s_phase = 0;
   s_level = level; s_rise = rise; s_hold = hold; s_fall = fall; s_t = 0;
+  s_quiet = 0;
   s_phase = 1;
 }
 
@@ -26,10 +28,15 @@ void vibroReady() { start(cfg.rdyLevel, cfg.rdyRiseMs, cfg.rdyHoldMs, cfg.rdyFal
 void vibroOk()    { start(cfg.okLevel, cfg.okRiseMs, 0, 0); }
 void vibroTest(uint8_t l, uint16_t r, uint16_t h, uint16_t f) { start(l, r, h, f); }
 
+bool vibroBusy() { return s_phase != 0 || s_quiet < 150; }
+
 void tick(uint16_t dt) {
   float k = 0;
   switch (s_phase) {
-    case 0: ledcWrite(PIN_VIBRO, 0); return;
+    case 0:
+      ledcWrite(PIN_VIBRO, 0);
+      if (s_quiet < 1000) s_quiet += dt;
+      return;
     case 1:
       s_t += dt;
       k = s_rise ? (float)s_t / s_rise : 1.f;

@@ -162,6 +162,8 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
       break;
 
     case S_ARMED:
+      // пока дрожит вибро «готов» (и чуть после), тряска от мотора — не начало жеста
+      if (feedback::vibroBusy()) { s_cnt = 0; break; }
       if (gm > cfg.startDps || linMag * 1000 > cfg.startMg) {
         uint16_t pre = min<uint16_t>(cfg.prerollMs / SAMPLE_MS, s_ringFill);
         if (pre > PREROLL_MAX - 1) pre = PREROLL_MAX - 1;
