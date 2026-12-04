@@ -11,6 +11,7 @@ void loop();                // светодиод (Люмос), из loop()
 void vibroReady();          // замер: слабо, быстро нарастает, держится
 void vibroOk();             // заклинание ушло: коротко, быстро нарастает до максимума
 void vibroTest(uint8_t level, uint16_t riseMs, uint16_t holdMs, uint16_t fallMs);
+void vibroStopWait();       // жест начался / ждать перестали — погасить слабое вибро
 bool vibroBusy();          // мотор крутится или только что остановился — датчик видит его тряску
 
 void lumos(uint16_t sec);   // зажечь кончик на sec секунд

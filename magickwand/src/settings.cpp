@@ -18,8 +18,8 @@ static void defaults() {
   cfg.irInTraining = 0;
   cfg.txQdBm = 78;   // 19,5 дБм (полная). Обрывы OTA 2026-12-04 были от отпаявшегося аккумулятора, не от мощности
 
-  cfg.rdyLevel = 45; cfg.rdyRiseMs = 40; cfg.rdyHoldMs = 150; cfg.rdyFallMs = 40;
-  cfg.okLevel = 100; cfg.okRiseMs = 120;
+  cfg.rdyLevel = 45; cfg.rdyRiseMs = 40; cfg.rdyHoldMs = 0; cfg.rdyFallMs = 500;   // «готов»: много → мало (спад в waitLevel)
+  cfg.okLevel = 90; cfg.okRiseMs = 400;   // удалось: мало → много, 0 → 90% за 400 мс и стоп
 
   cfg.stillDps = 40;  cfg.stillAccMg = 200; cfg.stillMs = 250; cfg.armMs = 4000;
   cfg.startDps = 120; cfg.startMg = 600;    cfg.prerollMs = 100;
@@ -34,6 +34,9 @@ static void defaults() {
   cfg.irRepeat = 2; cfg.irGapMs = 250; cfg.irKHz = 36;   // как у старой палочки — приёмники Tiny_ir_*
 
   cfg.axis[0] = 1; cfg.axis[1] = 0; cfg.axis[2] = 0;
+
+  cfg.waitLevel = 20;     // замер 2026-12-04: в руке 25% трясёт ≤15 °/с (жест начинается со 120); 20% мотор почти не крутит
+  cfg.restDpsX10 = 15;    // замер: лежит 0,2–0,4 °/с, замершая рука 5,8 °/с
 }
 
 void settingsLoad() {
@@ -43,7 +46,8 @@ void settingsLoad() {
   Settings tmp;
   size_t n = p.getBytes("cfg", &tmp, sizeof(tmp));
   p.end();
-  if (n == sizeof(tmp) && tmp.magic == MAGIC) cfg = tmp;
+  // Блоб старой версии короче (новые поля дописаны в конец) — берём что есть, остальное по умолчанию.
+  if (n >= offsetof(Settings, waitLevel) && n <= sizeof(tmp) && tmp.magic == MAGIC) memcpy(&cfg, &tmp, n);
   if (cfg.wandNo < 1 || cfg.wandNo > 10) cfg.wandNo = 1;
 }
 
@@ -98,6 +102,8 @@ static const Field FIELDS[] = {
   {"irRepeat", T_U8, &cfg.irRepeat, 1, 5},
   {"irGapMs", T_U16, &cfg.irGapMs, 20, 2000},
   {"irKHz", T_U8, &cfg.irKHz, 30, 56},
+  {"waitLevel", T_U8, &cfg.waitLevel, 0, 100},
+  {"restDpsX10", T_U16, &cfg.restDpsX10, 0, 500},
 };
 
 static void jsonStr(String& o, const char* s) {

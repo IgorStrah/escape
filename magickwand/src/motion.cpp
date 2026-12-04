@@ -41,6 +41,10 @@ static volatile State s_state = S_IDLE;
 static uint16_t s_cnt = 0;          // счётчик отсчётов в состоянии
 static uint16_t s_stillCnt = 0, s_endCnt = 0;
 static bool     s_needMotion = false;
+// дрожание за время замера: лежит на столе ~0,3 °/с, замершая рука ~6 °/с
+static float    s_trSum[3], s_trSq[3];
+static uint16_t s_trN = 0;
+static float    s_tremor = 0;
 static uint16_t s_rev = 0;
 static bool     s_haveStrong = false;
 static V3       s_lastStrong;
@@ -160,6 +164,10 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
     case S_IDLE:
       if (s_needMotion && gm > cfg.stillDps * 2) s_needMotion = false;
       if (!s_needMotion && s_stillCnt * SAMPLE_MS >= cfg.stillMs) {
+        if (cfg.restDpsX10 && s_tremor * 10 < cfg.restDpsX10) {
+          s_needMotion = true;        // лежит — не будим, пока не возьмут в руку
+          break;
+        }
         toState(S_ARMED);
         feedback::vibroReady();
       }
@@ -176,9 +184,11 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
           s_cap[s_capN++] = s_ring[(s_ringPos + PREROLL_MAX - i) % PREROLL_MAX];
         }
         s_rev = 0; s_haveStrong = false; s_endCnt = 0; s_gapCap = 0;
+        feedback::vibroStopWait();
         toState(S_CAPTURE);
       } else if (s_cnt * SAMPLE_MS > cfg.armMs) {
         s_needMotion = true;          // держал и не колдовал — не будим снова, пока не шевельнёт
+        feedback::vibroStopWait();
         toState(S_IDLE);
       }
       break;
@@ -225,6 +235,22 @@ static void process(const float graw[3], const float araw[3]) {
 
   bool accCalm = fabsf(am - 1.f) * 1000 < cfg.stillAccMg;
   bool still = accCalm && gm < cfg.stillDps;
+
+  // дрожание (СКО сырого гироскопа) за текущий отрезок неподвижности — от смещения нуля не зависит
+  if (!still) s_trN = 0;
+  else {
+    if (s_trN >= 2000) s_trN = 0;   // окно не длиннее 10 с — суммы во float не расползаются
+    if (s_trN == 0) for (int i = 0; i < 3; i++) { s_trSum[i] = 0; s_trSq[i] = 0; }
+    s_trN++;
+    float v = 0;
+    for (int i = 0; i < 3; i++) {
+      s_trSum[i] += graw[i]; s_trSq[i] += graw[i] * graw[i];
+      float m = s_trSum[i] / s_trN;
+      float d = s_trSq[i] / s_trN - m * m;
+      if (d > 0) v += d;
+    }
+    s_tremor = sqrtf(v);
+  }
 
   // Смещение нуля гироскопа (у LSM6DS3 до ±10 °/с): подстраиваем, когда сырые показания
   // стабильны (палочка лежит) — по разбросу, а не по величине, иначе большое смещение не поймать.
@@ -334,6 +360,7 @@ void raw(float g[3], float a[3]) {
 float gyroMag() { return s_gyroMag; }
 void  biasDps(float b[3]) { b[0] = s_bias.x; b[1] = s_bias.y; b[2] = s_bias.z; }
 uint16_t gapMs() { return s_gapLast; }
+float tremorDps() { return s_tremor; }
 float rateHz() { return s_rate; }
 uint32_t errors() { return s_err; }
 

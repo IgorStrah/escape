@@ -293,6 +293,7 @@ static void hDiag() {
   o += ",\"imu\":"; o += motion::imuOk() ? 1 : 0;
   o += ",\"rate\":"; o += String(motion::rateHz(), 1);
   o += ",\"gapMs\":"; o += motion::gapMs();
+  o += ",\"tremor\":"; o += String(motion::tremorDps(), 2);
   o += ",\"err\":"; o += motion::errors();
   o += ",\"int\":"; o += imu::intCount();
   o += ",\"ms\":"; o += millis();

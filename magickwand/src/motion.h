@@ -48,6 +48,7 @@ void  raw(float g[3], float a[3]);
 float gyroMag();
 void  biasDps(float b[3]);
 float rateHz();
+float tremorDps();  // дрожание за текущий замер (лежит ~0,3, рука ~6)
 uint16_t gapMs();   // самый большой пропуск опроса за последние 2 с
 uint32_t errors();
 
