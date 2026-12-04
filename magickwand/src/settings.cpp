@@ -18,10 +18,10 @@ static void defaults() {
   cfg.irInTraining = 0;
   cfg.txQdBm = 78;   // 19,5 дБм (полная). Обрывы OTA 2026-12-04 были от отпаявшегося аккумулятора, не от мощности
 
-  cfg.rdyLevel = 35; cfg.rdyRiseMs = 60; cfg.rdyHoldMs = 500; cfg.rdyFallMs = 60;
+  cfg.rdyLevel = 45; cfg.rdyRiseMs = 40; cfg.rdyHoldMs = 150; cfg.rdyFallMs = 40;
   cfg.okLevel = 100; cfg.okRiseMs = 120;
 
-  cfg.stillDps = 20;  cfg.stillAccMg = 100; cfg.stillMs = 400; cfg.armMs = 4000;
+  cfg.stillDps = 40;  cfg.stillAccMg = 200; cfg.stillMs = 250; cfg.armMs = 4000;
   cfg.startDps = 120; cfg.startMg = 600;    cfg.prerollMs = 100;
   cfg.endDps = 40;    cfg.endStillMs = 150;
   cfg.minMs = 400;    cfg.maxMs = 2500;     cfg.shakeRevX10 = 40; cfg.cooldownMs = 800;
