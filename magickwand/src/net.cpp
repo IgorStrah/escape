@@ -6,6 +6,7 @@
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include "esp_ota_ops.h"
+#include "diaglog.h"
 
 // ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
 // Палочка к хабу не подключается, поэтому прошивка считается рабочей,
@@ -115,6 +116,7 @@ void loop() {
   // Сеть квеста пропала (ушли из зоны) — больше не ищем до перезагрузки: поиск сети душит задачу датчика.
   if (s_mode == M_STA && WiFi.status() != WL_CONNECTED) {
     Serial.println("[WiFi] связь с сетью квеста пропала");
+    diaglog::wifiOff("пропала сеть квеста");
     turnOff();
   }
   // Своя точка нужна только для настройки: никто не подключился за 3 мин — гасим радио до перезагрузки.
@@ -124,6 +126,7 @@ void loop() {
       s_apUsed = true;
     } else if (!s_apUsed && !s_pending && millis() - s_apStart > AP_IDLE_OFF_MS) {
       Serial.println("[WiFi] к своей точке никто не подключился за 3 мин");
+      diaglog::wifiOff("к своей точке никто не подключился");
       turnOff();
     }
   }
@@ -138,6 +141,7 @@ void turnOff() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   s_mode = M_OFF;
+  diaglog::log("Wi-Fi выключен, loop идёт дальше");
 }
 
 Mode   mode() { return s_mode; }

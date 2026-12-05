@@ -11,6 +11,7 @@
  */
 #include <Arduino.h>
 #include <WiFi.h>
+#include "diaglog.h"
 #include "config.h"
 #include "settings.h"
 #include "motion.h"
@@ -55,6 +56,9 @@ static void onAttempt(const motion::Attempt& a) {
   app::HistItem& h = app::hist[app::histCount % app::HIST_N];
   h = {a.seq, a.durMs, r.spell, r.second, r.score, r.secondScore, r.accepted, (uint8_t)training, r.reason, a.gapMs, (uint8_t)(WiFi.status() == WL_CONNECTED)};
   app::histCount++;
+  if (net::mode() == net::M_OFF)
+    diaglog::log("попытка #%lu %u мс → %d %s (%ld)", (unsigned long)a.seq, a.durMs, r.spell, r.reason,
+                 r.score == UINT32_MAX ? -1L : (long)r.score);
 
   Serial.printf("[cast] #%u %u мс → %d (%s) score %d / второй %d (%d), %u мкс%s\n",
                 a.seq, a.durMs, r.spell, r.reason,
@@ -62,7 +66,7 @@ static void onAttempt(const motion::Attempt& a) {
                 r.secondScore == UINT32_MAX ? -1 : (int)r.secondScore, r.us,
                 training ? " [тренировка]" : "");
 
-  if (r.accepted && !training && cfg.wifiOffAfterCast && !net::otaPending()) net::turnOff();
+  if (r.accepted && !training && cfg.wifiOffAfterCast && !net::otaPending()) { diaglog::wifiOff("после заклинания (настройка)"); net::turnOff(); }
 }
 
 void setup() {
@@ -77,6 +81,7 @@ void setup() {
   feedback::begin();
   ir::begin();
   spells::begin();
+  diaglog::begin();
 
   if (motion::begin()) Serial.printf("[IMU] %s 0x%02X OK\n", imu::model(), imu::addr());
   else Serial.printf("[IMU] датчик не найден (шина: %s, id 0x%02X)\n", imu::scan().c_str(), imu::chipId());
@@ -92,6 +97,7 @@ void setup() {
 void loop() {
   static motion::Attempt a;
   if (motion::takeAttempt(a)) onAttempt(a);
+  diaglog::loopTick();
   net::loop();
   web::loop();
   feedback::loop();

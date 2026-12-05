@@ -3,6 +3,7 @@
 #include "app.h"
 #include "settings.h"
 #include "net.h"
+#include "diaglog.h"
 #include "imu.h"
 #include "battery.h"
 #include "feedback.h"
@@ -424,6 +425,7 @@ void begin() {
   srv.on("/api/settings", HTTP_POST, hSettingsSet);
   srv.on("/api/calib", HTTP_POST, hCalib);
   srv.on("/api/diag", HTTP_GET, hDiag);
+  srv.on("/api/log", HTTP_GET, []() { srv.send(200, "text/plain; charset=utf-8", diaglog::read()); });
   srv.on("/api/test", HTTP_POST, hTest);
   srv.on("/api/bench", HTTP_POST, hBench);
   srv.on("/api/reboot", HTTP_POST, hReboot);
