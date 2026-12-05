@@ -157,8 +157,21 @@ static void normAccM(int16_t x[][N_CH], int m) {
   for (int k = 0; k < m; k++) for (int c = 3; c < 6; c++) x[k][c] = (int16_t)lrintf(x[k][c] * f);
 }
 
+// Пик |ускорения без гравитации| (мg). Нормировка по пику стирает силу взмаха — без этой проверки
+// «мини-дёрг» или неподвижная палочка сравнивались с люмосом на равных (2026-12-05: перекладывание = люмос).
+static int peakOf(const int16_t x[][N_CH], int n) {
+  float mx = 0;
+  for (int k = 0; k < n; k++) {
+    float v = sqrtf((float)x[k][3] * x[k][3] + (float)x[k][4] * x[k][4] + (float)x[k][5] * x[k][5]);
+    if (v > mx) mx = v;
+  }
+  return (int)mx;
+}
+
 Result recognize(const motion::Attempt& a) {
   static int16_t na[DTW_MAX_M][N_CH], nt[N_PTS][N_CH];
+  int aPeak = peakOf(a.raw, a.nRaw10);
+  bool anyStrongEnough = false;
   Result r;
   memset(&r, 0, sizeof(r));
   r.spell = -1; r.second = -1; r.tpl = -1;
@@ -172,6 +185,9 @@ Result recognize(const motion::Attempt& a) {
     if (!meta[s].enabled) continue;
     for (int t = 0; t < MAX_TPL; t++) {
       if (!tpl[s][t].used) continue;
+      // сила: не слабее peakPct% этого эталона и не слабее minPeakMg (для «шума» — без проверки)
+      if (s > 0 && (aPeak < cfg.minPeakMg || aPeak * 100 < peakOf(tpl[s][t].pts, N_PTS) * cfg.peakPct)) continue;
+      if (s > 0) anyStrongEnough = true;
       normAcc(tpl[s][t].pts, nt);
       int m = resampleTo(a, tpl[s][t].durMs, na);
       normAccM(na, m);
@@ -193,7 +209,7 @@ Result recognize(const motion::Attempt& a) {
   if (a.pre == motion::PRE_SHORT) { r.reason = "передумал (дёрнул и замер)"; return r; }
   if (a.pre == motion::PRE_LONG)  { r.reason = "слишком долго"; return r; }
   if (a.pre == motion::PRE_SHAKE) { r.reason = "тряска"; return r; }
-  if (r.spell < 0)                { r.reason = "нет эталонов"; return r; }
+  if (r.spell < 0)                { r.reason = anyStrongEnough ? "нет эталонов" : "слишком слабо"; return r; }
   if (r.spell == 0)               { r.reason = "похоже на шум"; return r; }
   if (r.score > threshold(r.spell)) { r.reason = "выше порога"; return r; }
   if (r.second >= 0 && (uint64_t)r.score * 100 > (uint64_t)r.secondScore * cfg.marginPct) {

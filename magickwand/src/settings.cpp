@@ -36,7 +36,9 @@ static void defaults() {
 
   cfg.dtwMode = 2;
   cfg.winPct = 130;
-  cfg.endAccMg = 250;        // как в старой палочке
+  cfg.endAccMg = 250;
+  cfg.peakPct = 35;
+  cfg.minPeakMg = 1500;        // как в старой палочке
   cfg.restDpsX10 = 15;    // замер: лежит 0,2–0,4 °/с, замершая рука 5,8 °/с
 }
 
@@ -53,6 +55,8 @@ void settingsLoad() {
   // Поля, дописанные в конец блоба, могли прочитаться из выравнивающих нулей старой версии.
   if (!cfg.winPct) cfg.winPct = 130;
   if (!cfg.endAccMg) cfg.endAccMg = 250;
+  if (!cfg.peakPct) cfg.peakPct = 35;
+  if (!cfg.minPeakMg) cfg.minPeakMg = 1500;
 }
 
 void settingsSave() {
@@ -96,6 +100,8 @@ static const Field FIELDS[] = {
   {"dtwMode", T_U8, &cfg.dtwMode, 0, 2},
   {"winPct", T_U8, &cfg.winPct, 100, 250},
   {"endAccMg", T_U16, &cfg.endAccMg, 50, 2000},
+  {"peakPct", T_U8, &cfg.peakPct, 1, 100},
+  {"minPeakMg", T_U16, &cfg.minPeakMg, 100, 16000},
   {"lumosSec", T_U16, &cfg.lumosSec, 1, 3600},
   {"lumR", T_U8, &cfg.lumR, 0, 255},
   {"lumG", T_U8, &cfg.lumG, 0, 255},
