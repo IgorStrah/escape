@@ -19,5 +19,7 @@ void lumos(uint16_t sec);   // зажечь кончик на sec секунд
 void ledTest(uint8_t r, uint8_t g, uint8_t b, uint16_t ms);
 bool lumosOn();
 void lumosOff();
+void statusSearching();   // кончик красный: ищем сеть
+void statusGood();        // сеть устоялась (или решили без неё) — 3 вспышки синим и погас
 
 }

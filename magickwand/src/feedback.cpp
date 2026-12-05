@@ -118,6 +118,9 @@ void tick(uint16_t dt) {
 static uint32_t s_ledUntil = 0;
 static bool     s_ledOn = false, s_lumos = false;
 static uint8_t  s_r, s_g, s_b;
+static uint8_t  s_stat = 0;        // 0 нет, 1 красный, 2 мигаем синим
+static uint32_t s_statT0 = 0;
+static uint8_t  s_statShown = 255; // что сейчас горит от статуса (чтобы не дёргать WS2812 каждый цикл)
 
 void lumos(uint16_t sec) {
   s_r = cfg.lumR; s_g = cfg.lumG; s_b = cfg.lumB;
@@ -140,6 +143,29 @@ void lumosOff() {
   rgbLedWrite(PIN_LED, 0, 0, 0);
   s_ledOn = false;
   s_lumos = false;
+  s_statShown = 255;
+}
+
+// ---- состояние сети на кончике: красный — ищем сеть (распознавание может тормозить),
+//      3 вспышки синим — всё устоялось. Люмос и тест светодиода важнее. ----
+
+void statusSearching() { if (s_stat != 1) { s_stat = 1; s_statShown = 255; } }
+void statusGood() { if (s_stat == 1) { s_stat = 2; s_statT0 = millis(); s_statShown = 255; } }
+
+static void statusLoop() {
+  if (s_ledOn || s_stat == 0) return;
+  uint8_t want = 0;   // 0 выкл, 1 красный, 2 синий
+  if (s_stat == 1) want = 1;
+  else {
+    uint32_t t = millis() - s_statT0;
+    if (t >= 900) { s_stat = 0; want = 0; }
+    else want = (t % 300) < 150 ? 2 : 0;
+  }
+  if (want == s_statShown) return;
+  s_statShown = want;
+  if (want == 1) rgbLedWrite(PIN_LED, 40, 0, 0);
+  else if (want == 2) rgbLedWrite(PIN_LED, 0, 0, 120);
+  else rgbLedWrite(PIN_LED, 0, 0, 0);
 }
 
 void loop() {
@@ -147,7 +173,9 @@ void loop() {
     rgbLedWrite(PIN_LED, 0, 0, 0);
     s_ledOn = false;
     s_lumos = false;
+    s_statShown = 255;
   }
+  statusLoop();
 }
 
 }

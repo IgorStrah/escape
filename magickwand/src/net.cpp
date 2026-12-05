@@ -7,6 +7,7 @@
 #include <ArduinoOTA.h>
 #include "esp_ota_ops.h"
 #include "diaglog.h"
+#include "feedback.h"
 
 // ---- Автооткат OTA (правило ~/.claude/CLAUDE.md) ----
 // Палочка к хабу не подключается, поэтому прошивка считается рабочей,
@@ -23,6 +24,8 @@ static bool     s_pending = false;
 static String   s_host;
 static uint32_t s_apStart = 0;
 static bool     s_apUsed = false;   // к своей точке кто-то подключался
+static uint32_t s_lostAt = 0;       // когда пропала связь с сетью квеста (0 — связь есть)
+static const uint32_t LOST_OFF_MS = 20000;   // столько пытаемся переподключиться, потом Wi-Fi выкл
 
 static void startServices() {
   if (s_services) return;
@@ -62,6 +65,7 @@ void begin(bool forceAp) {
   WiFi.setHostname(s_host.c_str());
   if (forceAp) { startAp(); return; }
   WiFi.mode(WIFI_STA);
+  feedback::statusSearching();
   WiFi.setAutoReconnect(true);
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
@@ -107,17 +111,34 @@ void loop() {
       // (C3 одноядерный). Потеряли сеть — Wi-Fi выключается до перезагрузки.
       WiFi.setAutoReconnect(false);
       Serial.printf("[WiFi] %s, %s, rssi %d\n", cfg.ssid, WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      diaglog::log("подключилась к %s за %lu мс, rssi %d", cfg.ssid, (unsigned long)(millis() - s_t0), WiFi.RSSI());
       startServices();
+      feedback::statusGood();
     } else if (millis() - s_t0 > STA_TIMEOUT_MS) {
       Serial.println("[WiFi] сети нет 35 с");
+      diaglog::log("сеть %s не нашлась за 35 с — своя точка", cfg.ssid);
       startAp();
+      feedback::statusGood();
     }
   }
-  // Сеть квеста пропала (ушли из зоны) — больше не ищем до перезагрузки: поиск сети душит задачу датчика.
-  if (s_mode == M_STA && WiFi.status() != WL_CONNECTED) {
-    Serial.println("[WiFi] связь с сетью квеста пропала");
-    diaglog::wifiOff("пропала сеть квеста");
-    turnOff();
+  // Связь с сетью квеста пропала: моргание (слабый сигнал, OTA) — переподключаемся до 20 с, кончик красный.
+  // Не вернулась — ушли из зоны: Wi-Fi выкл до перезагрузки (поиск сети душит задачу датчика).
+  if (s_mode == M_STA) {
+    if (WiFi.status() == WL_CONNECTED) {
+      if (s_lostAt) {
+        diaglog::log("связь вернулась через %lu мс, rssi %d", (unsigned long)(millis() - s_lostAt), WiFi.RSSI());
+        s_lostAt = 0;
+        feedback::statusGood();
+      }
+    } else if (!s_lostAt) {
+      s_lostAt = millis();
+      diaglog::log("связь пропала — пробую переподключиться");
+      feedback::statusSearching();
+      WiFi.reconnect();
+    } else if (millis() - s_lostAt > LOST_OFF_MS) {
+      diaglog::wifiOff("сеть квеста не вернулась за 20 с");
+      turnOff();
+    }
   }
   // Своя точка нужна только для настройки: никто не подключился за 3 мин — гасим радио до перезагрузки.
   if (s_mode == M_AP) {
@@ -141,6 +162,8 @@ void turnOff() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   s_mode = M_OFF;
+  s_lostAt = 0;
+  feedback::statusGood();
   diaglog::log("Wi-Fi выключен, loop идёт дальше");
 }
 
