@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FW_VERSION "0.19"
+#define FW_VERSION "0.20"
 
 // ---- Пины: плата magik_wand (ESP32-C3FH4) = прототип на C3 SuperMini ----
 // 2, 8, 9 — strapping, 18/19 — USB: под периферию не берём.
@@ -22,6 +22,8 @@
 #define N_CH         7    // направление кончика (3) + ускорение в мире (3) + проворот (1)
 #define CAP_MAX      640  // до 3,2 с сырых отсчётов
 #define PREROLL_MAX  64
+#define RAW_STEP_MS  10   // попытка целиком для сравнения с открытым концом: точка каждые 10 мс
+#define RAW_MAX      260  // до 2,6 с
 
 // ---- Заклинания ----
 #define MAX_SPELLS   11   // 0 = «шум» (отказ), 1..10 — заклинания

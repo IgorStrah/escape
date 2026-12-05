@@ -51,6 +51,7 @@ void saveMeta();
 
 Result recognize(const motion::Attempt& a);
 uint32_t threshold(int s);
+uint16_t windowMs();   // окно записи попытки, мс
 
 // Экспорт/импорт всей библиотеки одним бинарником
 size_t exportSize();

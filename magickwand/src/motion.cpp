@@ -2,6 +2,7 @@
 #include "imu.h"
 #include "settings.h"
 #include "feedback.h"
+#include "spells.h"
 #include "battery.h"
 #include <math.h>
 #include <atomic>
@@ -36,6 +37,7 @@ struct Sample { float d[3]; float l[3]; float tw; };
 static Sample s_ring[PREROLL_MAX];
 static uint16_t s_ringPos = 0, s_ringFill = 0;
 static Sample s_cap[CAP_MAX];
+static uint16_t s_winMs = 2500;   // окно записи на эту попытку (самый длинный эталон +%)
 static uint16_t s_capN = 0;
 static volatile State s_state = S_IDLE;
 static uint16_t s_cnt = 0;          // счётчик отсчётов в состоянии
@@ -101,10 +103,13 @@ static inline int16_t clamp16(float v) {
   return (int16_t)lrintf(v);
 }
 
+static uint8_t s_byWindow = 0;
+
 static void finalize(uint8_t pre) {
   uint16_t n = s_capN;
   float dur = n * SAMPLE_MS;
   float revHz = dur > 0 ? s_rev * 1000.f / dur : 0;
+  // Дёрнул и сразу замер — передумал (отмена). Окно не обрывает «коротко»: значит, вёл дальше.
   if (pre == PRE_OK && dur < cfg.minMs) pre = PRE_SHORT;
   if (pre == PRE_OK && cfg.shakeRevX10 && revHz * 10 > cfg.shakeRevX10) pre = PRE_SHAKE;
 
@@ -128,6 +133,7 @@ static void finalize(uint8_t pre) {
   A.pre = pre;
   A.revHz = revHz;
   A.gapMs = s_gapCap;
+  A.byWindow = s_byWindow;
   for (int k = 0; k < N_PTS; k++) {
     float pos = (float)k * (n - 1) / (N_PTS - 1);
     int i = (int)pos;
@@ -146,6 +152,20 @@ static void finalize(uint8_t pre) {
     A.pts[k][5] = clamp16(lz * 1000);
     A.pts[k][6] = clamp16(t * 5);
   }
+  // вся запись с шагом RAW_STEP_MS — для сравнения с открытым концом
+  const int STEP = RAW_STEP_MS / SAMPLE_MS;
+  uint16_t m = 0;
+  for (uint16_t i = 0; i < n && m < RAW_MAX; i += STEP, m++) {
+    const Sample& u = s_cap[i];
+    A.raw[m][0] = clamp16((c * u.d[0] - s * u.d[1]) * 1000);
+    A.raw[m][1] = clamp16((s * u.d[0] + c * u.d[1]) * 1000);
+    A.raw[m][2] = clamp16(u.d[2] * 1000);
+    A.raw[m][3] = clamp16((c * u.l[0] - s * u.l[1]) * 1000);
+    A.raw[m][4] = clamp16((s * u.l[0] + c * u.l[1]) * 1000);
+    A.raw[m][5] = clamp16(u.l[2] * 1000);
+    A.raw[m][6] = clamp16(u.tw * 5);
+  }
+  A.nRaw10 = m;
   s_pending.store(true);
 }
 
@@ -188,6 +208,7 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
           s_cap[s_capN++] = s_ring[(s_ringPos + PREROLL_MAX - i) % PREROLL_MAX];
         }
         s_rev = 0; s_haveStrong = false; s_endCnt = 0; s_gapCap = 0;
+        s_winMs = spells::windowMs();
         feedback::vibroStopWait();
         toState(S_CAPTURE);
       } else if (s_cnt * SAMPLE_MS > cfg.armMs) {
@@ -206,15 +227,18 @@ static void segment(const Sample& smp, const V3& g, float gm, float linMag, bool
         s_lastStrong = g; s_haveStrong = true;
       }
 
-      bool calm = gm < cfg.endDps && linMag < 0.15f;
+      bool calm = gm < cfg.endDps && linMag * 1000 < cfg.endAccMg;   // «замер после» — с небольшим дрейфом руки
       s_endCnt = calm ? s_endCnt + 1 : 0;
       if (s_endCnt * SAMPLE_MS >= cfg.endStillMs) {
         s_capN = s_capN > s_endCnt ? s_capN - s_endCnt : 0;   // хвост покоя не нужен
+        s_byWindow = 0;
         finalize(PRE_OK);
         toState(S_COOL);
-      } else if (s_capN * SAMPLE_MS > cfg.maxMs + cfg.prerollMs || s_capN >= CAP_MAX) {
-        finalize(PRE_LONG);
-        s_needMotion = false;
+      } else if (s_capN * SAMPLE_MS >= s_winMs + cfg.prerollMs || s_capN >= CAP_MAX) {
+        // Окно кончилось: после заклинания палочку повели дальше (навели на предмет) — это уже не жест.
+        s_byWindow = 1;
+        finalize(PRE_OK);
+        s_needMotion = true;          // следующий «готов» — только после нового движения и замирания
         toState(S_COOL);
       }
       break;

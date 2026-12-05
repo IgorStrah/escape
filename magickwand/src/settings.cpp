@@ -22,8 +22,8 @@ static void defaults() {
 
   cfg.stillDps = 40;  cfg.stillAccMg = 200; cfg.stillMs = 250; cfg.armMs = 4000;
   cfg.startDps = 120; cfg.startMg = 600;    cfg.prerollMs = 100;
-  cfg.endDps = 40;    cfg.endStillMs = 150;
-  cfg.minMs = 400;    cfg.maxMs = 2500;     cfg.shakeRevX10 = 40; cfg.cooldownMs = 800;
+  cfg.endDps = 60;    cfg.endStillMs = 150;
+  cfg.minMs = 400;    cfg.maxMs = 2500;     cfg.shakeRevX10 = 0;   // тряска = «дёрнул и замер» (коротко), не развороты cfg.cooldownMs = 800;
 
   cfg.wDir = 16; cfg.wAcc = 2; cfg.wTwist = 8;   // ускорение нормировано по пику, вес 2 (проверено на эталонах люмоса)
   cfg.bandPct = 25; cfg.marginPct = 85; cfg.defThr = 1100;   // под DTW по осям + нормировку: свои люмосы ≤ ~700, чужой жест ~1750 (2026-12-04)
@@ -34,7 +34,9 @@ static void defaults() {
 
   cfg.axis[0] = 1; cfg.axis[1] = 0; cfg.axis[2] = 0;
 
-  cfg.dtwMode = 2;        // как в старой палочке
+  cfg.dtwMode = 2;
+  cfg.winPct = 130;
+  cfg.endAccMg = 250;        // как в старой палочке
   cfg.restDpsX10 = 15;    // замер: лежит 0,2–0,4 °/с, замершая рука 5,8 °/с
 }
 
@@ -48,6 +50,9 @@ void settingsLoad() {
   // Блоб старой версии короче (новые поля дописаны в конец) — берём что есть, остальное по умолчанию.
   if (n >= offsetof(Settings, waitLevel) && n <= sizeof(tmp) && tmp.magic == MAGIC) memcpy(&cfg, &tmp, n);
   if (cfg.wandNo < 1 || cfg.wandNo > 10) cfg.wandNo = 1;
+  // Поля, дописанные в конец блоба, могли прочитаться из выравнивающих нулей старой версии.
+  if (!cfg.winPct) cfg.winPct = 130;
+  if (!cfg.endAccMg) cfg.endAccMg = 250;
 }
 
 void settingsSave() {
@@ -89,6 +94,8 @@ static const Field FIELDS[] = {
   {"marginPct", T_U8, &cfg.marginPct, 10, 100},
   {"defThr", T_U16, &cfg.defThr, 0, 60000},
   {"dtwMode", T_U8, &cfg.dtwMode, 0, 2},
+  {"winPct", T_U8, &cfg.winPct, 100, 250},
+  {"endAccMg", T_U16, &cfg.endAccMg, 50, 2000},
   {"lumosSec", T_U16, &cfg.lumosSec, 1, 3600},
   {"lumR", T_U8, &cfg.lumR, 0, 255},
   {"lumG", T_U8, &cfg.lumG, 0, 255},

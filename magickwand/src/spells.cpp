@@ -118,9 +118,47 @@ static void normAcc(const int16_t in[N_PTS][N_CH], int16_t out[N_PTS][N_CH]) {
   }
 }
 
+// Окно записи попытки: самый длинный эталон заклинаний × winPct (у «шума» эталоны бывают длинными — не берём).
+uint16_t windowMs() {
+  uint16_t mx = 0;
+  for (int s = 1; s < MAX_SPELLS; s++) {
+    if (!meta[s].enabled) continue;
+    for (int t = 0; t < MAX_TPL; t++) if (tpl[s][t].used && tpl[s][t].durMs > mx) mx = tpl[s][t].durMs;
+  }
+  if (!mx) return cfg.maxMs;
+  uint32_t w = (uint32_t)mx * cfg.winPct / 100;
+  if (w > cfg.maxMs) w = cfg.maxMs;
+  if (w < cfg.minMs + 200) w = cfg.minMs + 200;
+  return (uint16_t)w;
+}
+
+// Попытка на временной сетке эталона длиной durMs (шаг durMs/63), не длиннее DTW_MAX_M точек.
+static int resampleTo(const motion::Attempt& a, uint16_t durMs, int16_t out[DTW_MAX_M][N_CH]) {
+  if (a.nRaw10 < 2 || durMs < 50) return 0;
+  float step = durMs / (float)(N_PTS - 1);            // мс между точками эталона
+  float total = (a.nRaw10 - 1) * (float)RAW_STEP_MS;  // мс в попытке
+  int m = (int)(total / step) + 1;
+  if (m > DTW_MAX_M) m = DTW_MAX_M;
+  for (int k = 0; k < m; k++) {
+    float pos = k * step / RAW_STEP_MS;
+    int i = (int)pos;
+    if (i >= a.nRaw10 - 1) i = a.nRaw10 - 2;
+    float f = pos - i;
+    if (f > 1) f = 1;
+    for (int c = 0; c < N_CH; c++) out[k][c] = (int16_t)lrintf(a.raw[i][c] + (a.raw[i + 1][c] - a.raw[i][c]) * f);
+  }
+  return m;
+}
+
+static void normAccM(int16_t x[][N_CH], int m) {
+  int mx = 0;
+  for (int k = 0; k < m; k++) for (int c = 3; c < 6; c++) { int v = abs(x[k][c]); if (v > mx) mx = v; }
+  float f = ACC_PEAK_MG / (float)(mx > 1000 ? mx : 1000);
+  for (int k = 0; k < m; k++) for (int c = 3; c < 6; c++) x[k][c] = (int16_t)lrintf(x[k][c] * f);
+}
+
 Result recognize(const motion::Attempt& a) {
-  static int16_t na[N_PTS][N_CH], nt[N_PTS][N_CH];
-  normAcc(a.pts, na);
+  static int16_t na[DTW_MAX_M][N_CH], nt[N_PTS][N_CH];
   Result r;
   memset(&r, 0, sizeof(r));
   r.spell = -1; r.second = -1; r.tpl = -1;
@@ -135,7 +173,9 @@ Result recognize(const motion::Attempt& a) {
     for (int t = 0; t < MAX_TPL; t++) {
       if (!tpl[s][t].used) continue;
       normAcc(tpl[s][t].pts, nt);
-      uint32_t sc = dtwScoreMode(na, nt, band, cfg.wDir, cfg.wAcc, cfg.wTwist, cfg.dtwMode, r.best[s]);
+      int m = resampleTo(a, tpl[s][t].durMs, na);
+      normAccM(na, m);
+      uint32_t sc = m ? dtwScoreMode(nt, na, m, band, cfg.wDir, cfg.wAcc, cfg.wTwist, cfg.dtwMode, r.best[s]) : UINT32_MAX;
       if (sc < r.best[s]) { r.best[s] = sc; r.bestTpl[s] = t; }
     }
   }
@@ -150,7 +190,7 @@ Result recognize(const motion::Attempt& a) {
   }
   r.us = micros() - t0;
 
-  if (a.pre == motion::PRE_SHORT) { r.reason = "слишком коротко"; return r; }
+  if (a.pre == motion::PRE_SHORT) { r.reason = "передумал (дёрнул и замер)"; return r; }
   if (a.pre == motion::PRE_LONG)  { r.reason = "слишком долго"; return r; }
   if (a.pre == motion::PRE_SHAKE) { r.reason = "тряска"; return r; }
   if (r.spell < 0)                { r.reason = "нет эталонов"; return r; }
@@ -206,7 +246,7 @@ uint32_t benchmark(int n) {
   int band = N_PTS * cfg.bandPct / 100;
   uint32_t t0 = micros();
   volatile uint32_t sink = 0;
-  for (int k = 0; k < n; k++) sink += dtwScore(A, B, band, cfg.wDir, cfg.wAcc, cfg.wTwist, UINT32_MAX);
+  for (int k = 0; k < n; k++) sink += dtwScoreMode(A, B, N_PTS, band, cfg.wDir, cfg.wAcc, cfg.wTwist, cfg.dtwMode, UINT32_MAX);
   return micros() - t0;
 }
 

@@ -111,6 +111,8 @@ static void hAttempt() {
   o += ",\"n\":"; o += a.nRaw;
   o += ",\"pre\":"; o += a.pre;
   o += ",\"rev\":"; o += String(a.revHz, 1);
+  o += ",\"win\":"; o += a.byWindow;
+  o += ",\"winMs\":"; o += spells::windowMs();
   o += ",\"train\":"; o += app::lastTraining ? 1 : 0;
   o += ",\"pts\":"; jpts(o, a.pts);
   o += ",\"res\":{\"spell\":"; o += r.spell;

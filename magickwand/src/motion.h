@@ -22,6 +22,9 @@ struct Attempt {
   uint8_t  pre;
   float    revHz;
   uint16_t gapMs;    // самый большой пропуск опроса датчика во время жеста
+  uint8_t  byWindow; // 1 — запись оборвало окно (палочку дальше куда-то вели), 0 — замерла
+  uint16_t nRaw10;   // точек в raw
+  int16_t  raw[RAW_MAX][N_CH];   // вся запись с шагом RAW_STEP_MS, те же каналы, что pts
   int16_t  pts[N_PTS][N_CH];
 };
 
