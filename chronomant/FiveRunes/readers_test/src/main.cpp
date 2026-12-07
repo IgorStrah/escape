@@ -93,6 +93,9 @@ const uint8_t RF_SETTINGS[] = {
 // Сколько раз PN532 ищет карту за один запрос: заводское 0xFF = бесконечно (пустой считыватель ждал весь таймаут).
 // 5 попыток: лежащую карту находит с первой, при нашей малой мощности одной попытки не хватало —
 // карта «мигала» 2–3 раза в секунду. Пустой считыватель отвечает чуть дольше — это не страшно.
+// Мощность поля по стендам (1..15). Стенд 4 (2026-12-07): на 3 карта мигала, на 6+ и на 1 не видна, на 2 — стабильно.
+const uint8_t RF_POWER[CHANNELS] = {3, 3, 3, 3, 2, 3, 3, 3};
+void sendRf(int ch, int P, int R = 5);
 const uint8_t RETRIES_SETTING[] = { 0x32, 0x05, 0xFF, 0x01, 0x05 };
 const uint16_t READ_TIMEOUT_MS = 100;   // запас: обычно ответ приходит быстрее
 
@@ -159,6 +162,15 @@ void sendSetting(const uint8_t *cmd, uint8_t len) {
   while (Wire.available()) Wire.read();
 }
 
+// Аналоговые настройки с мощностью поля P (1..15) и усилением приёмника R (0..7); канал мукса уже выбран
+void sendRf(int ch, int P, int R) {
+  uint8_t s[sizeof(RF_SETTINGS)]; memcpy(s, RF_SETTINGS, sizeof(s));
+  s[2] = (s[2] & 0x8F) | (R << 4);
+  s[3] = (P << 4) | 0x04;
+  s[4] = P == 3 ? 0x0F : (P * 63 + 7) / 15;          // 3 — как подобрано 2026-11-06 (0x0F)
+  sendSetting(s, sizeof(s));
+}
+
 void hubLog(const char *fmt, ...);
 // Настроить PN532 стенда ch (канал мукса уже выбран): true — считыватель есть и отвечает.
 bool initReader(int ch, bool quiet = false) {
@@ -170,7 +182,7 @@ bool initReader(int ch, bool quiet = false) {
   if (!v) { Log.printf("канал %d (мукс %d): на 0x24 кто-то есть, но PN532 не ответил\n", ch, READER_MUX[ch]); return false; }
   nfc.SAMConfig();
   sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
-  sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
+  sendRf(ch, RF_POWER[ch]);
   present[ch] = true;
   Log.printf("канал %d (мукс %d): PN532, прошивка %d.%d\n", ch, READER_MUX[ch], (int)(v >> 16) & 0xFF, (int)(v >> 8) & 0xFF);
   return true;
@@ -229,7 +241,7 @@ void pollReader(int ch) {
       if (nfc.getFirmwareVersion()) {
         nfc.SAMConfig();
         sendSetting(RETRIES_SETTING, sizeof(RETRIES_SETTING));
-        sendSetting(RF_SETTINGS, sizeof(RF_SETTINGS));
+        sendRf(ch, RF_POWER[ch]);
       }
     }
   } else readerFails[ch] = 0;
@@ -399,6 +411,18 @@ void command(String c) {
     hubLog("pca: MODE1 %02X MODE2 %02X PRESCALE %d (50 Гц ≈ 121)", rd(0x00) & 0xFF, rd(0x01) & 0xFF, rd(0xFE));
     pcaInit(); stopAll();
     hubLog("pca: настроил заново, PRESCALE %d, все 1500", rd(0xFE));
+  }
+  else if (c.startsWith("rf ")) {                // rf CH P [R] — мощность поля P (1..15, у всех 3) и усиление приёмника R (0..7, у всех 5) считывателю CH, вживую
+    int ch = -1, P = 3, R = 5;
+    sscanf(c.c_str() + 3, "%d %d %d", &ch, &P, &R);
+    if (ch < 0 || ch >= CHANNELS) { hubLog("rf: стенд?"); }
+    else {
+      P = constrain(P, 1, 15); R = constrain(R, 0, 7);
+      mux.selectChannel(READER_MUX[ch]);
+      sendRf(ch, P, R);
+      card[ch] = ""; misses[ch] = 0;
+      hubLog("rf: стенд %d мощность %d/15 приёмник %d/7 (до перезагрузки)", ch, P, R);
+    }
   }
   else if (c == "i2c" || c.startsWith("i2c ")) {   // i2c [N] — скан шины: общие адреса + каждый канал мукса; N проходов — стабильность
     int passes = c.length() > 4 ? max(1, (int)c.substring(4).toInt()) : 1;
