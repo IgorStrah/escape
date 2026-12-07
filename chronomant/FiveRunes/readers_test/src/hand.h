@@ -317,7 +317,7 @@ bool handGo(float a) {
   // после стопа серва доезжает по инерции ~17° (замер по фото 2026-12-07, стенд 1, оборот 3 с) — стоп раньше на столько
   const float COAST_S = 0.085f;                           // 0 → +17°, 0.14 → −11° по фото
   float dt = a / 360.0f * revS - COAST_S;
-  if (dt < 0) dt += revS;                                  // слишком близко за датчиком — на следующем круге
+  if (dt < 0.25f) dt += revS;                              // близко за датчиком (ноль ещё не досчитан) — на следующем круге, по живому обороту
   uint32_t due = zero + (uint32_t)(dt * 1e6f);
   while ((int32_t)(micros() - due) < 0) { idle(); delay(1); }
   handUs(1500);
@@ -337,6 +337,7 @@ const float GO_MIN = 45;
 void ticksFwd(int n);
 bool handReach(float T) {
   float w = wrap360(T);
+  return handGo(w);                                    // 2026-12-07: малые углы — go через лишний круг (щелчки копили ошибку, стенд 4)
   if (w >= GO_MIN) return handGo(w);
   int m = (int)ceilf((w + 30) / H.tickDeg);           // якорь ≈ 330° — go туда точный
   if (!handGo(wrap360(w + 360 - m * H.tickDeg))) return false;
