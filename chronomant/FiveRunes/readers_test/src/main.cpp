@@ -491,6 +491,19 @@ void command(String c) {
     busy = ""; servoUs[selected] = H.us; infoDirty = true;
     hubLog("wig: %d ticks (~%.0f deg) each way x2 around %.0f deg", n, n * H.tickDeg, lastGo);
   }
+  else if (c == "tickcal") {                    // длина щелчка: щёлкать вперёд, считать щелчки между двумя проходами датчика
+    busy = "tickcal"; infoDirty = true; passPoll();
+    int n = 0, got = 0, from = 0;
+    uint32_t pc = passCount;                       // счётчик проходов (newPass съедает handTrack)
+    while (got < 2 && n < 400 && pendingCmd != "stop") {
+      tickOnce(1); n++;
+      uint32_t t = millis(); while (millis() - t < 250) { idle(); delay(1); }
+      passPoll(); if (passCount != pc) { pc = passCount; got++; if (got == 1) from = n; }
+    }
+    if (got == 2 && n > from) { H.tickDeg = 360.0f / (n - from); handSave(); hubLog("tickcal: stand %d, %d ticks per turn = %.2f deg/tick", selected + 1, n - from, H.tickDeg); }
+    else hubLog("tickcal: failed (%d ticks, %d passes)", n, got);
+    busy = ""; servoUs[selected] = H.us; infoDirty = true;
+  }
   else if (c.startsWith("walk ")) {             // walk S E — встать на S° (через ноль), дальше только щелчками вперёд до E° (как в игре)
     float A = 0, B = 0;
     if (sscanf(c.c_str() + 5, "%f %f", &A, &B) != 2 || B < A) { hubLog("walk: walk S E (E >= S, deg from sensor)"); return; }

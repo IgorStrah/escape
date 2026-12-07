@@ -293,23 +293,32 @@ bool handGo(float a) {
   newPass();
   uint32_t t0 = millis(), prev = 0, zero = 0;
   while (!zero) {
-    if (millis() - t0 > (uint32_t)(revS * 3500)) {        // три оборота без датчика — что-то не так
+    if (millis() - t0 > (uint32_t)(revS * 4500)) {        // три оборота без датчика — что-то не так
       handUs(1500); hubLog("go: за 3 оборота датчик не увидел стрелку — стоп"); return false;
     }
     if (newPass()) {
       if (passWidth >= 300000) { hubLog("go: долгое касание датчика %lu мс — не в счёт", passWidth / 1000); continue; }
-      if (prev) {                                          // два прохода подряд — уточняем среднее
-        float r = (passUs - prev) / 1e6f;
-        if (fabsf(r - revS) / revS < 0.2f) revS = revS * 0.8f + r * 0.2f;
-        else hubLog("go: оборот %.2f с — сбой датчика, не в счёт", r);
+      // первые 0,6 с серва разгоняется — тот проход пропускаем; дальше два прохода подряд = замер оборота,
+      // ноль — второй из них (оборот берём живой, а не средний: сжатый оборот сжимал все углы)
+      if (millis() - t0 > 600) {
+        if (prev) {
+          float r = (passUs - prev) / 1e6f;
+          float sp = fabsf(speedAt(H.us)), ex = sp > 1 ? 360.0f / sp : revS;   // оборот по таблице калибровки
+          if (r > ex * 1.7f && r < ex * 2.6f) { hubLog("go: оборот %.2f с — датчик пропустил проход, беру половину", r); r /= 2; }
+          if (r > ex * 0.6f && r < ex * 1.5f) { revS = r; zero = passUs; }
+          else hubLog("go: оборот %.2f с (ждал ~%.2f) — сбой датчика, жду ещё", r, ex);
+        }
+        prev = passUs;
       }
-      prev = passUs;
-      if (millis() - t0 > 600) zero = passUs;              // первые 0,6 с серва разгоняется — тот проход пропускаем
     }
     idle();
     delay(1);
   }
-  uint32_t due = zero + (uint32_t)(a / 360.0f * revS * 1e6f);
+  // после стопа серва доезжает по инерции ~17° (замер по фото 2026-12-07, стенд 1, оборот 3 с) — стоп раньше на столько
+  const float COAST_S = 0.085f;                           // 0 → +17°, 0.14 → −11° по фото
+  float dt = a / 360.0f * revS - COAST_S;
+  if (dt < 0) dt += revS;                                  // слишком близко за датчиком — на следующем круге
+  uint32_t due = zero + (uint32_t)(dt * 1e6f);
   while ((int32_t)(micros() - due) < 0) { idle(); delay(1); }
   handUs(1500);
   H.angle = a;
@@ -317,7 +326,7 @@ bool handGo(float a) {
   H.lastUs = micros();
   newPass();
   lastGo = a;
-  hubLog("go: оборот %.2f с (среднее), стою на %.0f°", revS, a);
+  hubLog("go: оборот %.2f с (замер), стою на %.0f°", revS, a);
   return true;
 }
 
