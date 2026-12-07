@@ -3,7 +3,7 @@
 //   ожидание  — стрелки в нулевом положении (конец руны 9 своего стенда);
 //   лицо      — глаза начали фокусироваться (quest/noblink/room1/gaze = 1): все стрелки крутятся;
 //   спирали   — захват дошёл до спирали (quest/noblink/room1/runes = ON): каждая стрелка встаёт в начало
-//               своей (случайной) руны, дальше все вместе щелчками за GAME_WIN_S секунд доходят до её конца;
+//               своей (случайной) руны, дальше все вместе щелчками за GAME_WIN_S секунд (20) доходят до её конца;
 //   успели    — на каждом считывателе карточка нужной руны ЭТОГО стенда: все стрелки делают круг и встают вверх (180°);
 //   не успели — стрелки уходят в ноль.
 // Боевой режим: лицо ушло (gaze = 0) в любой момент до победы — всё сбрасывается, стрелки в ноль.
@@ -14,7 +14,7 @@
 #pragma once
 
 const int   NG = 5;                           // стендов в игре (0..4)
-float       GAME_WIN_S   = 10;                // окно руны: от начала до конца, с
+float       GAME_WIN_S   = 20;                // окно руны: от начала до конца, с
 const float GAME_SPIN_S  = 5;                 // тест: столько крутимся после активации (в бою — до спиралей)
 const float GAME_SPIN_MAX_S = 120;            // бой: спиралей так и нет (нет белого света?) — в ноль
 const float GAME_TOP     = 180;               // «вверху» — напротив датчика (датчик внизу)
@@ -183,7 +183,7 @@ void gameSetTest(bool t) {
 }
 void gameBegin() {
   Preferences p; p.begin("game", true);
-  bool on = p.getBool("on", true); gameTest = p.getBool("test", true); GAME_WIN_S = p.getFloat("win", 10);
+  bool on = p.getBool("on", true); gameTest = p.getBool("test", true); GAME_WIN_S = p.getFloat("win", 20);
   p.end();
   mqtt.subscribe("quest/noblink/room1/gaze", [](const char *t, const char *pl) {
     bool g = pl[0] == '1';
