@@ -118,37 +118,42 @@ int  pendingRune = -1;                  // руна, на которую над�
 float walkFrom = -1, walkTo = -1;       // последний walk: откуда (через ноль) и докуда дошёл щелчками
 int  pendingStand = -1;                 // карту положили на другой стенд — сначала переключиться на него
 
-int cardRune(const String &uid) {
+// Значение в NVS: руна + 10 × (стенд + 1) — карточки уникальны, у каждого стенда свой набор (2026-12-07);
+// старые записи — просто руна 0..9 (стенд неизвестен).
+int cardVal(const String &uid) {
   if (uid == "") return -1;
   Preferences p;
   if (!p.begin("cards", true)) return -1;
-  int r = p.getChar(uid.c_str(), -1);
+  int v = p.getChar(uid.c_str(), -1);
   p.end();
-  return r;
+  return v;
 }
+int cardRune(const String &uid)  { int v = cardVal(uid); return v < 0 ? -1 : v % 10; }
+int cardStand(const String &uid) { int v = cardVal(uid); return v < 10 ? -1 : v / 10 - 1; }
 
-// Записать карту за руной (тот же раздел и формат, что у основной прошивки)
-void learnCard(const String &uid, int rune) {
+// Записать карту за руной rune стенда stand
+void learnCard(const String &uid, int rune, int stand) {
   Preferences p;
   p.begin("cards", false);
-  p.putChar(uid.c_str(), rune);
+  p.putChar(uid.c_str(), rune + 10 * (stand + 1));
   p.end();
-  Log.printf("карта %s записана за руной %d\n", uid.c_str(), rune);
+  Log.printf("карта %s записана за руной %d стенда %d\n", uid.c_str(), rune, stand);
 }
 
 void listCards() {
   nvs_iterator_t it = nullptr;
-  int n = 0;
+  int n = 0, noStand = 0;
   esp_err_t e = nvs_entry_find("nvs", "cards", NVS_TYPE_ANY, &it);
   while (e == ESP_OK) {
     nvs_entry_info_t info;
     nvs_entry_info(it, &info);
-    Log.printf("  %s = руна %d\n", info.key, cardRune(info.key));
-    n++;
+    int st = cardStand(info.key);
+    Log.printf("  %s = стенд %d руна %d\n", info.key, st, cardRune(info.key));
+    n++; if (st < 0) noStand++;
     e = nvs_entry_next(&it);
   }
   nvs_release_iterator(it);
-  Log.printf("карт: %d\n", n);
+  Log.printf("карт: %d, без стенда: %d\n", n, noStand);
   mqtt.publish(TOPIC "cards", ("обучено карт: " + String(n)).c_str());
 }
 
@@ -356,11 +361,17 @@ void busCheck() {
   infoDirty = true;
 }
 
+#include "game.h"
+
 // ---------- хаб ----------
 // info на хабе — до 64 байт, поэтому только выбранный стенд. Пример: «ст2 руна 3 · 127° ⟳ | карта 2A81 | ● | 130 мс»
 // (все карты всех стендов — в мониторе и в топике card)
 String busy = "";                       // что делает стрелка сейчас (home, edge, cal, rune K)
 String info() {
+  if (gameOn) {
+    String g = (!busOk ? "I2C! " : !pcaOk ? "PCA! " : "") + gameInfo();
+    return g.length() > 64 ? g.substring(0, 64) : g;
+  }
   String s = !busOk ? "I2C! " : !pcaOk ? "PCA! " : "";   // поломка — в начале, чтобы не обрезалась
   if (watchCh >= 0) s += "r" + String(READER_MUX[watchCh]) + (watchState == 1 ? "✓ " : "✗ ");
   s += "S" + String(selected + 1);
@@ -392,7 +403,11 @@ void publishButtons() {
     "-2 deg:"       TOPIC "cmd:adj -2|"
     "+2 deg:"       TOPIC "cmd:adj 2|"
     "Check on/off:" TOPIC "cmd:check|"
-    "Next stand:"   TOPIC "cmd:next", 0, true);
+    "Next stand:"   TOPIC "cmd:next|"
+    "Game on/off:"  TOPIC "cmd:game|"
+    "Test/Fight:"   TOPIC "cmd:gtest|"
+    "Start:"        TOPIC "cmd:start|"
+    "Reset:"        TOPIC "cmd:greset", 0, true);
 }
 
 // ---------- команды ----------
@@ -403,6 +418,20 @@ void ticksFwd(int n) {                           // n щелчков вперё�
 }
 
 void command(String c) {
+  // игра: on/off, тест/бой, старт, сброс, окно
+  if (c == "game" || c.startsWith("game ")) { gameEnable(c == "game" ? !gameOn : c.substring(5).toInt()); return; }
+  if (c == "gtest" || c.startsWith("gtest ")) { gameSetTest(c == "gtest" ? !gameTest : c.substring(6).toInt()); return; }
+  if (c == "start") { if (gameOn) startBtn = true; else hubLog("start: игра выключена (game 1)"); return; }
+  if (c == "greset") { if (gameOn) gamePark(); return; }
+  if (c.startsWith("gwin ")) {
+    GAME_WIN_S = constrain(c.substring(5).toFloat(), 2, 120);
+    Preferences p; p.begin("game", false); p.putFloat("win", GAME_WIN_S); p.end();
+    hubLog("[game] окно руны %.0f с", GAME_WIN_S); return;
+  }
+  if (gameOn) {                                    // во время игры стрелками командует игра
+    static const char *motion[] = {"st ", "next", "walk", "go ", "rune", "home", "edge", "cal", "tickcal", "fwd", "back", "wig", "tour", "learn", "s "};
+    for (auto m : motion) if (c.startsWith(m)) { hubLog("игра включена — сначала game 0 (Game on/off)"); return; }
+  }
   c.trim();
   if (c == "stop") { stopAll(); Log.println("все сервы стоп"); }
   else if (c == "pca") {                  // диагностика PCA9685: регистры, потом настроить заново и стоп
@@ -578,11 +607,16 @@ void command(String c) {
     hubLog("shift: руны сдвинуты на %+.0f°, граница секторов теперь %.1f°", d, H.edge);
   }
   else if (c == "cards?") listCards();
+  else if (c.startsWith("cst ")) {               // cst UID N — карте UID указать стенд N (руна остаётся)
+    char uid[24]; int n = -1;
+    if (sscanf(c.c_str() + 4, "%23s %d", uid, &n) == 2 && n >= 0 && n < 5 && cardRune(uid) >= 0) learnCard(uid, cardRune(uid), n);
+    else hubLog("cst: формат cst UID стенд, карта должна быть обучена");
+  }
   else if (c == "learn" || c.startsWith("learn ")) {
     int r = c == "learn" ? handRune() : c.substring(6).toInt();
     if (card[selected] == "") Log.printf("стенд %d: на считывателе нет карты\n", selected);
     else if (r < 0 || r >= SECTORS) Log.println("руна под стрелкой неизвестна — сначала «Домой» или learn K");
-    else { learnCard(card[selected], r); mqtt.publish(TOPIC "card", (String(selected) + " " + card[selected] + " " + String(r)).c_str());
+    else { learnCard(card[selected], r, selected); mqtt.publish(TOPIC "card", (String(selected) + " " + card[selected] + " " + String(r)).c_str());
            if (checkMode) pendingRune = r; }
   }
   else if (c == "check" || c.startsWith("check ")) { checkMode = c == "check" ? !checkMode : c.substring(6).toInt(); Log.printf("проверка %s\n", checkMode ? "вкл" : "выкл"); }
@@ -680,6 +714,7 @@ void setup() {
     if (SENSOR_PIN[ch] >= 0) { pinMode(SENSOR_PIN[ch], INPUT_PULLUP); lastSensor[ch] = digitalRead(SENSOR_PIN[ch]); }
 
   handSelect(selected, SENSOR_PIN[selected]);
+  gameBegin();                            // игра включена (NVS game/on, по умолчанию да) — стрелки в ноль
   netBegin();
   command("help");
 }
@@ -688,16 +723,21 @@ void loop() {
   network();
   handTrack();
 
+  gameStep();
   uint32_t t0 = millis();
-  for (int ch = 0; ch < CHANNELS; ch++) {
-    if (!present[ch]) continue;
-    pollReader(ch);
-    sensorsPoll();
-    handTrack();
+  if (!(gameOn && gMoving())) {                           // стрелки в пути — стоп должен быть вовремя, карты не опрашиваем
+    for (int ch = 0; ch < CHANNELS; ch++) {
+      if (!present[ch]) continue;
+      pollReader(ch);
+      sensorsPoll();
+      handTrack();
+      gameStep();
+    }
+    mux.disableAllChannels();
+    cycleMs = millis() - t0;
   }
-  mux.disableAllChannels();
   sensorsPoll();
-  cycleMs = millis() - t0;
+  if (gameOn) pendingStand = pendingRune = -1;            // в игре карта стрелку не двигает
   if (pendingStand >= 0) { int n = pendingStand; pendingStand = -1; command("st " + String(n)); }
   if (pendingRune >= 0) {                                 // карту положили — стрелка на её руну
     int r = pendingRune; pendingRune = -1;
