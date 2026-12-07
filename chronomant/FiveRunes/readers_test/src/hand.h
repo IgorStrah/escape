@@ -322,6 +322,19 @@ bool handGo(float a) {
 }
 
 // rune: стрелку в середину сектора руны k
+// Встать на T° от датчика. go сразу за датчиком перелетает (ноль известен только на выходе из датчика + доезд),
+// поэтому T < GO_MIN берём с прошлого круга: go до датчика и щелчки вперёд (как в игре — только вперёд).
+const float GO_MIN = 45;
+void ticksFwd(int n);
+bool handReach(float T) {
+  float w = wrap360(T);
+  if (w >= GO_MIN) return handGo(w);
+  int m = (int)ceilf((w + 30) / H.tickDeg);           // якорь ≈ 330° — go туда точный
+  if (!handGo(wrap360(w + 360 - m * H.tickDeg))) return false;
+  ticksFwd(m);
+  return true;
+}
+
 // Стрелка встаёт в НАЧАЛО руны: граница сектора + AIM_DEG + своя поправка руны (adj/roff).
 // Руна в игре «живёт» 5–10 с, пока стрелка тикает дальше, поэтому целимся в начало, а не в середину.
 const float AIM_DEG = 5;
@@ -329,6 +342,6 @@ int lastRune = -1;                            // на какую руну стр
 bool handRuneGo(int k) {
   if (H.edge < 0) { Log.printf("[rune %d] границы секторов не мерили — сначала edge\n", H.ch); return false; }
   lastRune = k;
-  if (H.rst[k] >= 0) return handGo(H.rst[k]);           // старт руны выставлен руками (rs K)
+  if (H.rst[k] >= 0) return handReach(H.rst[k]);        // старт руны выставлен руками (rs K)
   return handGo(bndOf(k) + AIM_DEG + H.roff[k]);
 }
