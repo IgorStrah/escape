@@ -274,8 +274,8 @@ void loop() {
     Stage& s = stg[r];
     if (s.st == ARMED) {
       if (press) openLock(r);
-      else if (now - s.t0 > cfg.win * 1000UL) { toIdle(r); Serial.printf("[%s] время карты вышло\n", NAME[r]); }
-    } else if (s.st == OPENED && now - s.t0 > cfg.open * 1000UL) {
+      else if ((int32_t)(now - s.t0) > (int32_t)(cfg.win * 1000)) { toIdle(r); Serial.printf("[%s] время карты вышло\n", NAME[r]); }
+    } else if (s.st == OPENED && (int32_t)(now - s.t0) > (int32_t)(cfg.open * 1000)) {
       toIdle(r);
       Serial.printf("[%s] closed\n", NAME[r]);
     }
