@@ -8,6 +8,7 @@
 - `silentHill/` — квест «Silent Hill»: DoorLock1, ExitTag, MazePlatform, MazePult, QuestPower, Room1-3 Light, Room2Rfid, SoundPlayer0/1.
   Сеть Wi-Fi (Cisco Aironet, SSID `weasgley`) описана в `silentHill/NETWORK.md` — это актуальный источник по сети.
 - `magickwand/` — волшебная палочка (ESP32-C3 + BMI160, ИК, вибро, своя веб-морда, без хаба), см. `magickwand/README.md`.
+- `bike/` — «велосипед»: ESP32-C3 + ИК-датчик на колесе, лента WS2812 (GPIO3) набирается белым за 15 с, пока автономно, настройка по USB-консоли.
 - `streetlight/` — уличный «огненный фонарь» (ESP32-C3 + WS2812, эффект «Огонь» из GyverLamp), на хабе `power/streetlight`, вкладка Power.
 - `ouija/`, `magic/`, `thinks/` — пока заготовки.
 
