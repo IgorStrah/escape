@@ -224,7 +224,6 @@ static void handleCmd(String line) {
 void setup() {
   loadCfg();
   for (int r = 0; r < 2; r++) {           // защёлки закрыты с самого старта
-    setLock(r, false);
     pinMode(LOCK_PIN[r], OUTPUT);
     setLock(r, false);
     pinMode(BTN_PIN[r], INPUT_PULLUP);
