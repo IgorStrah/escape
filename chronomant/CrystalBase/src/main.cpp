@@ -131,7 +131,8 @@ static uint32_t g_calT0 = 0;
 static float  g_calMin, g_calMax, g_calSum; static int g_calCnt;
 static float  g_emptyMax = -1, g_seedMin = -1;
 
-enum Mode { M_AUTO, M_WORK, M_OFF, M_TEST, M_DEMO };
+enum Mode { M_AUTO, M_WORK, M_OFF, M_TEST, M_DEMO, M_TOUCH };
+static char g_ptouch[7] = "000000";   // ВРЕМЕННО: TOUCHTEST — тест сенсоров Пентаграммы (зажат символ N → яйцо N красное)
 static Mode g_mode = M_AUTO;
 
 // цвет: плавно от from к target
@@ -312,6 +313,16 @@ static void frame() {
     ledShow();
     return;
   }
+  if (g_mode == M_TOUCH) {                      // ВРЕМЕННО: яйцо N красное, пока зажат символ N Пентаграммы, иначе белое
+    for (int i = 0; i < MAX_PIX; i++) {
+      if (i >= g_n) { strip.setPixelColor(i, 0); continue; }
+      int e = segOf(i);
+      bool on = e < 6 && g_ptouch[e] == '1';
+      strip.setPixelColor(i, g_work, on ? 0 : g_work, on ? 0 : g_work);
+    }
+    ledShow();
+    return;
+  }
   if (g_mode == M_DEMO) {                       // демо: у каждого яйца свой цвет и заметное дыхание
     // цвета сменяются по кругу раз в 10 с (плавно 2 с), дыхание 15..100 % за 4..6 с, у яиц вразнобой
     static const uint8_t PAL[][3] = {{0, 0, 255}, {255, 255, 255}, {255, 160, 0}, {255, 0, 0},
@@ -419,7 +430,7 @@ static void frame() {
 }
 
 static bool lit() {
-  return g_mode == M_TEST || g_mode == M_DEMO || cur[0] + cur[1] + cur[2] > 1 || target[0] + target[1] + target[2] > 0;
+  return g_mode == M_TEST || g_mode == M_DEMO || g_mode == M_TOUCH || cur[0] + cur[1] + cur[2] > 1 || target[0] + target[1] + target[2] > 0;
 }
 
 // ---------- ток зарядки ----------
@@ -483,6 +494,7 @@ static String infoLine() {
   else if (g_mode == M_WORK) snprintf(b, sizeof(b), "WORK %d %s %dpx+%d", g_work, g_order.c_str(), g_n, g_lead);
   else if (g_mode == M_OFF)  snprintf(b, sizeof(b), "OFF");
   else if (g_mode == M_DEMO) snprintf(b, sizeof(b), "DEMO %d яиц", g_nseg);
+  else if (g_mode == M_TOUCH) snprintf(b, sizeof(b), "TOUCHTEST %s", g_ptouch);
   else snprintf(b, sizeof(b), "SEED %s %u,%u,%u %.0fmA %s %d яиц %dpx", g_seed ? "ON" : "off", crystal[0], crystal[1], crystal[2],
                 g_ma, g_order.c_str(), g_nseg, g_n);
   return b;
@@ -507,6 +519,7 @@ static void handleCmd(String s) {
   else if (k == "TEST") { g_mode = M_TEST; }
   else if (k == "BREATH" && a.toInt() >= 500) { g_breath = a.toInt(); prefs.putInt("breath", g_breath); }
   else if (k == "DEMO") { g_mode = M_DEMO; }
+  else if (k == "TOUCHTEST") { g_mode = M_TOUCH; }
   else if (k == "ORDER" && a.length() == 3) {
     g_order = a; prefs.putString("order", g_order);
     strip.updateType(orderType(g_order));
@@ -673,6 +686,9 @@ void setup() {
   ArduinoOTA.begin();
 
   mqtt.subscribe(TOPIC_BASE "cmd", [](const char* t, const char* p) { pendingCmd = p; });
+  mqtt.subscribe("quest/chronomage/pentagram/touch", [](const char* t, const char* p) {
+    if (strlen(p) == 6) { memcpy(g_ptouch, p, 6); }
+  });
   mqtt.subscribe(T_CRYSTAL, [](const char* t, const char* p) { pendingColor = p; });
   mqtt.subscribe(T_HUE, [](const char* t, const char* p) {
     uint8_t h[3] = {0, 0, 0}; parseRGB(p, h);
@@ -701,6 +717,7 @@ void setup() {
     mqtt.publish(TOPIC_BASE "buttons",
       "Auto:"  TOPIC_BASE "cmd:AUTO|"
       "Work:"  TOPIC_BASE "cmd:WORK|"
+      "Touch test:" TOPIC_BASE "cmd:TOUCHTEST|"
       "Off:"   TOPIC_BASE "cmd:OFF|"
       "Test:"  TOPIC_BASE "cmd:TEST|"
       "Demo:"  TOPIC_BASE "cmd:DEMO|"
@@ -716,6 +733,7 @@ void setup() {
     mqtt.publish(TOPIC_BASE "buttons",
       "Auto:"  TOPIC_BASE "cmd:AUTO|"
       "Work:"  TOPIC_BASE "cmd:WORK|"
+      "Touch test:" TOPIC_BASE "cmd:TOUCHTEST|"
       "Off:"   TOPIC_BASE "cmd:OFF|"
       "Test:"  TOPIC_BASE "cmd:TEST|"
       "Demo:"  TOPIC_BASE "cmd:DEMO|"
