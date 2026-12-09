@@ -1,6 +1,6 @@
 /*
  * Зоотроп — ESP32-C3. 4 мотора DC (MOSFET, ШИМ 20 кГц) на GPIO 10,5,6,7, белая лента-стробоскоп (MOSFET) на GPIO4.
- * Хаб: quest/test/zoetrope/{state,info,cmd,buttons,rssi}. Кнопки: -10 -5 -1 +1 +5 +10 (частота вспышек, в минуту).
+ * Хаб: quest/test/zoetrope/{state,info,cmd,buttons,rssi}. Кнопки (хаб показывает максимум 8): -10 -1 +1 +10 (вспышек/мин), M-.2 M+.2 (мотор 1, %), OFF, ON.
  * Команды (MQTT cmd и USB-консоль, Enter):
  *   F n      частота вспышек, вспышек/мин (= об/мин фигуры, при которой она стоит)
  *   F+ n / F- n   изменить на n
@@ -136,15 +136,11 @@ void setup() {
   mqtt.connected_callback = []() {
     mqtt.publish(TOPIC_BASE "buttons",
       "-10:" TOPIC_BASE "cmd:F- 10|"
-      "-5:"  TOPIC_BASE "cmd:F- 5|"
       "-1:"  TOPIC_BASE "cmd:F- 1|"
       "+1:"  TOPIC_BASE "cmd:F+ 1|"
-      "+5:"  TOPIC_BASE "cmd:F+ 5|"
       "+10:" TOPIC_BASE "cmd:F+ 10|"
-      "M-1:"  TOPIC_BASE "cmd:M- 1|"
       "M-.2:" TOPIC_BASE "cmd:M- 0.2|"
       "M+.2:" TOPIC_BASE "cmd:M+ 0.2|"
-      "M+1:"  TOPIC_BASE "cmd:M+ 1|"
       "OFF:" TOPIC_BASE "cmd:OFF|"
       "ON:"  TOPIC_BASE "cmd:ON", 0, true);
     g_dirty = true;
