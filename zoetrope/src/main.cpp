@@ -34,7 +34,7 @@ Preferences prefs;
 static const int MOT[4] = {10, 5, 6, 7};
 static const int LED = 4;
 
-static int   g_mot[4] = {0, 0, 0, 0};
+static float g_mot[4] = {0, 0, 0, 0};   // %, шаг 0.1
 static float g_rpm = 480;     // вспышек в минуту
 static float g_w = 1.0f;      // мс
 static bool  g_steady = false;
@@ -57,14 +57,14 @@ static void applyFreq() {
   if (!g_steady && !g_off) esp_timer_start_periodic(tPer, (uint64_t)(60e6f / g_rpm));
 }
 
-static void setMot(int i, int pct) {
-  g_mot[i] = constrain(pct, 0, 100);
-  ledcWrite(MOT[i], g_off ? 0 : g_mot[i] * 1023 / 100);
+static void setMot(int i, float pct) {
+  g_mot[i] = constrain(pct, 0.0f, 100.0f);
+  ledcWrite(MOT[i], g_off ? 0 : (uint32_t)(g_mot[i] * 1023 / 100 + 0.5f));
 }
 
 static String infoLine() {
   char b[64];
-  snprintf(b, sizeof b, "%.0f/min w%.1fms M %d %d %d %d%s", g_rpm, g_w,
+  snprintf(b, sizeof b, "%.0f/min w%.1fms M %.1f %.0f %.0f %.0f%s", g_rpm, g_w,
            g_mot[0], g_mot[1], g_mot[2], g_mot[3], g_off ? " OFF" : g_steady ? " LAMP" : "");
   return b;
 }
@@ -82,11 +82,11 @@ static void handleCmd(String c) {
   else if (c.startsWith("F-") && n >= 1) { g_rpm -= a; applyFreq(); }
   else if (c[0] == 'F' && n >= 1)        { g_rpm = a; applyFreq(); }
   else if (c[0] == 'W' && n >= 1)        { g_w = constrain(a, 0.05f, 50.0f); }
-  else if (c.startsWith("M+") && n >= 1) { setMot(0, g_mot[0] + (int)a); }   // мотор 1 ± % (кнопки хаба)
-  else if (c.startsWith("M-") && n >= 1) { setMot(0, g_mot[0] - (int)a); }
+  else if (c.startsWith("M+") && n >= 1) { setMot(0, g_mot[0] + a); }   // мотор 1 ± % (кнопки хаба)
+  else if (c.startsWith("M-") && n >= 1) { setMot(0, g_mot[0] - a); }
   else if (c[0] == 'M' && n == 2) {
-    if ((int)a == 0) for (int i = 0; i < 4; i++) setMot(i, (int)b);
-    else if (a >= 1 && a <= 4) setMot((int)a - 1, (int)b);
+    if ((int)a == 0) for (int i = 0; i < 4; i++) setMot(i, b);
+    else if (a >= 1 && a <= 4) setMot((int)a - 1, b);
   }
   else if (c[0] == 'L' && n >= 1)        { g_steady = a != 0; applyFreq(); }
   else if (c != "?") { Serial.println("? OFF | ON | F n | F+ n | F- n | W ms | M i % | L 0|1 | ?"); return; }
@@ -99,7 +99,7 @@ static void save() {
   prefs.putFloat("rpm", g_rpm);
   prefs.putFloat("w", g_w);
   prefs.putBool("off", g_off);
-  for (int i = 0; i < 4; i++) prefs.putUChar(("m" + String(i)).c_str(), g_mot[i]);
+  for (int i = 0; i < 4; i++) prefs.putFloat(("mf" + String(i)).c_str(), g_mot[i]);
 }
 
 void setup() {
@@ -117,7 +117,7 @@ void setup() {
   g_off = prefs.getBool("off", false);
   for (int i = 0; i < 4; i++) {
     ledcAttach(MOT[i], 20000, 10);
-    setMot(i, prefs.getUChar(("m" + String(i)).c_str(), 0));
+    setMot(i, prefs.getFloat(("mf" + String(i)).c_str(), prefs.getUChar(("m" + String(i)).c_str(), 0)));
   }
   esp_timer_create_args_t p = {}; p.callback = perCb; p.name = "per";
   esp_timer_create(&p, &tPer);
@@ -141,10 +141,10 @@ void setup() {
       "+1:"  TOPIC_BASE "cmd:F+ 1|"
       "+5:"  TOPIC_BASE "cmd:F+ 5|"
       "+10:" TOPIC_BASE "cmd:F+ 10|"
-      "M1 -5%:" TOPIC_BASE "cmd:M- 5|"
-      "M1 -1%:" TOPIC_BASE "cmd:M- 1|"
-      "M1 +1%:" TOPIC_BASE "cmd:M+ 1|"
-      "M1 +5%:" TOPIC_BASE "cmd:M+ 5|"
+      "M-1:"  TOPIC_BASE "cmd:M- 1|"
+      "M-.2:" TOPIC_BASE "cmd:M- 0.2|"
+      "M+.2:" TOPIC_BASE "cmd:M+ 0.2|"
+      "M+1:"  TOPIC_BASE "cmd:M+ 1|"
       "OFF:" TOPIC_BASE "cmd:OFF|"
       "ON:"  TOPIC_BASE "cmd:ON", 0, true);
     g_dirty = true;
