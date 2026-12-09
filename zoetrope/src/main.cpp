@@ -1,0 +1,158 @@
+/*
+ * Зоотроп — ESP32-C3. 4 мотора DC (MOSFET, ШИМ 20 кГц) на GPIO 4,5,6,7, белая лента-стробоскоп (MOSFET) на GPIO10.
+ * Хаб: quest/test/zoetrope/{state,info,cmd,buttons,rssi}. Кнопки: -10 -5 -1 +1 +5 +10 (частота вспышек, в минуту).
+ * Команды (MQTT cmd и USB-консоль, Enter):
+ *   F n      частота вспышек, вспышек/мин (= об/мин фигуры, при которой она стоит)
+ *   F+ n / F- n   изменить на n
+ *   W ms     длительность вспышки
+ *   M i %    скорость мотора i=1..4 (0 — все), 0..100 %
+ *   L 0|1    лента постоянно (отладка)
+ *   ?        состояние
+ * Настройки в NVS. Wi-Fi weasgley, OTA zoetrope / chrono, автооткат (~/.claude/CLAUDE.md).
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include <PicoMQTT.h>
+#include <Preferences.h>
+#include "esp_timer.h"
+#include "esp_ota_ops.h"
+
+#define ROLLBACK_TIMEOUT_MS (5UL * 60UL * 1000UL)
+extern "C" bool verifyRollbackLater() { return true; }
+static bool g_ota_pending = false;
+
+#define OTA_HOSTNAME "zoetrope"
+#define TOPIC_BASE   "quest/test/zoetrope/"
+static const char* WIFI_SSID = "weasgley";
+static const char* WIFI_PASS = "weasgley123";
+PicoMQTT::Client mqtt("quest-hub.local", 1883, OTA_HOSTNAME);
+Preferences prefs;
+
+static const int MOT[4] = {4, 5, 6, 7};
+static const int LED = 10;
+
+static int   g_mot[4] = {0, 0, 0, 0};
+static float g_rpm = 480;     // вспышек в минуту
+static float g_w = 1.0f;      // мс
+static bool  g_steady = false;
+static bool  g_dirty = true;
+static uint32_t g_saveAt = 0;
+static String g_pending;
+
+static esp_timer_handle_t tPer, tOff;
+static void offCb(void*) { if (!g_steady) digitalWrite(LED, LOW); }
+static void perCb(void*) {
+  digitalWrite(LED, HIGH);
+  esp_timer_start_once(tOff, (uint64_t)(g_w * 1000.0f));
+}
+
+static void applyFreq() {
+  g_rpm = constrain(g_rpm, 30.0f, 6000.0f);
+  esp_timer_stop(tPer);
+  digitalWrite(LED, g_steady ? HIGH : LOW);
+  if (!g_steady) esp_timer_start_periodic(tPer, (uint64_t)(60e6f / g_rpm));
+}
+
+static void setMot(int i, int pct) {
+  g_mot[i] = constrain(pct, 0, 100);
+  ledcWrite(MOT[i], g_mot[i] * 1023 / 100);
+}
+
+static String infoLine() {
+  char b[64];
+  snprintf(b, sizeof b, "%.0f/min w%.1fms M %d %d %d %d%s", g_rpm, g_w,
+           g_mot[0], g_mot[1], g_mot[2], g_mot[3], g_steady ? " LAMP" : "");
+  return b;
+}
+
+static void handleCmd(String c) {
+  c.trim(); c.toUpperCase();
+  float a = 0, b = 0;
+  int n = sscanf(c.c_str() + (c.length() > 1 && (c[1] == '+' || c[1] == '-') ? 2 : 1), "%f %f", &a, &b);
+  if (c.startsWith("F+") && n >= 1)      { g_rpm += a; applyFreq(); }
+  else if (c.startsWith("F-") && n >= 1) { g_rpm -= a; applyFreq(); }
+  else if (c[0] == 'F' && n >= 1)        { g_rpm = a; applyFreq(); }
+  else if (c[0] == 'W' && n >= 1)        { g_w = constrain(a, 0.05f, 50.0f); }
+  else if (c[0] == 'M' && n == 2) {
+    if ((int)a == 0) for (int i = 0; i < 4; i++) setMot(i, (int)b);
+    else if (a >= 1 && a <= 4) setMot((int)a - 1, (int)b);
+  }
+  else if (c[0] == 'L' && n >= 1)        { g_steady = a != 0; applyFreq(); }
+  else if (c != "?") { Serial.println("? F n | F+ n | F- n | W ms | M i % | L 0|1 | ?"); return; }
+  Serial.println(infoLine());
+  g_dirty = true;
+  g_saveAt = millis() + 3000;
+}
+
+static void save() {
+  prefs.putFloat("rpm", g_rpm);
+  prefs.putFloat("w", g_w);
+  for (int i = 0; i < 4; i++) prefs.putUChar(("m" + String(i)).c_str(), g_mot[i]);
+}
+
+void setup() {
+  {
+    const esp_partition_t* run = esp_ota_get_running_partition();
+    esp_ota_img_states_t st;
+    g_ota_pending = (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY);
+  }
+  Serial.begin(115200);
+  pinMode(LED, OUTPUT);
+  digitalWrite(LED, LOW);
+  prefs.begin("zoe", false);
+  g_rpm = prefs.getFloat("rpm", 480);
+  g_w = prefs.getFloat("w", 1.0f);
+  for (int i = 0; i < 4; i++) {
+    ledcAttach(MOT[i], 20000, 10);
+    setMot(i, prefs.getUChar(("m" + String(i)).c_str(), 0));
+  }
+  esp_timer_create_args_t p = {}; p.callback = perCb; p.name = "per";
+  esp_timer_create(&p, &tPer);
+  esp_timer_create_args_t o = {}; o.callback = offCb; o.name = "off";
+  esp_timer_create(&o, &tOff);
+  applyFreq();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setPassword("chrono");
+  ArduinoOTA.begin();
+
+  mqtt.subscribe(TOPIC_BASE "cmd", [](const char*, const char* p) { g_pending = p; });
+  mqtt.connected_callback = []() {
+    mqtt.publish(TOPIC_BASE "buttons",
+      "-10:" TOPIC_BASE "cmd:F- 10|"
+      "-5:"  TOPIC_BASE "cmd:F- 5|"
+      "-1:"  TOPIC_BASE "cmd:F- 1|"
+      "+1:"  TOPIC_BASE "cmd:F+ 1|"
+      "+5:"  TOPIC_BASE "cmd:F+ 5|"
+      "+10:" TOPIC_BASE "cmd:F+ 10", 0, true);
+    g_dirty = true;
+  };
+  mqtt.begin();
+  Serial.println(infoLine());
+}
+
+void loop() {
+  ArduinoOTA.handle();
+  mqtt.loop();
+  if (g_ota_pending) {
+    if (WiFi.status() == WL_CONNECTED && mqtt.connected()) { esp_ota_mark_app_valid_cancel_rollback(); g_ota_pending = false; }
+    else if (millis() > ROLLBACK_TIMEOUT_MS) esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+  if (g_pending.length()) { String c = g_pending; g_pending = ""; handleCmd(c); }
+  if (Serial.available()) handleCmd(Serial.readStringUntil('\n'));
+  if (g_saveAt && (int32_t)(millis() - g_saveAt) >= 0) { g_saveAt = 0; save(); }
+
+  static uint32_t lastPub = 0, lastRssi = 0;
+  uint32_t now = millis();
+  if (g_dirty || now - lastPub >= 2000) {
+    g_dirty = false; lastPub = now;
+    mqtt.publish(TOPIC_BASE "state", "ON");
+    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+  }
+  if (now - lastRssi >= 5000) { lastRssi = now; mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str()); }
+  delay(1);
+}
