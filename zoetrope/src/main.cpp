@@ -1,5 +1,5 @@
 /*
- * Зоотроп — ESP32-C3. 4 мотора DC (MOSFET, ШИМ 20 кГц) на GPIO 4,5,6,7, белая лента-стробоскоп (MOSFET) на GPIO10.
+ * Зоотроп — ESP32-C3. 4 мотора DC (MOSFET, ШИМ 20 кГц) на GPIO 10,5,6,7, белая лента-стробоскоп (MOSFET) на GPIO4.
  * Хаб: quest/test/zoetrope/{state,info,cmd,buttons,rssi}. Кнопки: -10 -5 -1 +1 +5 +10 (частота вспышек, в минуту).
  * Команды (MQTT cmd и USB-консоль, Enter):
  *   F n      частота вспышек, вспышек/мин (= об/мин фигуры, при которой она стоит)
@@ -29,8 +29,8 @@ static const char* WIFI_PASS = "weasgley123";
 PicoMQTT::Client mqtt("quest-hub.local", 1883, OTA_HOSTNAME);
 Preferences prefs;
 
-static const int MOT[4] = {4, 5, 6, 7};
-static const int LED = 10;
+static const int MOT[4] = {10, 5, 6, 7};
+static const int LED = 4;
 
 static int   g_mot[4] = {0, 0, 0, 0};
 static float g_rpm = 480;     // вспышек в минуту
