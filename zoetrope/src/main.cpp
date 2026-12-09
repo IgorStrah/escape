@@ -6,6 +6,7 @@
  *   F+ n / F- n   изменить на n
  *   W ms     длительность вспышки
  *   M i %    скорость мотора i=1..4 (0 — все), 0..100 %
+ *   OFF / ON всё выключить (моторы, лента) / включить обратно с прежними настройками
  *   L 0|1    лента постоянно (отладка)
  *   ?        состояние
  * Настройки в NVS. Wi-Fi weasgley, OTA zoetrope / chrono, автооткат (~/.claude/CLAUDE.md).
@@ -36,6 +37,7 @@ static int   g_mot[4] = {0, 0, 0, 0};
 static float g_rpm = 480;     // вспышек в минуту
 static float g_w = 1.0f;      // мс
 static bool  g_steady = false;
+static bool  g_off = false;    // OFF: моторы стоят, лента тёмная (настройки сохраняются)
 static bool  g_dirty = true;
 static uint32_t g_saveAt = 0;
 static String g_pending;
@@ -50,19 +52,19 @@ static void perCb(void*) {
 static void applyFreq() {
   g_rpm = constrain(g_rpm, 30.0f, 6000.0f);
   esp_timer_stop(tPer);
-  digitalWrite(LED, g_steady ? HIGH : LOW);
-  if (!g_steady) esp_timer_start_periodic(tPer, (uint64_t)(60e6f / g_rpm));
+  digitalWrite(LED, (g_steady && !g_off) ? HIGH : LOW);
+  if (!g_steady && !g_off) esp_timer_start_periodic(tPer, (uint64_t)(60e6f / g_rpm));
 }
 
 static void setMot(int i, int pct) {
   g_mot[i] = constrain(pct, 0, 100);
-  ledcWrite(MOT[i], g_mot[i] * 1023 / 100);
+  ledcWrite(MOT[i], g_off ? 0 : g_mot[i] * 1023 / 100);
 }
 
 static String infoLine() {
   char b[64];
   snprintf(b, sizeof b, "%.0f/min w%.1fms M %d %d %d %d%s", g_rpm, g_w,
-           g_mot[0], g_mot[1], g_mot[2], g_mot[3], g_steady ? " LAMP" : "");
+           g_mot[0], g_mot[1], g_mot[2], g_mot[3], g_off ? " OFF" : g_steady ? " LAMP" : "");
   return b;
 }
 
@@ -70,7 +72,12 @@ static void handleCmd(String c) {
   c.trim(); c.toUpperCase();
   float a = 0, b = 0;
   int n = sscanf(c.c_str() + (c.length() > 1 && (c[1] == '+' || c[1] == '-') ? 2 : 1), "%f %f", &a, &b);
-  if (c.startsWith("F+") && n >= 1)      { g_rpm += a; applyFreq(); }
+  if (c == "OFF" || c == "ON") {
+    g_off = c == "OFF";
+    for (int i = 0; i < 4; i++) setMot(i, g_mot[i]);
+    applyFreq();
+  }
+  else if (c.startsWith("F+") && n >= 1)      { g_rpm += a; applyFreq(); }
   else if (c.startsWith("F-") && n >= 1) { g_rpm -= a; applyFreq(); }
   else if (c[0] == 'F' && n >= 1)        { g_rpm = a; applyFreq(); }
   else if (c[0] == 'W' && n >= 1)        { g_w = constrain(a, 0.05f, 50.0f); }
@@ -79,7 +86,7 @@ static void handleCmd(String c) {
     else if (a >= 1 && a <= 4) setMot((int)a - 1, (int)b);
   }
   else if (c[0] == 'L' && n >= 1)        { g_steady = a != 0; applyFreq(); }
-  else if (c != "?") { Serial.println("? F n | F+ n | F- n | W ms | M i % | L 0|1 | ?"); return; }
+  else if (c != "?") { Serial.println("? OFF | ON | F n | F+ n | F- n | W ms | M i % | L 0|1 | ?"); return; }
   Serial.println(infoLine());
   g_dirty = true;
   g_saveAt = millis() + 3000;
@@ -88,6 +95,7 @@ static void handleCmd(String c) {
 static void save() {
   prefs.putFloat("rpm", g_rpm);
   prefs.putFloat("w", g_w);
+  prefs.putBool("off", g_off);
   for (int i = 0; i < 4; i++) prefs.putUChar(("m" + String(i)).c_str(), g_mot[i]);
 }
 
@@ -103,6 +111,7 @@ void setup() {
   prefs.begin("zoe", false);
   g_rpm = prefs.getFloat("rpm", 480);
   g_w = prefs.getFloat("w", 1.0f);
+  g_off = prefs.getBool("off", false);
   for (int i = 0; i < 4; i++) {
     ledcAttach(MOT[i], 20000, 10);
     setMot(i, prefs.getUChar(("m" + String(i)).c_str(), 0));
@@ -128,7 +137,9 @@ void setup() {
       "-1:"  TOPIC_BASE "cmd:F- 1|"
       "+1:"  TOPIC_BASE "cmd:F+ 1|"
       "+5:"  TOPIC_BASE "cmd:F+ 5|"
-      "+10:" TOPIC_BASE "cmd:F+ 10", 0, true);
+      "+10:" TOPIC_BASE "cmd:F+ 10|"
+      "OFF:" TOPIC_BASE "cmd:OFF|"
+      "ON:"  TOPIC_BASE "cmd:ON", 0, true);
     g_dirty = true;
   };
   mqtt.begin();
@@ -150,7 +161,7 @@ void loop() {
   uint32_t now = millis();
   if (g_dirty || now - lastPub >= 2000) {
     g_dirty = false; lastPub = now;
-    mqtt.publish(TOPIC_BASE "state", "ON");
+    mqtt.publish(TOPIC_BASE "state", g_off ? "OFF" : "ON");
     mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
   }
   if (now - lastRssi >= 5000) { lastRssi = now; mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str()); }
