@@ -5,6 +5,7 @@
  *   F n      частота вспышек, вспышек/мин (= об/мин фигуры, при которой она стоит)
  *   F+ n / F- n   изменить на n
  *   W ms     длительность вспышки
+ *   M+ n / M- n  мотор 1 ± n %
  *   M i %    скорость мотора i=1..4 (0 — все), 0..100 %
  *   OFF / ON всё выключить (моторы, лента) / включить обратно с прежними настройками
  *   L 0|1    лента постоянно (отладка)
@@ -81,6 +82,8 @@ static void handleCmd(String c) {
   else if (c.startsWith("F-") && n >= 1) { g_rpm -= a; applyFreq(); }
   else if (c[0] == 'F' && n >= 1)        { g_rpm = a; applyFreq(); }
   else if (c[0] == 'W' && n >= 1)        { g_w = constrain(a, 0.05f, 50.0f); }
+  else if (c.startsWith("M+") && n >= 1) { setMot(0, g_mot[0] + (int)a); }   // мотор 1 ± % (кнопки хаба)
+  else if (c.startsWith("M-") && n >= 1) { setMot(0, g_mot[0] - (int)a); }
   else if (c[0] == 'M' && n == 2) {
     if ((int)a == 0) for (int i = 0; i < 4; i++) setMot(i, (int)b);
     else if (a >= 1 && a <= 4) setMot((int)a - 1, (int)b);
@@ -138,6 +141,10 @@ void setup() {
       "+1:"  TOPIC_BASE "cmd:F+ 1|"
       "+5:"  TOPIC_BASE "cmd:F+ 5|"
       "+10:" TOPIC_BASE "cmd:F+ 10|"
+      "M1 -5%:" TOPIC_BASE "cmd:M- 5|"
+      "M1 -1%:" TOPIC_BASE "cmd:M- 1|"
+      "M1 +1%:" TOPIC_BASE "cmd:M+ 1|"
+      "M1 +5%:" TOPIC_BASE "cmd:M+ 5|"
       "OFF:" TOPIC_BASE "cmd:OFF|"
       "ON:"  TOPIC_BASE "cmd:ON", 0, true);
     g_dirty = true;
