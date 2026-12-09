@@ -4,6 +4,8 @@
  * Команды (MQTT cmd и USB-консоль, Enter):
  *   F n      частота вспышек, вспышек/мин (= об/мин фигуры, при которой она стоит)
  *   F+ n / F- n   изменить на n
+ *   T n      частота раскрытия; ровно на ней — ПАУЗА: 1 вспышка на оборот (T/K − D), фигура стоит и медленно вращается. T 0 — выкл
+ *   K n      вспышек на оборот при раскрытии (2.618)   D n  скорость вращения в паузе, об/мин (1.5)
  *   W ms     длительность вспышки
  *   M+ n / M- n  мотор 1 ± n %
  *   M i %    скорость мотора i=1..4 (0 — все), 0..100 %
@@ -37,6 +39,9 @@ static const int LED = 4;
 static float g_mot[4] = {0, 0, 0, 0};   // %, шаг 0.1
 static float g_rpm = 480;     // вспышек в минуту
 static float g_w = 1.0f;      // мс
+static float g_tgt = 960;     // T: частота «раскрытия» (золотой угол); ровно на ней — пауза. 0 — выкл.
+static float g_k = 2.618f;    // K: вспышек на оборот при раскрытии (360/137.5)
+static float g_d = 1.5f;      // D: в паузе фигура медленно вращается, об/мин
 static bool  g_steady = false;
 static bool  g_off = false;    // OFF: моторы стоят, лента тёмная (настройки сохраняются)
 static bool  g_dirty = true;
@@ -50,11 +55,15 @@ static void perCb(void*) {
   esp_timer_start_once(tOff, (uint64_t)(g_w * 1000.0f));
 }
 
+static bool isPause() { return g_tgt > 0 && fabsf(g_rpm - g_tgt) < 0.5f; }
+
 static void applyFreq() {
   g_rpm = constrain(g_rpm, 30.0f, 6000.0f);
+  // пауза: 1 вспышка на оборот (обороты = T / K) чуть медленнее оборотов — фигура стоит и плавно вращается
+  float out = isPause() ? g_tgt / g_k - g_d : g_rpm;
   esp_timer_stop(tPer);
   digitalWrite(LED, (g_steady && !g_off) ? HIGH : LOW);
-  if (!g_steady && !g_off) esp_timer_start_periodic(tPer, (uint64_t)(60e6f / g_rpm));
+  if (!g_steady && !g_off) esp_timer_start_periodic(tPer, (uint64_t)(60e6f / out));
 }
 
 static void setMot(int i, float pct) {
@@ -64,7 +73,7 @@ static void setMot(int i, float pct) {
 
 static String infoLine() {
   char b[64];
-  snprintf(b, sizeof b, "%.0f/min w%.1fms M %.1f %.0f %.0f %.0f%s", g_rpm, g_w,
+  snprintf(b, sizeof b, "%.0f/min%s w%.1fms M %.1f %.0f %.0f %.0f%s", g_rpm, isPause() ? " PAUSE" : "", g_w,
            g_mot[0], g_mot[1], g_mot[2], g_mot[3], g_off ? " OFF" : g_steady ? " LAMP" : "");
   return b;
 }
@@ -81,6 +90,9 @@ static void handleCmd(String c) {
   else if (c.startsWith("F+") && n >= 1)      { g_rpm += a; applyFreq(); }
   else if (c.startsWith("F-") && n >= 1) { g_rpm -= a; applyFreq(); }
   else if (c[0] == 'F' && n >= 1)        { g_rpm = a; applyFreq(); }
+  else if (c[0] == 'T' && n >= 1)        { g_tgt = a; applyFreq(); }
+  else if (c[0] == 'K' && n >= 1)        { g_k = constrain(a, 0.5f, 20.0f); applyFreq(); }
+  else if (c[0] == 'D' && n >= 1)        { g_d = a; applyFreq(); }
   else if (c[0] == 'W' && n >= 1)        { g_w = constrain(a, 0.05f, 50.0f); }
   else if (c.startsWith("M+") && n >= 1) { setMot(0, g_mot[0] + a); }   // мотор 1 ± % (кнопки хаба)
   else if (c.startsWith("M-") && n >= 1) { setMot(0, g_mot[0] - a); }
@@ -98,6 +110,9 @@ static void handleCmd(String c) {
 static void save() {
   prefs.putFloat("rpm", g_rpm);
   prefs.putFloat("w", g_w);
+  prefs.putFloat("tgt", g_tgt);
+  prefs.putFloat("k", g_k);
+  prefs.putFloat("d", g_d);
   prefs.putBool("off", g_off);
   for (int i = 0; i < 4; i++) prefs.putFloat(("mf" + String(i)).c_str(), g_mot[i]);
 }
@@ -114,6 +129,9 @@ void setup() {
   prefs.begin("zoe", false);
   g_rpm = prefs.getFloat("rpm", 480);
   g_w = prefs.getFloat("w", 1.0f);
+  g_tgt = prefs.getFloat("tgt", 960);
+  g_k = prefs.getFloat("k", 2.618f);
+  g_d = prefs.getFloat("d", 1.5f);
   g_off = prefs.getBool("off", false);
   for (int i = 0; i < 4; i++) {
     ledcAttach(MOT[i], 20000, 10);
