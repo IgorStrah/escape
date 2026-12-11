@@ -634,7 +634,7 @@ void comicScene() {
 #define EMA_K       0.3f       // сглаживание ~3 пакета
 uint32_t nextPicMs = 8000;     // у задания с несколькими картинками - через сколько показать следующую
 
-struct Beacon { char id[16]; float ema; uint32_t seenMs; };
+struct Beacon { char id[16]; float ema; int last; uint32_t seenMs; uint32_t count; };
 static Beacon beacons[MAX_BEACONS];
 static int nBeacons = 0;
 static portMUX_TYPE beaconMux = portMUX_INITIALIZER_UNLOCKED;
@@ -651,13 +651,16 @@ class ScanCb : public NimBLEScanCallbacks {
     if (i == nBeacons && nBeacons < MAX_BEACONS) {
       strlcpy(beacons[i].id, id, sizeof(beacons[i].id));
       beacons[i].seenMs = 0;
+      beacons[i].count = 0;
       nBeacons++;
     }
     if (i < nBeacons) {
       Beacon& b = beacons[i];
       if (millis() - b.seenMs > LOST_MS) b.ema = rssi;   // вернулся после пропажи - с чистого листа
       b.ema += EMA_K * (rssi - b.ema);
+      b.last = rssi;
       b.seenMs = millis();
+      b.count++;
     }
     portEXIT_CRITICAL(&beaconMux);
   }
@@ -697,12 +700,62 @@ int nextHintOf(const char* id, int from) {
   return -1;
 }
 
+// Отладка: внизу страницы строка со всеми слышимыми маячками (сглаженный уровень, дБм),
+// ближайший помечен '*'; раз в секунду то же в порт с последним уровнем и числом пакетов.
+bool beaconDebug = true;       // 'v' - вкл/выкл
+
+void beaconDebugTick(const char* nearest) {
+  static uint32_t lastLog = 0, lastDraw = 0;
+  static char shown[96] = "";
+  uint32_t now = millis();
+  if (now - lastLog < 1000) return;
+  lastLog = now;
+
+  Beacon snap[MAX_BEACONS]; int n;
+  portENTER_CRITICAL(&beaconMux);
+  n = nBeacons; memcpy(snap, beacons, sizeof(snap));
+  for (int i = 0; i < nBeacons; i++) beacons[i].count = 0;   // пакетов за секунду
+  portEXIT_CRITICAL(&beaconMux);
+
+  char line[96]; int len = 0;
+  line[0] = 0;
+  Serial.printf("[%5lu]", (unsigned long)(now / 1000));
+  for (int i = 0; i < n; i++) {
+    if (now - snap[i].seenMs >= LOST_MS) continue;
+    bool best = strcmp(snap[i].id, nearest) == 0;
+    Serial.printf("  %s%s %.0f (посл %d, %lu/с)", best ? "*" : "", snap[i].id, snap[i].ema, snap[i].last,
+                  (unsigned long)snap[i].count);
+    len += snprintf(line + len, sizeof(line) - len, "%s%s%.4s %.0f", len ? " " : "", best ? "*" : "",
+                    snap[i].id, snap[i].ema);
+  }
+  Serial.println(len ? "" : "  нет маячков");
+
+  // На экран - не чаще раза в 2 с и только если строка изменилась (частичное обновление полосы)
+  if (!beaconDebug || strcmp(line, shown) == 0 || now - lastDraw < 2000) return;
+  lastDraw = now;
+  strlcpy(shown, line, sizeof(shown));
+  const int16_t Y = 862, HGT = 36;
+  display->setRotation(bookRotation);
+  display->setPartialWindow(0, Y, display->width(), HGT);
+  display->firstPage();
+  do {
+    display->fillRect(0, Y, display->width(), HGT, GxEPD_WHITE);
+    display->setFont(&FreeMonoBold12pt7b);
+    display->setTextColor(GxEPD_BLACK);
+    display->setCursor(24, Y + 26);
+    display->print(len ? line : "---");
+  } while (display->nextPage());
+  display->setFullWindow();
+  display->powerOff();
+}
+
 void bookLoop() {
   static char shownTask[16] = "";
   static int shownHint = -1;
   static uint32_t shownMs = 0;
   char task[16];
   nearestTask(task, sizeof(task));
+  beaconDebugTick(task);
 
   if (strcmp(task, shownTask) != 0) {
     if (task[0]) Serial.printf("Рядом задание %s\n", task);
@@ -807,7 +860,7 @@ void letterScene() {
 }
 
 void printHelp() {
-  Serial.println("\nКоманды: d - проверка линий, w - белый, b - чёрный, t - тест, a - анимация, h - рукопись, g - подсказки (проявление), x - подсказки по кругу вкл/выкл, r - перевернуть книгу, m - режим кадра, c - мягкая/полная очистка, +/- чернил за кадр, s - скорость SPI, l - буквы по одной (скорость режимов)");
+  Serial.println("\nКоманды: d - проверка линий, w - белый, b - чёрный, t - тест, a - анимация, h - рукопись, g - подсказки (проявление), x - подсказки по кругу вкл/выкл, v - строка маячков на экране, r - перевернуть книгу, m - режим кадра, c - мягкая/полная очистка, +/- чернил за кадр, s - скорость SPI, l - буквы по одной (скорость режимов)");
 }
 
 #ifdef WITH_NET
@@ -937,6 +990,12 @@ void loop() {
     case 'h': handwritingScene(); break;
     case 'g': comicScene(); break;
     case 'l': letterScene(); break;
+#ifdef WITH_BEACONS
+    case 'v':
+      beaconDebug = !beaconDebug;
+      Serial.printf("Строка маячков на экране: %s\n", beaconDebug ? "да" : "нет");
+      break;
+#endif
     case 'x':
       demoLoop = !demoLoop;
       Serial.printf("Подсказки по кругу: %s\n", demoLoop ? "да" : "нет");
