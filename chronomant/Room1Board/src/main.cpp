@@ -9,7 +9,7 @@
  *         После открытия ничего не сбрасывается (только RESET или перезагрузка).
  * Хаб: quest/chronomage/room1/{state,info,cmd,buttons,rssi}
  *   cmd: DONE 1|2|3 (механику выполнили — сюда же будут слать маски/фото/весы), UNDO 1|2|3, RESET,
- *        DOOR (импульс двери, тест), TEST [0|1] (всё кольцо горит: каждый 10-й красный, последний синий), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), REV 0|1 (направление кольца, 1 — с конца), ?
+ *        DOOR (импульс двери, тест), TEST [0|1] (все отрезки горят: в каждом 10-й красный, последний синий), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), REV 0|1 (направление кольца, 1 — с конца), ?
  * Wi-Fi weasgley, OTA chrono-room1 / chrono, автооткат (~/.claude/CLAUDE.md).
  */
 #include <Arduino.h>
@@ -72,9 +72,12 @@ static void ringColor(float r, uint8_t& R, uint8_t& G, uint8_t& B) {
 static void render() {
   uint32_t now = millis();
   if (g_test) {
-    int n0 = max(1, g_seg[0]);                       // всё кольцо горит: зелёный, каждый 10-й красный, последний синий
-    for (int i = 0; i < MAX_LEDS; i++)
-      strip.setPixelColor(i, i >= n0 ? 0 : i == n0 - 1 ? strip.Color(0, 0, 255) : i % 10 == 9 ? strip.Color(255, 0, 0) : strip.Color(0, 255, 0));
+    // все отрезки горят: зелёный, каждый 10-й (от начала отрезка) красный, последний синий
+    int p = 0;
+    for (int sg = 0; sg < 4; sg++)
+      for (int i = 0; i < g_seg[sg]; i++, p++)
+        strip.setPixelColor(p, i == g_seg[sg] - 1 ? strip.Color(0, 0, 255) : i % 10 == 9 ? strip.Color(255, 0, 0) : strip.Color(0, 255, 0));
+    for (int i = p; i < MAX_LEDS; i++) strip.setPixelColor(i, 0);
     strip.show();
     return;
   }
@@ -100,7 +103,7 @@ static void render() {
 static String infoLine() {
   int left = g_cycT0 ? max(0, (int)((g_cycMs - min(g_cycMs, millis() - g_cycT0)) / 1000)) : -1;
   char b[64];
-  if (g_test) { snprintf(b, sizeof b, "TEST ring %d (10th red, last blue)", g_seg[0]); return b; }
+  if (g_test) { snprintf(b, sizeof b, "TEST %d/%d/%d/%d (10th red, last blue)", g_seg[0], g_seg[1], g_seg[2], g_seg[3]); return b; }
   snprintf(b, sizeof b, "%s M%c P%c C%c | %ds | %d/%d/%d/%d", g_open ? "OPEN" : "WAIT",
            g_done[0] ? '+' : '-', g_done[1] ? '+' : '-', g_done[2] ? '+' : '-', left,
            g_seg[0], g_seg[1], g_seg[2], g_seg[3]);
