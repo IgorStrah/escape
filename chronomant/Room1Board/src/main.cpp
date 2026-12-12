@@ -38,7 +38,7 @@ Preferences prefs;
 
 Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
-static int      g_seg[4] = {70, 26, 30, 30};   // кольцо 70, ворон 26, маски 30 — посчитано на стенде 2026-12-12; 4-я пока 30
+static int      g_seg[4] = {70, 26, 30, 29};   // кольцо 70, ворон 26, маски 30, 4-я 29 — посчитано на стенде 2026-12-12
 static uint8_t  g_bri = 140;
 static bool     g_rev = true;        // REV 1: кольцо заполняется с конца к началу
 static uint32_t g_cycMs = 180000;
