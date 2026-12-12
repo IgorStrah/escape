@@ -1,14 +1,14 @@
 /*
  * Хрономаг, комната 1 — табло: таймер цикла + 3 механики + дверь. ESP32-C3.
  *
- * Одна цепочка WS2812 на GPIO3, по порядку: кольцо-таймер (N0), «ворон» (N1, 26 — механика 1),
- * «фотодатчики» (N2), «кристаллы/вес» (N3). Длины — командой SEG n0 n1 n2 n3 (NVS), по умолчанию 70 20 20 20 (кольцо 70 — проверено).
+ * Одна цепочка WS2812 на GPIO3, по порядку: кольцо-таймер (70), «ворон» = весы (26, механика 1),
+ * маски = сенсорные кнопки (30, механика 2), свечи = фотодатчики (29, механика 3). Длины — SEG n0 n1 n2 n3 (NVS).
  * Кольцо: заполняется за цикл хаба (quest/chronomage/cycle/start, синхронизация по cycle/tick),
  *         цвет всей заполненной части по оставшемуся времени: зелёный → белый → синий → красный; следующий светодиод плавно разгорается.
  * Механики: красные; выполнена — зелёная. Все три — все белые + дверь (GPIO4 = HIGH на 1 с).
  *         После открытия ничего не сбрасывается (только RESET или перезагрузка).
  * Хаб: quest/chronomage/room1/{state,info,cmd,buttons,rssi}
- *   cmd: DONE 1|2|3 (механику выполнили — сюда же будут слать маски/фото/весы), UNDO 1|2|3, RESET,
+ *   cmd: DONE 1|2|3 (1 ворон/весы, 2 маски, 3 свечи — сюда же будут слать сами устройства), UNDO 1|2|3, RESET,
  *        DOOR (импульс двери, тест), TEST [0|1] (все отрезки горят: в каждом 10-й красный, последний синий), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), REV 0|1 (направление кольца, 1 — с конца), ?
  * Wi-Fi weasgley, OTA chrono-room1 / chrono, автооткат (~/.claude/CLAUDE.md).
  */
@@ -104,7 +104,7 @@ static String infoLine() {
   int left = g_cycT0 ? max(0, (int)((g_cycMs - min(g_cycMs, millis() - g_cycT0)) / 1000)) : -1;
   char b[64];
   if (g_test) { snprintf(b, sizeof b, "TEST %d/%d/%d/%d (10th red, last blue)", g_seg[0], g_seg[1], g_seg[2], g_seg[3]); return b; }
-  snprintf(b, sizeof b, "%s M%c P%c C%c | %ds | %d/%d/%d/%d", g_open ? "OPEN" : "WAIT",
+  snprintf(b, sizeof b, "%s R%c M%c C%c | %ds | %d/%d/%d/%d", g_open ? "OPEN" : "WAIT",
            g_done[0] ? '+' : '-', g_done[1] ? '+' : '-', g_done[2] ? '+' : '-', left,
            g_seg[0], g_seg[1], g_seg[2], g_seg[3]);
   return b;
@@ -176,9 +176,9 @@ void setup() {
   });
   mqtt.connected_callback = []() {
     mqtt.publish(TOPIC_BASE "buttons",
-      "Masks done:"    TOPIC_BASE "cmd:DONE 1|"
-      "Photo done:"    TOPIC_BASE "cmd:DONE 2|"
-      "Crystals done:" TOPIC_BASE "cmd:DONE 3|"
+      "Raven done:"    TOPIC_BASE "cmd:DONE 1|"
+      "Masks done:"    TOPIC_BASE "cmd:DONE 2|"
+      "Candles done:"  TOPIC_BASE "cmd:DONE 3|"
       "Reset:"         TOPIC_BASE "cmd:RESET|"
       "Door pulse:"    TOPIC_BASE "cmd:DOOR|"
       "Test ring:"     TOPIC_BASE "cmd:TEST", 0, true);
