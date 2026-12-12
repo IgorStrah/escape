@@ -9,7 +9,7 @@
  *         После открытия ничего не сбрасывается (только RESET или перезагрузка).
  * Хаб: quest/chronomage/room1/{state,info,cmd,buttons,rssi}
  *   cmd: DONE 1|2|3 (механику выполнили — сюда же будут слать маски/фото/весы), UNDO 1|2|3, RESET,
- *        DOOR (импульс двери, тест), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), ?
+ *        DOOR (импульс двери, тест), TEST [0|1] (кольцо заполняется/опустошается, каждый 10-й красный), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), ?
  * Wi-Fi weasgley, OTA chrono-room1 / chrono, автооткат (~/.claude/CLAUDE.md).
  */
 #include <Arduino.h>
@@ -47,6 +47,8 @@ static bool     g_done[3] = {false, false, false};
 static bool     g_open = false;       // все выполнены, дверь открывали
 static uint32_t g_doorUntil = 0;
 static bool     g_dirty = true;
+static bool     g_test = false;      // TEST: кольцо заполняется и опустошается по одному светодиоду (подсчёт длины)
+#define TEST_STEP_MS 80
 static String   g_pending;
 
 static int total() { return g_seg[0] + g_seg[1] + g_seg[2] + g_seg[3]; }
@@ -69,6 +71,15 @@ static void ringColor(float r, uint8_t& R, uint8_t& G, uint8_t& B) {
 
 static void render() {
   uint32_t now = millis();
+  if (g_test) {
+    int n0 = max(1, g_seg[0]);
+    int k = (now / TEST_STEP_MS) % (2 * n0);          // 0..n0-1 заполнение, n0..2n0-1 опустошение
+    int lit = k < n0 ? k + 1 : 2 * n0 - k - 1;
+    for (int i = 0; i < MAX_LEDS; i++)
+      strip.setPixelColor(i, i < n0 ? (i < lit ? (i % 10 == 9 ? strip.Color(255, 0, 0) : strip.Color(0, 255, 0)) : 0) : 0);
+    strip.show();
+    return;
+  }
   float el = g_cycT0 ? min(1.0f, (now - g_cycT0) / (float)g_cycMs) : 0;
   uint8_t R, G, B; ringColor(1 - el, R, G, B);
   int n0 = g_seg[0];
@@ -93,6 +104,7 @@ static void render() {
 static String infoLine() {
   int left = g_cycT0 ? max(0, (int)((g_cycMs - min(g_cycMs, millis() - g_cycT0)) / 1000)) : -1;
   char b[64];
+  if (g_test) { snprintf(b, sizeof b, "TEST ring %d (every 10th red)", g_seg[0]); return b; }
   snprintf(b, sizeof b, "%s M%c P%c C%c | %ds | %d/%d/%d/%d", g_open ? "OPEN" : "WAIT",
            g_done[0] ? '+' : '-', g_done[1] ? '+' : '-', g_done[2] ? '+' : '-', left,
            g_seg[0], g_seg[1], g_seg[2], g_seg[3]);
@@ -115,12 +127,13 @@ static void handleCmd(String c) {
   else if (k == "UNDO" && n == 1 && a[0] >= 1 && a[0] <= 3 && !g_open) { g_done[a[0] - 1] = false; }
   else if (k == "RESET") { g_done[0] = g_done[1] = g_done[2] = false; g_open = false; }
   else if (k == "DOOR")  { doorPulse(); }
+  else if (k == "TEST")  { g_test = n == 1 ? a[0] != 0 : !g_test; }
   else if (k == "SEG" && n == 4) {
     if (a[0] + a[1] + a[2] + a[3] <= MAX_LEDS) { for (int i = 0; i < 4; i++) g_seg[i] = max(0, a[i]); saveCfg(); }
   }
   else if (k == "BRI" && n == 1) { g_bri = constrain(a[0], 0, 255); strip.setBrightness(g_bri); saveCfg(); }
   else if (k == "CYC" && n == 1 && a[0] > 0) { g_cycMs = a[0] * 1000UL; saveCfg(); }
-  else if (k != "?") { Serial.println("? DONE n | UNDO n | RESET | DOOR | SEG n0 n1 n2 n3 | BRI n | CYC s | ?"); return; }
+  else if (k != "?") { Serial.println("? DONE n | UNDO n | RESET | DOOR | TEST [0|1] | SEG n0 n1 n2 n3 | BRI n | CYC s | ?"); return; }
   Serial.println(infoLine());
   g_dirty = true;
 }
@@ -165,7 +178,8 @@ void setup() {
       "Photo done:"    TOPIC_BASE "cmd:DONE 2|"
       "Crystals done:" TOPIC_BASE "cmd:DONE 3|"
       "Reset:"         TOPIC_BASE "cmd:RESET|"
-      "Door pulse:"    TOPIC_BASE "cmd:DOOR", 0, true);
+      "Door pulse:"    TOPIC_BASE "cmd:DOOR|"
+      "Test ring:"     TOPIC_BASE "cmd:TEST", 0, true);
     g_dirty = true;
   };
   mqtt.begin();
