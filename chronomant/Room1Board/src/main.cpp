@@ -4,7 +4,7 @@
  * Одна цепочка WS2812 на GPIO3, по порядку: кольцо-таймер (N0), лента «маски» (N1),
  * «фотодатчики» (N2), «кристаллы/вес» (N3). Длины — командой SEG n0 n1 n2 n3 (NVS), по умолчанию 40 20 20 20.
  * Кольцо: заполняется за цикл хаба (quest/chronomage/cycle/start, синхронизация по cycle/tick),
- *         цвет по оставшемуся времени: зелёный → белый → синий → красный; «голова» мигает раз в секунду.
+ *         цвет всей заполненной части по оставшемуся времени: зелёный → белый → синий → красный; следующий светодиод плавно разгорается.
  * Механики: красные; выполнена — зелёная. Все три — все белые + дверь (GPIO4 = HIGH на 1 с).
  *         После открытия ничего не сбрасывается (только RESET или перезагрузка).
  * Хаб: quest/chronomage/room1/{state,info,cmd,buttons,rssi}
@@ -85,12 +85,10 @@ static void render() {
   int n0 = g_seg[0];
   float fill = el * n0;
   int head = (int)fill;
-  bool blink = ((now - g_cycT0) % 1000) < 500;
+  float part = fill - head;                         // следующий светодиод плавно разгорается
   for (int i = 0; i < n0; i++) {
-    uint32_t c = 0;
-    if (i < head) c = strip.Color(R, G, B);
-    else if (i == head && g_cycT0 && blink) c = strip.Color(R, G, B);
-    strip.setPixelColor(i, c);
+    float k = i < head ? 1.0f : (i == head ? part : 0.0f);
+    strip.setPixelColor(i, strip.Color(R * k, G * k, B * k));   // вся заполненная часть — одним цветом
   }
   int p = n0;
   for (int m = 0; m < 3; m++) {
