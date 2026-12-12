@@ -664,6 +664,9 @@ void setup() {
   pinMode(OUTPUT_RELAY_3, OUTPUT);
   pinMode(OUTPUT_RELAY_4, OUTPUT);
   pinMode(OUTPUT_RELAY_5, OUTPUT);
+  // Реле события 1: выход на максимальную силу (~40 мА вместо ~20 по умолчанию) —
+  // на GPIO13 периодически пропадал «+» на входе модуля реле.
+  gpio_set_drive_capability((gpio_num_t)OUTPUT_RELAY_1, GPIO_DRIVE_CAP_3);
   digitalWrite(OUTPUT_RELAY_1, LOW);
   digitalWrite(OUTPUT_RELAY_2, LOW);
   digitalWrite(OUTPUT_RELAY_3, LOW);

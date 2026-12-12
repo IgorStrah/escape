@@ -19,7 +19,8 @@
  *     quest/main/room0/info     — подробности
  *     quest/main/room0/buttons  — кнопки для веб-интерфейса
  *   Слушает:
- *     quest/main/room0/cmd      — DOOR_OPEN / TABLE_OPEN / EXIT_OPEN / RESET
+ *     quest/main/room0/cmd      — DOOR_OPEN / TABLE_OPEN / EXIT_OPEN / RESET / FDD1 / FDD2
+ *                                  FDD1/FDD2 — показать дискету A/B без считывателя (если он завис)
  *     quest/maze/room0/finish    — финиш лабиринта → открыть стол
  *
  * ============================================================
@@ -173,6 +174,10 @@ PubSubClient mqttClient(wifiClient);
 // Флаг: нужно ли опубликовать кнопки и состояние после (пере)подключения
 static bool mqttNeedPublishOnConnect = false;
 
+extern bool pn532_ok;     // считыватель дискет (PN532) жив — объявлен ниже, у дисплея
+const char* nfcStatus();  // "OK" / "RETRY" / "DEAD"
+void showDisk(int id);    // показать дискету 1/2/3 (кнопки FDD1/FDD2 из хаба)
+
 void mqttPublishAll(const char* info) {
   if (!mqttClient.connected()) return;
 
@@ -182,16 +187,18 @@ void mqttPublishAll(const char* info) {
 
   char buf[160];
   if (info && info[0]) {
-    snprintf(buf, sizeof(buf), "pwd=%s table=%s exit=%s | %s | BLE_RSSI=%d",
+    snprintf(buf, sizeof(buf), "pwd=%s table=%s exit=%s nfc=%s | %s | BLE_RSSI=%d",
              g_doorPasswordOk ? "OPEN" : "LOCKED",
              g_tableOpen      ? "OPEN" : "CLOSED",
              g_exitDoorOpen   ? "OPEN" : "CLOSED",
+             nfcStatus(),
              info, bleRssiAvg);
   } else {
-    snprintf(buf, sizeof(buf), "pwd=%s table=%s exit=%s | BLE_RSSI=%d",
+    snprintf(buf, sizeof(buf), "pwd=%s table=%s exit=%s nfc=%s | BLE_RSSI=%d",
              g_doorPasswordOk ? "OPEN" : "LOCKED",
              g_tableOpen      ? "OPEN" : "CLOSED",
              g_exitDoorOpen   ? "OPEN" : "CLOSED",
+             nfcStatus(),
              bleRssiAvg);
   }
   mqttClient.publish(T_INFO, buf);
@@ -199,10 +206,11 @@ void mqttPublishAll(const char* info) {
 
 void mqttPublishButtons() {
   if (!mqttClient.connected()) return;
-  char buf[256];
+  char buf[400];
   snprintf(buf, sizeof(buf),
-           "DOOR_OPEN:%s:DOOR_OPEN|TABLE_OPEN:%s:TABLE_OPEN|EXIT_OPEN:%s:EXIT_OPEN|RESET:%s:RESET",
-           T_CMD, T_CMD, T_CMD, T_CMD);
+           "DOOR_OPEN:%s:DOOR_OPEN|TABLE_OPEN:%s:TABLE_OPEN|EXIT_OPEN:%s:EXIT_OPEN|"
+           "FDD1:%s:FDD1|FDD2:%s:FDD2|RESET:%s:RESET",
+           T_CMD, T_CMD, T_CMD, T_CMD, T_CMD, T_CMD);
   mqttClient.publish(T_BUTTONS, buf, true);
 }
 
@@ -294,6 +302,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   else if (strcasecmp(buf, "TABLE_OPEN") == 0) { g_mazeFinishDone = false; triggerTableOpen(); }
   else if (strcasecmp(buf, "EXIT_OPEN")  == 0) setExitDoor(true, "mqtt_manual");
   else if (strcasecmp(buf, "RESET")      == 0) doReset();
+  else if (strcasecmp(buf, "FDD1")       == 0) showDisk(1);
+  else if (strcasecmp(buf, "FDD2")       == 0) showDisk(2);
 }
 
 // ============================================================
@@ -617,6 +627,12 @@ void showCardC() {
   twPush("  of others were recovered.");
   twPush("  Investigation closed: cause");
   twPush("  unknown. File sealed.");
+  twPush("");
+  twPush("  4 digits in the books.");
+  twPush("  The patient, doctor and fire");
+  twPush("  are connected.");
+  twPush("  The maze is controlled by");
+  twPush("  someone who cannot see it.");
   twStart();
 }
 
@@ -634,6 +650,99 @@ bool card_prev  = false;
 int  miss_count = 0;
 const int MISS_THRESHOLD = 6;
 static int lastCardId = 0;
+
+// Показать дискету по номеру — как будто её вставили в считыватель.
+// Для кнопок FDD1/FDD2 в хабе на случай, если считыватель завис.
+void showDisk(int id) {
+  Serial.printf("[FDD] show disk %d (from hub)\n", id);
+  lastCardId = id;
+  if      (id == 1) showCardA();
+  else if (id == 2) showCardB();
+  else if (id == 3) showCardC();
+  mqttPublishAll(id == 1 ? "FDD1 shown" : id == 2 ? "FDD2 shown" : "FDD3 shown");
+}
+
+// ============================================================
+// СЧИТЫВАТЕЛЬ: проверка и восстановление во время игры
+// ============================================================
+// Раз в NFC_CHECK_MS (когда дискеты в считывателе нет) спрашиваем версию PN532.
+// NFC_FAILS_TO_RESET неудач подряд → считыватель «отвалился»: освобождаем шину I2C,
+// дёргаем его аппаратный сброс (GPIO5), запускаем заново. Не ожил — ещё попытки
+// каждые NFC_RETRY_MS, всего NFC_MAX_RETRIES; дальше бесполезно — ждём обесточивания.
+// Состояние в хабе: nfc=OK / nfc=RETRY / nfc=DEAD (нужно обесточить ТВ).
+#define NFC_CHECK_MS        3000
+#define NFC_RETRY_MS        5000
+#define NFC_FAILS_TO_RESET  2
+#define NFC_MAX_RETRIES     3
+
+static unsigned long nfcLastCheck = 0;
+static int           nfcFails     = 0;
+static int           nfcRetries   = 0;      // попытки перезапуска подряд
+bool                 nfcDead      = false;  // попытки кончились
+
+const char* nfcStatus() { return pn532_ok ? "OK" : (nfcDead ? "DEAD" : "RETRY"); }
+
+// Если PN532 завис посреди передачи и держит SDA в нуле — 9 тактов SCL его отпускают.
+static void i2cBusRecover() {
+  Wire.end();
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SCL, HIGH);
+  delayMicroseconds(10);
+  for (int i = 0; i < 9 && digitalRead(I2C_SDA) == LOW; i++) {
+    digitalWrite(I2C_SCL, LOW);  delayMicroseconds(10);
+    digitalWrite(I2C_SCL, HIGH); delayMicroseconds(10);
+  }
+  // STOP: SDA LOW→HIGH при SCL HIGH
+  pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SDA, LOW);  delayMicroseconds(10);
+  digitalWrite(I2C_SDA, HIGH); delayMicroseconds(10);
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, INPUT_PULLUP);
+}
+
+// Запуск считывателя (при старте и при восстановлении). true — ответил.
+bool nfcStart(bool recoverBus) {
+  if (recoverBus) i2cBusRecover();
+  Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
+  nfc.begin();                         // внутри — аппаратный сброс через PN532_RESET_PIN
+  if (!nfc.getFirmwareVersion()) return false;
+  nfc.SAMConfig();
+  return true;
+}
+
+void nfcWatchdog() {
+  unsigned long now = millis();
+  if (pn532_ok) {
+    if (card_prev) return;                           // дискета в считывателе — не мешаем
+    if (now - nfcLastCheck < NFC_CHECK_MS) return;
+    nfcLastCheck = now;
+    if (nfc.getFirmwareVersion()) { nfcFails = 0; return; }
+    if (++nfcFails < NFC_FAILS_TO_RESET) return;
+    Serial.println("[NFC] считыватель не отвечает — перезапуск");
+    pn532_ok   = false;
+    nfcRetries = 0;
+    mqttPublishAll("NFC lost - restarting reader");
+  } else {
+    if (nfcDead) return;                              // попытки кончились — ждём обесточивания
+    if (now - nfcLastCheck < NFC_RETRY_MS) return;
+    nfcLastCheck = now;
+  }
+  nfcFails = 0;
+  nfcRetries++;
+  if (nfcStart(true)) {
+    pn532_ok   = true;
+    nfcRetries = 0;
+    Serial.println("[NFC] считыватель снова работает");
+    mqttPublishAll("NFC restored");
+  } else if (nfcRetries >= NFC_MAX_RETRIES) {
+    nfcDead = true;
+    Serial.println("[NFC] считыватель не ожил за 3 попытки — нужно обесточить ТВ");
+    mqttPublishAll("NFC DEAD - power cycle TV, use FDD1/FDD2");
+  } else {
+    Serial.printf("[NFC] считыватель не ожил (попытка %d из %d), повтор через 5 с\n", nfcRetries, NFC_MAX_RETRIES);
+  }
+}
 
 void handleNfc() {
   uint8_t uid[10] = { 0 };
@@ -845,15 +954,14 @@ void setup() {
   drawCursorBottom(cursor_on);
 
   // NFC — инициализируется всегда
-  Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
-  nfc.begin();
-  if (nfc.getFirmwareVersion()) {
+  // При старте шину I2C тоже освобождаем: после RESET кнопкой считыватель мог остаться зависшим.
+  if (nfcStart(true)) {
     pn532_ok = true;
-    nfc.SAMConfig();
     Serial.println("[NFC] PN532 OK");
   } else {
-    Serial.println("[NFC] PN532 NOT FOUND");
+    Serial.println("[NFC] PN532 NOT FOUND — ещё 3 попытки по 5 с");
   }
+  nfcLastCheck = millis();
 
   // PS/2 — инициализируется всегда
   pinMode(PS2_CLK,  INPUT_PULLUP);
@@ -954,6 +1062,7 @@ void loop() {
   handleKeyboardInput();
 
   if (pn532_ok) handleNfc();
+  nfcWatchdog();
 
   delay(3);
 }

@@ -725,8 +725,7 @@ static void mqtt_start(void)
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = MQTT_BROKER_URI,
         .network.timeout_ms = 5000,
-        .network.refresh_connection_after_ms = 20000,
-        .session.keepalive = 30,
+        .session.keepalive = 10,   // обрыв связи с хабом замечается за ~15 с; принудительных переподключений нет — команды не теряются
         .buffer.size = 1024,
         .buffer.out_size = 1024,
     };
