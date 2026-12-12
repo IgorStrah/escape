@@ -9,7 +9,7 @@
  *         После открытия ничего не сбрасывается (только RESET или перезагрузка).
  * Хаб: quest/chronomage/room1/{state,info,cmd,buttons,rssi}
  *   cmd: DONE 1|2|3 (механику выполнили — сюда же будут слать маски/фото/весы), UNDO 1|2|3, RESET,
- *        DOOR (импульс двери, тест), TEST [0|1] (всё кольцо горит: каждый 10-й красный, последний синий), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), ?
+ *        DOOR (импульс двери, тест), TEST [0|1] (всё кольцо горит: каждый 10-й красный, последний синий), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), REV 0|1 (направление кольца, 1 — с конца), ?
  * Wi-Fi weasgley, OTA chrono-room1 / chrono, автооткат (~/.claude/CLAUDE.md).
  */
 #include <Arduino.h>
@@ -40,6 +40,7 @@ Adafruit_NeoPixel strip(MAX_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 
 static int      g_seg[4] = {70, 20, 20, 20};   // кольцо 70 — посчитано на стенде 2026-12-12
 static uint8_t  g_bri = 140;
+static bool     g_rev = true;        // REV 1: кольцо заполняется с конца к началу
 static uint32_t g_cycMs = 180000;
 static uint32_t g_cycT0 = 0;          // millis() старта цикла
 static uint32_t g_cycNo = 0;
@@ -85,7 +86,7 @@ static void render() {
   float part = fill - head;                         // следующий светодиод плавно разгорается
   for (int i = 0; i < n0; i++) {
     float k = i < head ? 1.0f : (i == head ? part : 0.0f);
-    strip.setPixelColor(i, strip.Color(R * k, G * k, B * k));   // вся заполненная часть — одним цветом
+    strip.setPixelColor(g_rev ? n0 - 1 - i : i, strip.Color(R * k, G * k, B * k));   // вся заполненная часть — одним цветом
   }
   int p = n0;
   for (int m = 0; m < 3; m++) {
@@ -110,6 +111,7 @@ static void saveCfg() {
   for (int i = 0; i < 4; i++) prefs.putInt(("s" + String(i)).c_str(), g_seg[i]);
   prefs.putUChar("bri", g_bri);
   prefs.putUInt("cyc", g_cycMs);
+  prefs.putBool("rev", g_rev);
 }
 
 static void handleCmd(String c) {
@@ -127,8 +129,9 @@ static void handleCmd(String c) {
     if (a[0] + a[1] + a[2] + a[3] <= MAX_LEDS) { for (int i = 0; i < 4; i++) g_seg[i] = max(0, a[i]); saveCfg(); }
   }
   else if (k == "BRI" && n == 1) { g_bri = constrain(a[0], 0, 255); strip.setBrightness(g_bri); saveCfg(); }
+  else if (k == "REV" && n == 1) { g_rev = a[0] != 0; saveCfg(); }
   else if (k == "CYC" && n == 1 && a[0] > 0) { g_cycMs = a[0] * 1000UL; saveCfg(); }
-  else if (k != "?") { Serial.println("? DONE n | UNDO n | RESET | DOOR | TEST [0|1] | SEG n0 n1 n2 n3 | BRI n | CYC s | ?"); return; }
+  else if (k != "?") { Serial.println("? DONE n | UNDO n | RESET | DOOR | TEST [0|1] | SEG n0 n1 n2 n3 | BRI n | CYC s | REV 0|1 | ?"); return; }
   Serial.println(infoLine());
   g_dirty = true;
 }
@@ -146,6 +149,7 @@ void setup() {
   for (int i = 0; i < 4; i++) g_seg[i] = prefs.getInt(("s" + String(i)).c_str(), g_seg[i]);
   g_bri = prefs.getUChar("bri", 140);
   g_cycMs = prefs.getUInt("cyc", 180000);
+  g_rev = prefs.getBool("rev", true);
   strip.begin();
   strip.setBrightness(g_bri);
   render();
