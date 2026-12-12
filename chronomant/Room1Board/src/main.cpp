@@ -9,7 +9,7 @@
  *         После открытия ничего не сбрасывается (только RESET или перезагрузка).
  * Хаб: quest/chronomage/room1/{state,info,cmd,buttons,rssi}
  *   cmd: DONE 1|2|3 (механику выполнили — сюда же будут слать маски/фото/весы), UNDO 1|2|3, RESET,
- *        DOOR (импульс двери, тест), TEST [0|1] (кольцо заполняется/опустошается, каждый 10-й красный), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), ?
+ *        DOOR (импульс двери, тест), TEST [0|1] (всё кольцо горит: каждый 10-й красный, последний синий), SEG n0 n1 n2 n3, BRI 0..255 (140), CYC с (длина цикла, 180), ?
  * Wi-Fi weasgley, OTA chrono-room1 / chrono, автооткат (~/.claude/CLAUDE.md).
  */
 #include <Arduino.h>
@@ -47,8 +47,7 @@ static bool     g_done[3] = {false, false, false};
 static bool     g_open = false;       // все выполнены, дверь открывали
 static uint32_t g_doorUntil = 0;
 static bool     g_dirty = true;
-static bool     g_test = false;      // TEST: кольцо заполняется и опустошается по одному светодиоду (подсчёт длины)
-#define TEST_STEP_MS 80
+static bool     g_test = false;      // TEST: всё кольцо горит (подсчёт длины)
 static String   g_pending;
 
 static int total() { return g_seg[0] + g_seg[1] + g_seg[2] + g_seg[3]; }
@@ -72,11 +71,9 @@ static void ringColor(float r, uint8_t& R, uint8_t& G, uint8_t& B) {
 static void render() {
   uint32_t now = millis();
   if (g_test) {
-    int n0 = max(1, g_seg[0]);
-    int k = (now / TEST_STEP_MS) % (2 * n0);          // 0..n0-1 заполнение, n0..2n0-1 опустошение
-    int lit = k < n0 ? k + 1 : 2 * n0 - k - 1;
+    int n0 = max(1, g_seg[0]);                       // всё кольцо горит: зелёный, каждый 10-й красный, последний синий
     for (int i = 0; i < MAX_LEDS; i++)
-      strip.setPixelColor(i, i < n0 ? (i < lit ? (i % 10 == 9 ? strip.Color(255, 0, 0) : strip.Color(0, 255, 0)) : 0) : 0);
+      strip.setPixelColor(i, i >= n0 ? 0 : i == n0 - 1 ? strip.Color(0, 0, 255) : i % 10 == 9 ? strip.Color(255, 0, 0) : strip.Color(0, 255, 0));
     strip.show();
     return;
   }
@@ -102,7 +99,7 @@ static void render() {
 static String infoLine() {
   int left = g_cycT0 ? max(0, (int)((g_cycMs - min(g_cycMs, millis() - g_cycT0)) / 1000)) : -1;
   char b[64];
-  if (g_test) { snprintf(b, sizeof b, "TEST ring %d (every 10th red)", g_seg[0]); return b; }
+  if (g_test) { snprintf(b, sizeof b, "TEST ring %d (10th red, last blue)", g_seg[0]); return b; }
   snprintf(b, sizeof b, "%s M%c P%c C%c | %ds | %d/%d/%d/%d", g_open ? "OPEN" : "WAIT",
            g_done[0] ? '+' : '-', g_done[1] ? '+' : '-', g_done[2] ? '+' : '-', left,
            g_seg[0], g_seg[1], g_seg[2], g_seg[3]);
