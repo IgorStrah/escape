@@ -44,6 +44,7 @@
 #include <PubSubClient.h>
 #include <esp_system.h>
 #include <esp_ota_ops.h>
+#include <Preferences.h>
 
 // Автооткат OTA: новая прошивка подтверждает себя только после Wi-Fi + MQTT,
 // иначе через ROLLBACK_TIMEOUT_MS откатывается на предыдущую.
@@ -94,7 +95,19 @@ IPAddress dns1    (192, 168, 8, 1);
   "reset:" MQTT_TOPIC_CMD ":reset|" \
   "easy:"  MQTT_TOPIC_CMD ":easy|" \
   "hard:"  MQTT_TOPIC_CMD ":hard|" \
-  "test:"  MQTT_TOPIC_CMD ":test"
+  "test:"  MQTT_TOPIC_CMD ":test|" \
+  "ref test:" MQTT_TOPIC_CMD ":reftest|" \
+  "ref -1:" MQTT_TOPIC_CMD ":ref-|" \
+  "ref +1:" MQTT_TOPIC_CMD ":ref+"
+
+// ---- Эталон (вторая лента, GPIO7) ----
+// Горит, пока зерно держит зелёный (quest/chronomage/seed/hue = 0,255,0).
+// Каждое новое включение зелёного — новая случайная комбинация.
+// Длина ленты — команда "ref N" / ref+ / ref-, хранится в NVS.
+#define REF_PIN          7
+#define REF_MAX        300
+#define REF_DEFAULT     38   // посчитано на стенде 2026-12-22
+#define TOPIC_SEED_HUE "quest/chronomage/seed/hue"
 
 // ============================================================
 // КОНФИГУРАЦИЯ — ЖЕЛЕЗО
@@ -203,13 +216,22 @@ const char *colorName(int8_t idx) {
 // 1=точка1 жёлтый, 2=точка2 синий, 3=центр белый, 4=точка4 красный,
 // 5=точка5 бирюзовый. Читается от низа накопителя (слот 0, V0) вверх.
 // Чтобы поменять комбинацию — просто переписать цифры здесь.
-const uint8_t WIN_COMBINATION[] = {1, 2, 3, 4, 5, 1};
-#define WIN_COMBINATION_LEN (sizeof(WIN_COMBINATION) / sizeof(WIN_COMBINATION[0]))
+// Комбинация больше не фиксированная: генерируется при каждом включении
+// зелёного на зерне (см. эталон), длина = число слотов накопителя.
+#define WIN_COMBINATION_LEN STORAGE_SLOTS
+uint8_t WIN_COMBINATION[WIN_COMBINATION_LEN];
 
 // ============================================================
 // ОБЪЕКТЫ
 // ============================================================
 Adafruit_NeoPixel strip(LED_TOTAL_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+Adafruit_NeoPixel refStrip(REF_DEFAULT, REF_PIN, NEO_GRB + NEO_KHZ800);
+Preferences prefs;
+
+uint16_t refCount   = REF_DEFAULT;
+bool     refActive  = false;   // зерно зелёное -> эталон горит, комбинация действует
+bool     refTest    = false;   // калибровка длины: все refCount диодов белым
+bool     refDirty   = true;
 
 WiFiClient   mqttNet;
 PubSubClient mqttClient(mqttNet);
@@ -510,12 +532,65 @@ void updateBeams() {
 // комбинация длиннее, чем реально есть слотов в накопителе — проверка
 // невозможна физически, тихо пропускаем (см. STORAGE_SLOTS от V_COUNT).
 bool checkWinCombo() {
-  if (WIN_COMBINATION_LEN > STORAGE_SLOTS) return false;
+  if (!refActive) return false;   // без зелёного на зерне открыть нельзя
   for (uint8_t s = 0; s < WIN_COMBINATION_LEN; s++) {
     if (!storage[s].used || storage[s].trash) return false;
     if (storage[s].colorIndex != (int8_t)(WIN_COMBINATION[s] - 1)) return false;
   }
   return true;
+}
+
+// ---- ЭТАЛОН ----
+void newCombination() {
+  // соседние слоты разного цвета — иначе на эталоне два блока слипаются в один
+  for (uint8_t s = 0; s < WIN_COMBINATION_LEN; s++) {
+    uint8_t c;
+    do { c = 1 + esp_random() % 5; } while (s > 0 && c == WIN_COMBINATION[s - 1]);
+    WIN_COMBINATION[s] = c;
+  }
+  char msg[64]; size_t pos = snprintf(msg, sizeof(msg), "new combo:");
+  for (uint8_t s = 0; s < WIN_COMBINATION_LEN; s++)
+    pos += snprintf(msg + pos, sizeof(msg) - pos, " %s", colorName(WIN_COMBINATION[s] - 1));
+  publishInfo(msg);
+}
+
+void renderRef() {
+  if (!refDirty) return;
+  refDirty = false;
+  refStrip.clear();
+  if (refTest) {
+    for (uint16_t i = 0; i < refCount; i++) refStrip.setPixelColor(i, refStrip.Color(255, 255, 255));
+  } else if (refActive) {
+    // блоки снизу вверх, как накопитель: слот 0 = начало ленты
+    for (uint8_t s = 0; s < WIN_COMBINATION_LEN; s++) {
+      uint16_t a = (uint32_t)s * refCount / WIN_COMBINATION_LEN;
+      uint16_t b = (uint32_t)(s + 1) * refCount / WIN_COMBINATION_LEN;
+      const ColorRGB &c = HIT_COLORS[WIN_COMBINATION[s] - 1];
+      for (uint16_t i = a; i < b; i++) refStrip.setPixelColor(i, refStrip.Color(c.r, c.g, c.b));
+    }
+  }
+  refStrip.show();
+}
+
+void setRefCount(int n) {
+  if (n < 1) n = 1;
+  if (n > REF_MAX) n = REF_MAX;
+  refStrip.clear(); refStrip.show();   // погасить хвост старой длины
+  refCount = n;
+  refStrip.updateLength(refCount);
+  prefs.putUShort("refn", refCount);
+  refDirty = true;
+  char msg[40]; snprintf(msg, sizeof(msg), "ref leds = %u", refCount);
+  publishInfo(msg);
+}
+
+void onSeedHue(const char *v) {
+  bool green = strcmp(v, "0,255,0") == 0;
+  if (green == refActive) return;
+  refActive = green;
+  if (green) { newCombination(); winActive = false; }
+  else publishInfo("seed not green: ref off");
+  refDirty = true;
 }
 
 void pushStorage(int8_t colorIdx, bool trash) {
@@ -817,6 +892,17 @@ void mqttCallback(char *topic, uint8_t *payload, unsigned int length) {
   unsigned int n = length < sizeof(buf) - 1 ? length : sizeof(buf) - 1;
   memcpy(buf, payload, n);
 
+  if (strcmp(topic, TOPIC_SEED_HUE) == 0) { onSeedHue(buf); return; }
+
+  if (strcmp(buf, "reftest") == 0) {
+    refTest = !refTest; refDirty = true;
+    publishInfo(refTest ? "ref test ON" : "ref test OFF");
+    return;
+  }
+  if (strcmp(buf, "ref+") == 0) { setRefCount(refCount + 1); return; }
+  if (strcmp(buf, "ref-") == 0) { setRefCount(refCount - 1); return; }
+  if (strncmp(buf, "ref ", 4) == 0) { setRefCount(atoi(buf + 4)); return; }
+
   Serial.print("[MQTT cmd] ");
   Serial.println(buf);
 
@@ -883,6 +969,7 @@ void mqttCheck() {
   if (mqttClient.connect(MQTT_CLIENT_ID)) {
     Serial.println("ок");
     mqttClient.subscribe(MQTT_TOPIC_CMD);
+    mqttClient.subscribe(TOPIC_SEED_HUE);   // retained — текущий цвет зерна придёт сразу
     mqttNeedInitialPublish = true;
   } else {
     Serial.print("не вышло, state=");
@@ -935,6 +1022,15 @@ void setup() {
 
   pinMode(BUTTON_L_PIN, INPUT);   // сенсорная кнопка сама держит уровень, подтяжка не нужна
   pinMode(BUTTON_R_PIN, INPUT);
+
+  prefs.begin("tstrip", false);
+  refCount = prefs.getUShort("refn", REF_DEFAULT);
+  if (refCount < 1 || refCount > REF_MAX) refCount = REF_DEFAULT;
+  refStrip.updateLength(refCount);
+  refStrip.begin();
+  refStrip.setBrightness(BRIGHTNESS);
+  refStrip.clear();
+  refStrip.show();
 
   strip.begin();
   strip.setBrightness(BRIGHTNESS);
@@ -990,6 +1086,7 @@ void loop() {
     updateBeams();
     renderLoop();
   }
+  renderRef();
 
   loopCount++;
 
