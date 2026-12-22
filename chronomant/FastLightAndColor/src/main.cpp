@@ -108,6 +108,9 @@ IPAddress dns1    (192, 168, 8, 1);
 #define REF_MAX        300
 #define REF_DEFAULT     38   // посчитано на стенде 2026-12-22
 #define TOPIC_SEED_HUE "quest/chronomage/seed/hue"
+// яркость по шагам от центра блока эталона: центр, ±1, ±2, ±3...
+const float REF_FALLOFF[] = {1.0f, 0.30f, 0.08f, 0.02f};
+#define REF_FALLOFF_N (sizeof(REF_FALLOFF) / sizeof(REF_FALLOFF[0]))
 
 // ============================================================
 // КОНФИГУРАЦИЯ — ЖЕЛЕЗО
@@ -566,7 +569,13 @@ void renderRef() {
       uint16_t a = (uint32_t)s * refCount / WIN_COMBINATION_LEN;
       uint16_t b = (uint32_t)(s + 1) * refCount / WIN_COMBINATION_LEN;
       const ColorRGB &c = HIT_COLORS[WIN_COMBINATION[s] - 1];
-      for (uint16_t i = a; i < b; i++) refStrip.setPixelColor(i, refStrip.Color(c.r, c.g, c.b));
+      // яркая точка в центре блока (1 или 2 диода), каждый шаг от центра — тусклее
+      float mid = (a + b - 1) / 2.0f;
+      for (uint16_t i = a; i < b; i++) {
+        int step = (int)(fabsf(i - mid) + 0.01f);           // 0 = центр
+        float k = step < REF_FALLOFF_N ? REF_FALLOFF[step] : 0;
+        refStrip.setPixelColor(i, refStrip.Color(c.r * k, c.g * k, c.b * k));
+      }
     }
   }
   refStrip.show();
