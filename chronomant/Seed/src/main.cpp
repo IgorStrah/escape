@@ -46,9 +46,11 @@
  *   state — ON, когда семя светится;  color — "R,G,B" (retained) — для платформы
  *   info  — "STANDBY BLUE 0,40,255 c1200 bg300 3/5" или "LIVE c R% G% B% имя" (LIVE 1)
  *   diag  — итог самопроверки / проверки проводов (retained)
+ *   batt  — "3.97V 78% FULL charging" раз в 10 с (retained); делитель 100k/100k B+ → GPIO0
  *   cmd   — STANDBY (дежурный свет + ловит цвет), OFF (темно, ждёт), COLOR r g b,
  *           DIM %, BRI 0..255, N диодов, GAIN 1|4|16|64, TIME мс, MIN c, BRIGHT k,
- *           TOL, SAT, DIFF, MODE VOICE|FREE, CAL, REFTOL, LIVE 0|1 (живые показания в info 4 раза/с), DIAG (проверка проводов)
+ *           TOL, SAT, DIFF, MODE VOICE|FREE, CAL, REFTOL, LIVE 0|1 (живые показания в info 4 раза/с), DIAG (проверка проводов),
+ *           BATT (замер сейчас), BATK <В по мультиметру> (подгонка делителя)
  *   N/BRI/DIM/GAIN/TIME/MIN/BRIGHT/DIFF помнятся после перезагрузки.
  */
 #include <Arduino.h>
@@ -83,6 +85,9 @@ static const uint16_t HUB_MQTT_PORT = 1883;
 #define LED_PIN     3
 #define MAX_LEDS    60
 #define GATE_PIN    6        // фильтр 2: событие на пине — ЗАРЕЗЕРВИРОВАН, пока не читается
+#define BATT_PIN    0        // делитель B+ —100k— GPIO0 —100k— GND (напряжение банки / 2)
+#define BATT_MS     10000    // как часто отдавать seed/batt
+#define BATT_FULL_V 4.15f    // от этого — «FULL»
 
 #define WIFI_WAIT_MS   15000
 #define HUB_WAIT_MS    10000
@@ -118,6 +123,8 @@ static float g_sat    = 2.0;
 static int   g_diff   = 90;
 static bool  g_live   = false;
 static bool  g_voiceMode = true;
+static float g_battK  = 2.0f;    // множитель делителя (подгоняется командой BATK по мультиметру)
+static float g_battV  = 0;       // сглаженное напряжение банки, В
 static float g_refTol = 0.15;    // |Δr|+|Δg|+|Δb| долей до эталона
 // эталоны оттенка лампы (доли R,G,B): RED, GREEN, BLUE, WHITE — уточняются CAL
 static float g_ref[4][3] = {{0.60f, 0.20f, 0.20f}, {0.20f, 0.55f, 0.25f}, {0.15f, 0.30f, 0.55f}, {0.33f, 0.36f, 0.31f}};
@@ -250,7 +257,7 @@ static bool apdsSample() {
 
 // Проверка проводов: какие пины подтянуты к 3,3 В снаружи (подтяжки модуля на SDA/SCL),
 // какие прижаты к земле; датчик ищем на всех парах пинов
-static const int DIAG_PINS[] = {0, 1, 2, 4, 5, 6, 7, 10};    // GPIO3 — лента, 8/9 — загрузочные, 20/21 — антенна
+static const int DIAG_PINS[] = {1, 2, 4, 5, 6, 7, 10};    // GPIO3 — лента, GPIO0 — батарея, 8/9 — загрузочные, 20/21 — антенна
 static String wireDiag() {
   const int N = sizeof(DIAG_PINS) / sizeof(DIAG_PINS[0]);
   Wire.end();
@@ -602,6 +609,31 @@ static String infoLine() {
   return b;
 }
 
+// ---- Батарея: Li-ion 1S через делитель 1:2 на GPIO0 ----
+static float battRead() {
+  uint32_t mv = 0;
+  for (int i = 0; i < 16; i++) mv += analogReadMilliVolts(BATT_PIN);
+  float v = mv / 16.0f / 1000.0f * g_battK;
+  g_battV = g_battV < 1 ? v : g_battV * 0.7f + v * 0.3f;     // сглаживание между замерами
+  return g_battV;
+}
+static int battPct(float v) {                                 // напряжение покоя -> %, по таблице Li-ion
+  static const float V[] = {3.30f, 3.40f, 3.55f, 3.65f, 3.70f, 3.75f, 3.80f, 3.90f, 4.00f, 4.10f, 4.20f};
+  static const int   P[] = {0,     5,     10,    20,    30,    40,    50,    65,    80,    90,    100};
+  if (v <= V[0]) return 0;
+  for (int i = 1; i < 11; i++)
+    if (v < V[i]) return P[i - 1] + (int)((v - V[i - 1]) / (V[i] - V[i - 1]) * (P[i] - P[i - 1]));
+  return 100;
+}
+static void publishBatt() {
+  float v = battRead();
+  char b[40];
+  if (v < 2.5f) snprintf(b, sizeof(b), "no battery (%.2fV)", v);      // делитель не подключён
+  else snprintf(b, sizeof(b), "%.2fV %d%%%s%s", v, battPct(v),
+                v >= BATT_FULL_V ? " FULL" : "", g_onCharger ? " charging" : "");
+  mqtt.publish(TOPIC_BASE "batt", b, 0, true);
+}
+
 static void handleCmd(String s) {
   s.trim(); s.toUpperCase();
   int sp = s.indexOf(' ');
@@ -633,6 +665,12 @@ static void handleCmd(String s) {
   else if (k == "TOL"    && v > 0)  g_tol = v;
   else if (k == "SAT"    && v > 0)  g_sat = v;
   else if (k == "LIVE")             g_live = v > 0;
+  else if (k == "BATK"   && v > 0)  {                         // BATK <вольт по мультиметру> — подогнать множитель
+    float raw = battRead() / g_battK;
+    if (raw > 0.5f) { g_battK = v / raw; g_battV = 0; prefs.putFloat("battk", g_battK); }
+    publishBatt();
+  }
+  else if (k == "BATT")             publishBatt();
   else if (k == "MODE")   { g_voiceMode = a != "FREE"; prefs.putBool("voice", g_voiceMode); if (!g_voiceMode && g_note >= 0) noteEnd(false); }
   else if (k == "REFTOL" && v > 0)  { g_refTol = v; prefs.putFloat("reftol", g_refTol); }
   else if (k == "CAL")              calibrate();
@@ -673,6 +711,11 @@ void setup() {
   g_diff   = prefs.getInt("diff", g_diff);
   g_voiceMode = prefs.getBool("voice", true);
   g_refTol = prefs.getFloat("reftol", g_refTol);
+  g_battK  = prefs.getFloat("battk", g_battK);
+  analogSetPinAttenuation(BATT_PIN, ADC_11db);
+  // стартовый замер до Wi-Fi и ленты: 10 опросов, ни на что не нагружено — честное напряжение покоя
+  for (int i = 0; i < 10; i++) { battRead(); delay(20); }
+  Serial.printf("Батарея: %.2f В, %d%%\n", g_battV, battPct(g_battV));
   {
     CalBlob cb;                                               // старый ключ "ref" не читаем
     g_calibrated = prefs.getBytes("cal2", &cb, sizeof(cb)) == sizeof(cb);
@@ -711,6 +754,7 @@ void setup() {
     mqtt.begin();
     t0 = millis();
     while (!mqtt.connected() && millis() - t0 < HUB_WAIT_MS) { mqtt.loop(); delay(20); }
+    if (mqtt.connected()) publishBatt();                      // сразу при старте: живое или севшее
     hubOk = mqtt.connected();
     Serial.printf("[check] хаб %s\n", hubOk ? "OK" : "НЕТ");
   }
@@ -800,6 +844,8 @@ void loop() {
     mqtt.publish(TOPIC_BASE "state", lit ? "ON" : "OFF");
     mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
   }
+  static uint32_t lastBatt = 0;
+  if (!lastBatt || millis() - lastBatt >= BATT_MS) { lastBatt = millis(); publishBatt(); }
   if (millis() - lastRssi >= 5000) {
     lastRssi = millis();
     mqtt.publish(TOPIC_BASE "rssi", String(WiFi.RSSI()).c_str());
