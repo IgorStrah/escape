@@ -125,6 +125,7 @@ static bool  g_live   = false;
 static bool  g_voiceMode = true;
 static float g_battK  = 2.0f;    // множитель делителя (подгоняется командой BATK по мультиметру)
 static float g_battV  = 0;       // сглаженное напряжение банки, В
+static char  g_battStr[24] = ""; // "3.79V 47%" — дописывается в конец info для хаба
 static float g_refTol = 0.15;    // |Δr|+|Δg|+|Δb| долей до эталона
 // эталоны оттенка лампы (доли R,G,B): RED, GREEN, BLUE, WHITE — уточняются CAL
 static float g_ref[4][3] = {{0.60f, 0.20f, 0.20f}, {0.20f, 0.55f, 0.25f}, {0.15f, 0.30f, 0.55f}, {0.33f, 0.36f, 0.31f}};
@@ -632,6 +633,8 @@ static void publishBatt() {
   else snprintf(b, sizeof(b), "%.2fV %d%%%s%s", v, battPct(v),
                 v >= BATT_FULL_V ? " FULL" : "", g_onCharger ? " charging" : "");
   mqtt.publish(TOPIC_BASE "batt", b, 0, true);
+  if (v < 2.5f) snprintf(g_battStr, sizeof(g_battStr), "no batt");
+  else snprintf(g_battStr, sizeof(g_battStr), "%.2fV %d%%", v, battPct(v));
 }
 
 static void handleCmd(String s) {
@@ -842,7 +845,9 @@ void loop() {
     lastPub = millis();
     bool lit = g_state == S_HELLO || g_state == S_STANDBY;
     mqtt.publish(TOPIC_BASE "state", lit ? "ON" : "OFF");
-    mqtt.publish(TOPIC_BASE "info", infoLine().c_str());
+    String inf = infoLine();
+    if (g_battStr[0]) { inf += " | "; inf += g_battStr; }
+    mqtt.publish(TOPIC_BASE "info", inf.c_str());
   }
   static uint32_t lastBatt = 0;
   if (!lastBatt || millis() - lastBatt >= BATT_MS) { lastBatt = millis(); publishBatt(); }
