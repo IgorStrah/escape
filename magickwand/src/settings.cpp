@@ -26,7 +26,9 @@ static void defaults() {
   cfg.minMs = 400;    cfg.maxMs = 2500;     cfg.shakeRevX10 = 0;   // тряска = «дёрнул и замер» (коротко), не развороты cfg.cooldownMs = 800;
 
   cfg.wDir = 16; cfg.wAcc = 2; cfg.wTwist = 8;   // ускорение нормировано по пику, вес 2 (проверено на эталонах люмоса)
-  cfg.bandPct = 25; cfg.marginPct = 85; cfg.defThr = 1100;   // под DTW по осям + нормировку: свои люмосы ≤ ~700, чужой жест ~1750 (2026-12-04)
+  // 0.22: как старая палочка — решает ближайший эталон; без порога, без «уверенности», без проверки силы.
+  // Растяжение 100% = попытка от ×0,5 до ×2 по скорости относительно эталона.
+  cfg.bandPct = 100; cfg.marginPct = 100; cfg.defThr = 0;
 
   cfg.lumosSec = 30; cfg.lumR = 255; cfg.lumG = 230; cfg.lumB = 180;
 
@@ -37,8 +39,10 @@ static void defaults() {
   cfg.dtwMode = 2;
   cfg.winPct = 130;
   cfg.endAccMg = 250;
-  cfg.peakPct = 35;
-  cfg.minPeakMg = 1500;        // как в старой палочке
+  cfg.peakPct = 0;
+  cfg.minPeakMg = 0;
+  cfg.minAngDeg = 35;     // самый маленький записанный люмос — 71°
+  cfg.layout = SETTINGS_LAYOUT;
   cfg.restDpsX10 = 15;    // замер: лежит 0,2–0,4 °/с, замершая рука 5,8 °/с
 }
 
@@ -52,11 +56,16 @@ void settingsLoad() {
   // Блоб старой версии короче (новые поля дописаны в конец) — берём что есть, остальное по умолчанию.
   if (n >= offsetof(Settings, waitLevel) && n <= sizeof(tmp) && tmp.magic == MAGIC) memcpy(&cfg, &tmp, n);
   if (cfg.wandNo < 1 || cfg.wandNo > 10) cfg.wandNo = 1;
-  // Поля, дописанные в конец блоба, могли прочитаться из выравнивающих нулей старой версии.
-  if (!cfg.winPct) cfg.winPct = 130;
-  if (!cfg.endAccMg) cfg.endAccMg = 250;
-  if (!cfg.peakPct) cfg.peakPct = 35;
-  if (!cfg.minPeakMg) cfg.minPeakMg = 1500;
+  if (cfg.layout != SETTINGS_LAYOUT) {
+    // Блоб до 0.22: поля в конце могли прочитаться из выравнивающих нулей.
+    if (!cfg.winPct) cfg.winPct = 130;
+    if (!cfg.endAccMg) cfg.endAccMg = 250;
+    // 0.22: переход на логику старой палочки — ближайший эталон, отказ только «шум» или малый поворот.
+    cfg.bandPct = 100; cfg.marginPct = 100; cfg.defThr = 0;
+    cfg.peakPct = 0; cfg.minPeakMg = 0;
+    cfg.minAngDeg = 35;
+    cfg.layout = SETTINGS_LAYOUT;
+  }
 }
 
 void settingsSave() {
@@ -94,14 +103,15 @@ static const Field FIELDS[] = {
   {"wDir", T_U8, &cfg.wDir, 0, 64},
   {"wAcc", T_U8, &cfg.wAcc, 0, 64},
   {"wTwist", T_U8, &cfg.wTwist, 0, 64},
-  {"bandPct", T_U8, &cfg.bandPct, 5, 100},
+  {"bandPct", T_U8, &cfg.bandPct, 10, 200},
   {"marginPct", T_U8, &cfg.marginPct, 10, 100},
   {"defThr", T_U16, &cfg.defThr, 0, 60000},
   {"dtwMode", T_U8, &cfg.dtwMode, 0, 2},
   {"winPct", T_U8, &cfg.winPct, 100, 250},
   {"endAccMg", T_U16, &cfg.endAccMg, 50, 2000},
-  {"peakPct", T_U8, &cfg.peakPct, 1, 100},
-  {"minPeakMg", T_U16, &cfg.minPeakMg, 100, 16000},
+  {"peakPct", T_U8, &cfg.peakPct, 0, 100},
+  {"minPeakMg", T_U16, &cfg.minPeakMg, 0, 16000},
+  {"minAngDeg", T_U8, &cfg.minAngDeg, 0, 180},
   {"lumosSec", T_U16, &cfg.lumosSec, 1, 3600},
   {"lumR", T_U8, &cfg.lumR, 0, 255},
   {"lumG", T_U8, &cfg.lumG, 0, 255},

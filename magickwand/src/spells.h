@@ -36,6 +36,7 @@ struct Result {
   uint32_t best[MAX_SPELLS];
   int8_t   bestTpl[MAX_SPELLS];
   uint32_t us;
+  uint8_t  angDeg;         // на сколько кончик отвернулся от начального направления
 };
 
 void begin();                 // LittleFS + загрузка

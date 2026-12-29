@@ -168,6 +168,23 @@ static int peakOf(const int16_t x[][N_CH], int n) {
   return (int)mx;
 }
 
+// Наибольший угол между кончиком в начале попытки и в любой её точке, градусы.
+static int extentDeg(const int16_t x[][N_CH], int n) {
+  if (n < 2) return 0;
+  float x0 = x[0][0], y0 = x[0][1], z0 = x[0][2];
+  float l0 = sqrtf(x0 * x0 + y0 * y0 + z0 * z0);
+  if (l0 < 1) return 0;
+  float mn = 1;
+  for (int k = 1; k < n; k++) {
+    float l = sqrtf((float)x[k][0] * x[k][0] + (float)x[k][1] * x[k][1] + (float)x[k][2] * x[k][2]);
+    if (l < 1) continue;
+    float c = (x0 * x[k][0] + y0 * x[k][1] + z0 * x[k][2]) / (l0 * l);
+    if (c < mn) mn = c;
+  }
+  if (mn < -1) mn = -1;
+  return (int)lrintf(acosf(mn) * 57.29578f);
+}
+
 Result recognize(const motion::Attempt& a) {
   static int16_t na[DTW_MAX_M][N_CH], nt[N_PTS][N_CH];
   int aPeak = peakOf(a.raw, a.nRaw10);
@@ -176,8 +193,11 @@ Result recognize(const motion::Attempt& a) {
   memset(&r, 0, sizeof(r));
   r.spell = -1; r.second = -1; r.tpl = -1;
   r.score = r.secondScore = UINT32_MAX;
+  int ang = extentDeg(a.raw, a.nRaw10);
+  r.angDeg = (uint8_t)(ang > 255 ? 255 : ang);
+  bool tooSmall = ang < cfg.minAngDeg;
   uint32_t t0 = micros();
-  int band = N_PTS * cfg.bandPct / 100;
+  int band = cfg.bandPct;
 
   for (int s = 0; s < MAX_SPELLS; s++) {
     r.best[s] = UINT32_MAX;
@@ -209,6 +229,7 @@ Result recognize(const motion::Attempt& a) {
   if (a.pre == motion::PRE_SHORT) { r.reason = "передумал (дёрнул и замер)"; return r; }
   if (a.pre == motion::PRE_LONG)  { r.reason = "слишком долго"; return r; }
   if (a.pre == motion::PRE_SHAKE) { r.reason = "тряска"; return r; }
+  if (tooSmall)                   { r.reason = "кончик почти не повернулся"; return r; }
   if (r.spell < 0)                { r.reason = anyStrongEnough ? "нет эталонов" : "слишком слабо"; return r; }
   if (r.spell == 0)               { r.reason = "похоже на шум"; return r; }
   if (r.score > threshold(r.spell)) { r.reason = "выше порога"; return r; }
@@ -259,7 +280,7 @@ uint32_t benchmark(int n) {
   static int16_t A[N_PTS][N_CH], B[N_PTS][N_CH];
   for (int i = 0; i < N_PTS; i++)
     for (int c = 0; c < N_CH; c++) { A[i][c] = random(-1000, 1000); B[i][c] = random(-1000, 1000); }
-  int band = N_PTS * cfg.bandPct / 100;
+  int band = cfg.bandPct;
   uint32_t t0 = micros();
   volatile uint32_t sink = 0;
   for (int k = 0; k < n; k++) sink += dtwScoreMode(A, B, N_PTS, band, cfg.wDir, cfg.wAcc, cfg.wTwist, cfg.dtwMode, UINT32_MAX);

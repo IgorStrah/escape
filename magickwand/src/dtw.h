@@ -9,12 +9,12 @@
 
 // Эталон (N_PTS) против попытки (m точек на сетке эталона), открытый конец попытки; только каналы mask.
 uint32_t dtwScoreSet(const int16_t t[N_PTS][N_CH], const int16_t a[][N_CH], int m,
-                     int band, const uint8_t w[N_CH], uint8_t mask, uint32_t abandon);
+                     int stretchPct, const uint8_t w[N_CH], uint8_t mask, uint32_t abandon);
 
 // Режим: 0 — все каналы вместе, 1 — по группам (направление / ускорение / проворот),
 // 2 — каждая ось отдельно (как в старой палочке на STM32). Сумма частей.
 uint32_t dtwScoreMode(const int16_t t[N_PTS][N_CH], const int16_t a[][N_CH], int m,
-                      int band, uint8_t wDir, uint8_t wAcc, uint8_t wTwist, uint8_t mode, uint32_t abandon);
+                      int stretchPct, uint8_t wDir, uint8_t wAcc, uint8_t wTwist, uint8_t mode, uint32_t abandon);
 
 uint32_t dtwScore(const int16_t a[N_PTS][N_CH], const int16_t b[N_PTS][N_CH],
                   int band, uint8_t wDir, uint8_t wAcc, uint8_t wTwist, uint32_t abandon);
